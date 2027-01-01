@@ -1,0 +1,214 @@
+namespace clox_engine
+
+@derive(Copy, Eq, std.Json)
+pub enum ControlKind { Text, Textarea, Checkbox, Radio, Select, Button, Submit, Password }
+
+@derive(std.Json)
+pub struct Choice {
+    pub value: str,
+    pub caption: str,
+}
+
+// Controls are sparse. Text and the current value stay in the ordinary node.
+@derive(std.Json)
+pub struct FormControl {
+    pub node: u64,
+    pub kind: ControlKind = .Text,
+    pub name: str = "",
+    pub required: bool = false,
+    pub checked: bool = false,
+    has_value: bool = false,
+    pub choices: Vec<Choice> = [],
+}
+
+pub fn Node.is_value(node: Node) -> bool {
+    node.tag == "input" || node.tag == "textarea" || node.tag == "select"
+}
+
+fn check_value(node: Node, value: str) fails { RenderError } {
+    if node.tag == "textarea" {
+        if value.len() > MAX_FIELD_BYTES { fail .Limit }
+    } else { check_field(value)? }
+}
+
+priv fn read_choices(source: str, mut at: u64, mut field: FormControl) -> str fails { RenderError } {
+    let selected = 0u64
+    loop {
+        at = source.skip_bytes(at, std.text.is_ascii_space)
+        if source.matches_at(at, "</") {
+            at += 2
+            if html_name(source, mut at)? != "select" { fail .InvalidHtml }
+            at = source.skip_bytes(at, std.text.is_ascii_space)
+            if !source.matches_at(at, ">") { fail .InvalidHtml }
+            at += 1
+            break
+        }
+        if !source.matches_at(at, "<") { fail .InvalidHtml }
+        at += 1
+        if html_name(source, mut at)? != "option" { fail .UnsupportedHtml }
+        if field.choices.len() >= 256 { fail .Limit }
+        let explicit = false
+        let value = ""
+        loop {
+            at = source.skip_bytes(at, std.text.is_ascii_space)
+            if source.matches_at(at, ">") { break }
+            let name = html_name(source, mut at)?
+            if name.starts_with("on") || name == "disabled" || name == "hidden" { fail .UnsupportedHtml }
+            let raw = attribute_value(source, mut at)?
+            if name == "selected" { selected = field.choices.len() }
+            if name == "value" {
+                value = decode_html(raw.to_owned())?
+                explicit = true
+            }
+        }
+        at += 1
+        let end = std.bytes.find_byte(source, at, source.len(), '<')
+        let caption = decode_html(source[at..end].trim())?
+        check_field(caption)?
+        if !explicit { value = caption.clone() }
+        check_field(value)?
+        field.choices.push(Choice { value: move value, caption: move caption })
+        at = end
+        if source.matches_at(at, "</") {
+            let close = at + 2
+            if html_name(source, mut close)? == "option" {
+                close = source.skip_bytes(close, std.text.is_ascii_space)
+                if !source.matches_at(close, ">") { fail .InvalidHtml }
+                at = close + 1
+            }
+        }
+    }
+    if field.choices.is_empty() { "" } else { field.choices[selected].value.clone() }
+}
+
+priv fn read_control(source: str, mut at: u64, mut node: Node, mut field: FormControl)
+        fails { RenderError } {
+    if node.tag == "textarea" {
+        field.kind = .Textarea
+        if source.matches_at(at, "\r\n") { at += 2 }
+        else if source.matches_at(at, "\n") { at += 1 }
+        node.text = decode_html(head_text(source, mut at, "textarea").to_owned())?
+        check_value(node, node.text)?
+    } else if node.tag == "select" {
+        field.kind = .Select
+        node.text = read_choices(source, mut at, mut field)?
+    } else if field.kind == .Radio || field.kind == .Checkbox {
+        if !field.has_value { node.text = "on" }
+    } else { field.checked = false }
+}
+
+priv fn parent_form(nodes: [Node], start: u64) -> u64 {
+    let node = start
+    while node != 0 {
+        if nodes[node].tag == "form" { return node }
+        node = nodes[node].parent
+    }
+    0
+}
+
+pub fn Document.form_owner(doc: Document, node: u64) -> u64 {
+    parent_form(doc.nodes, node)
+}
+
+pub fn Document.control_kind(doc: Document, node: u64) -> ControlKind {
+    for f in doc.fields {
+        if f.node == node { return f.kind }
+    }
+    match doc.nodes[node].tag {
+        "button" | "audio" | "video" => .Button,
+        _ => .Text,
+    }
+}
+
+pub fn Document.checked(doc: Document, node: u64) -> bool {
+    for f in doc.fields {
+        if f.node == node { return f.checked }
+    }
+    false
+}
+
+fn Document.same_group(doc: Document, a: u64, b: u64) -> bool {
+    let first = doc.fields[a]
+    let other = doc.fields[b]
+    first.kind == .Radio && other.kind == .Radio && !first.name.is_empty()
+        && first.name == other.name && doc.form_owner(first.node) == doc.form_owner(other.node)
+}
+
+fn Document.normalize_radios(mut doc: Document) {
+    for i in 0..doc.fields.len() {
+        if doc.fields[i].kind != .Radio || !doc.fields[i].checked { continue }
+        for j in 0..i {
+            if doc.same_group(i, j) { doc.fields[j].checked = false }
+        }
+    }
+}
+
+pub fn Document.set_checked(mut doc: Document, node: u64, checked: bool) {
+    for i in 0..doc.fields.len() {
+        if doc.fields[i].node != node { continue }
+        let kind = doc.fields[i].kind
+        if kind != .Checkbox && kind != .Radio { return }
+        if kind == .Radio && checked {
+            for j in 0..doc.fields.len() {
+                if doc.same_group(i, j) { doc.fields[j].checked = false }
+            }
+        }
+        doc.fields[i].checked = checked
+        return
+    }
+}
+
+pub fn Document.checked_peer(doc: Document, node: u64) -> u64 {
+    for i in 0..doc.fields.len() {
+        if doc.fields[i].node != node { continue }
+        for j in 0..doc.fields.len() {
+            if doc.fields[j].checked && doc.same_group(i, j) { return doc.fields[j].node }
+        }
+    }
+    0
+}
+
+pub fn Document.invalid_field(doc: Document, form: u64) -> u64 {
+    for i in 0..doc.fields.len() {
+        let f = doc.fields[i]
+        if !f.required || doc.form_owner(f.node) != form { continue }
+        if f.kind == .Radio {
+            let chosen = f.checked
+            for j in 0..doc.fields.len() {
+                if doc.fields[j].checked && doc.same_group(i, j) { chosen = true }
+            }
+            if !chosen { return f.node }
+        } else if f.kind == .Checkbox {
+            if !f.checked { return f.node }
+        } else if doc.nodes[f.node].text.is_empty() { return f.node }
+    }
+    0
+}
+
+pub fn Document.caption(doc: Document, node: u64) -> view str {
+    if doc.nodes[node].tag == "input" && doc.control_kind(node) == .Password { return "" }
+    let value = doc.nodes[node].text
+    if doc.nodes[node].tag != "select" { return value }
+    for f in doc.fields {
+        if f.node != node { continue }
+        for option in f.choices {
+            if option.value == value { return option.caption }
+        }
+    }
+    ""
+}
+
+pub fn Document.choose(mut doc: Document, node: u64, reverse: bool) -> bool {
+    for f in doc.fields {
+        if f.node != node || f.choices.is_empty() { continue }
+        let count = f.choices.len()
+        let pos = 0u64
+        while pos < count && f.choices[pos].value != doc.nodes[node].text { pos += 1 }
+        if pos == count { pos = if reverse { 0u64 } else { count - 1 } }
+        let next = (pos + (if reverse { count - 1 } else { 1u64 })) % count
+        if f.choices[next].value == doc.nodes[node].text { return false }
+        doc.nodes[node].text = f.choices[next].value.clone()
+        return true
+    }
+    false
+}

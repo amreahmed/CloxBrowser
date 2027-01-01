@@ -1,0 +1,48 @@
+namespace clox_render.standards
+
+// Run one local document per process. The standards adapter records assertion
+// failures and an end-of-script marker in the title.
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let parse_only = args.len() == 2 && args[0] == "--parse"
+    if !parse_only && args.len() != 1 {
+        std.sys.Stdio.eprintln("Usage: clox-standards [--parse] case")
+        return 2
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(args[args.len() - 1], clox_engine.MAX_INPUT_BYTES)?
+    let .Ok(source) = try bytes.into_str() else {
+        std.sys.Stdio.eprintln("The input must be UTF-8.")
+        return 2
+    }
+    if parse_only {
+        match try clox_engine.check_script_syntax(source) {
+            .Ok(_) => return 0,
+            .Err(.ScriptSyntax) => {
+                std.sys.Stdio.write_out("SyntaxError")?
+                return 0
+            },
+            .Err(error) => {
+                std.sys.Stdio.eprintln("$error")
+                return 1
+            },
+        }
+    }
+    let doc = match try clox_engine.parse_local(source) {
+        .Ok(value) => value,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("$error")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out(doc.title)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match try run(std.os.args()) {
+        .Ok(status) => status,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Probe I/O failed: $error")
+            2
+        },
+    }
+}

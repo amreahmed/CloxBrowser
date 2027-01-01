@@ -1,0 +1,65 @@
+namespace clox_desktop
+
+test "address reset clears focus and leaves navigation keys for the shell" {
+    let address = Address {}
+    address.select_all()
+    address.insert("draft")
+    address.reset("article.html")
+    assert !address.editing && address.selected() == ""
+    assert !address.key(KEY_DELETE, Modifiers {})
+    address.select_all()
+    assert address.editing && address.selected() == "article.html"
+    assert !address.key(13, Modifiers {})
+    assert !address.key('v', Modifiers { ctrl: true })
+    address.insert("a")
+    address.insert("é")
+    assert address.value == "aé" && address.caret == 3
+}
+
+test "address clamps clicks to UTF-8 boundaries and replaces a backward selection" {
+    let address = Address { value: "/a🌐é/another-long-name.html" }
+    address.place(999, false)
+    assert address.editing && address.caret == address.value.len()
+    address.place(8, false)
+    address.place(4, true)
+    assert address.caret == 2 && address.selected() == "🌐é"
+    address.insert("東京")
+    assert address.value == "/a東京/another-long-name.html"
+    assert address.anchor == 8 && address.caret == 8
+}
+
+test "address arrows extend and collapse a selection across whole Unicode scalars" {
+    let address = Address { value: "é🌐水" }
+    address.select_all()
+    assert address.key(KEY_LEFT, Modifiers {}) && address.caret == 0
+    assert address.key(KEY_RIGHT, Modifiers { shift: true }) && address.selected() == "é"
+    assert address.key(KEY_RIGHT, Modifiers { shift: true }) && address.selected() == "é🌐"
+    assert address.key(KEY_RIGHT, Modifiers {}) && address.caret == 6
+    assert address.key(KEY_LEFT, Modifiers { shift: true }) && address.selected() == "🌐"
+    assert address.key(KEY_END, Modifiers { shift: true }) && address.selected() == "水"
+    assert address.key(KEY_HOME, Modifiers {}) && address.caret == 0
+    assert address.selected() == ""
+}
+
+test "address deletion removes a selection or one complete character and stops at edges" {
+    let address = Address { value: "é🌐水" }
+    address.place(2, false)
+    assert address.key(KEY_DELETE, Modifiers {}) && address.value == "é水"
+    assert address.key(KEY_BACKSPACE, Modifiers {}) && address.value == "水"
+    assert address.key(KEY_BACKSPACE, Modifiers {}) && address.value == "水"
+    assert address.key(KEY_END, Modifiers {})
+    assert address.key(KEY_DELETE, Modifiers {}) && address.value == "水"
+    assert address.key('a', Modifiers { ctrl: true }) && address.selected() == "水"
+    assert address.key(KEY_DELETE, Modifiers {}) && address.value == ""
+    assert address.key(KEY_RIGHT, Modifiers {}) && address.caret == 0
+}
+
+test "address Ctrl shortcuts move and delete by path component" {
+    let address = Address { value: "/a/東京/page.html" }
+    address.place(3, false)
+    assert address.key(KEY_RIGHT, Modifiers { ctrl: true, shift: true }) && address.selected() == "東京/"
+    assert address.key(KEY_LEFT, Modifiers { ctrl: true }) && address.caret == 3
+    assert address.key(KEY_DELETE, Modifiers { ctrl: true }) && address.value == "/a/page.html"
+    assert address.key(KEY_BACKSPACE, Modifiers { ctrl: true }) && address.value == "/page.html"
+    assert address.caret == 1
+}

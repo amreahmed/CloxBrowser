@@ -1,0 +1,65 @@
+namespace clox_engine
+
+test "storage has separate ordered string keys, read after write, deletion and clear" {
+    let doc = parse_local(r#"<p id='status'>Start</p><script>
+        localStorage.setItem("a", 1);
+        localStorage.setItem("b", "two");
+        localStorage.setItem("a", 2);
+        sessionStorage.setItem("a", "tab");
+        if (false) { sessionStorage.clear(); }
+        document.getElementById("status").textContent =
+            localStorage.key(0) + localStorage.length + ":" + localStorage.getItem("a")
+            + ":" + sessionStorage.getItem("a") + ":" + localStorage.key(9);
+        localStorage.removeItem("a");
+        sessionStorage.clear();
+        </script>"#)?
+    assert doc.nodes[2].text == "a2:2:tab:null"
+    assert doc.storage.session.is_empty()
+    assert doc.storage.local.len() == 1
+    assert doc.storage.local[0].key == "b" && doc.storage.local[0].value == "two"
+}
+
+test "failed loads and failed events roll back storage together with DOM writes" {
+    let doc = parse_local(r#"<button id='edit'>Go</button><script>
+        localStorage.setItem("name", "first");
+        document.getElementById("edit").addEventListener("click", () => {
+            localStorage.setItem("name", "second");
+            sessionStorage.setItem("new", true);
+            document.title = "changed";
+            throw 'abort';
+        });
+    </script>"#)?
+    let before = doc.storage.clone()
+    assert (try dispatch(mut doc, 1, .Click)) is .Err(_)
+    assert doc.storage == before && doc.title.is_empty()
+    let page = prepare_web("<script>localStorage.clear(); throw 'abort';</script>")?
+    let failed = finish_web(move page, [], before.clone())?
+    assert failed.storage == before
+}
+
+test "both storage quotas and duplicate keys are enforced on imported data and edits" {
+    let item = StorageItem { key: "k", value: "a".repeat(16383) }
+    assert valid_items([item.clone()])
+    let doc = Document { nodes: [], css: "", storage: WebStorage { local: [item.clone()] } }
+    assert (try run_script(mut doc, "localStorage.setItem('next', 'b');")) is .Err(.Limit)
+    assert doc.storage.local.len() == 1
+    let entries: Vec<StorageItem> = []
+    for i in 0..64 { entries.push(StorageItem { key: "$i", value: "v" }) }
+    assert valid_items(entries)
+    entries[63].key = "0"
+    assert !valid_items(entries)
+    entries[63].key = "63"
+    entries.push(StorageItem { key: "64", value: "" })
+    assert !valid_items(entries)
+}
+
+test "author CSS keeps supported declarations while filtering nested rules and font sources" {
+    let page = prepare_web(r#"<style>
+        @media screen { p { color: red } }
+        /* keep allowed selectors */ p:hover, p { display: flex; padding: 6px; color: blue }
+        </style><p style="font-family: 'Unknown', sans-serif; opacity: 0.5; font-size: 22px">Text</p>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    assert styles[2].color == 0x0000ffff && styles[2].padding == 6
+    assert styles[2].face.size == 22 && styles[2].generic_font() && styles[3].generic_font()
+}

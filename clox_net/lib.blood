@@ -1,0 +1,318 @@
+namespace clox_net
+
+pub struct Response {
+    pub url: str,
+    pub source: str,
+    pub passive: bool = false,
+    pub policy: clox_core.WebPolicy = clox_core.WebPolicy {},
+}
+
+@derive(Copy, Show)
+pub enum FetchError {
+    InvalidUrl, Blocked, Network, Timeout, Tls, Redirect, Status(u16), TooLarge,
+    FormTooLarge, UnsupportedType, UnsupportedCharset, InvalidUtf8,
+}
+
+pub const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_FORM_BYTES: u64 = 65_536
+priv const MAX_URL: u64 = 8192
+priv const MAX_ZSTD_WINDOW: u64 = 1_048_576
+priv const MAX_REDIRECTS: u64 = 5
+priv const TOTAL_MS: u64 = 12_000
+priv const MAX_RESOURCE: u64 = 65_536
+
+@derive(Copy, Eq)
+pub enum Kind { Document, Style, Script, Media }
+
+priv fn Kind.limit(kind: Kind) -> u64 {
+    match kind {
+        .Document => MAX_DOCUMENT_BYTES,
+        .Media => 524288,
+        _ => MAX_RESOURCE,
+    }
+}
+
+priv fn target(base: str, href: str) -> std.url.Url fails { FetchError } {
+    if href.len() > MAX_URL || base.len() > MAX_URL { fail .InvalidUrl }
+    let allow_loopback = base.is_empty()
+    let url = if base.is_empty() {
+        let raw = href.trim_view()
+        let separator = raw.find("://") ?? fail .InvalidUrl
+        let scheme = raw[..separator]
+        if !std.text.eq_ignore_ascii_case(scheme, "http") && !std.text.eq_ignore_ascii_case(scheme, "https") {
+            fail .InvalidUrl
+        }
+        std.url.parse(raw) ?? fail .InvalidUrl
+    } else {
+        let parent = std.url.parse(base) ?? fail .InvalidUrl
+        if (parent.scheme != "http" && parent.scheme != "https") || !parent.userinfo.is_empty() {
+            fail .InvalidUrl
+        }
+        allow_loopback = parent.host == "127.0.0.1"
+        parent.resolve(href) ?? fail .InvalidUrl
+    }
+    if url.scheme != "http" && url.scheme != "https" { fail .InvalidUrl }
+    if url.text.len() > MAX_URL || !url.userinfo.is_empty() || url.host.is_empty() || url.port is .Some(0) {
+        fail .InvalidUrl
+    }
+    // A loopback document may only be entered directly or from another loopback
+    // document. Public DNS answers are also checked by the HTTP transport.
+    let host = url.host
+    let bare: view str = if host.starts_with("[") { host[1..host.len() - 1] } else { host }
+    if http.is_private(bare) && !(allow_loopback && host == "127.0.0.1") { fail .Blocked }
+    url
+}
+
+/// An empty base requires an absolute URL. Remote links use the final page URL.
+pub fn resolve(base: str, href: str) -> str fails { FetchError } {
+    let url = target(base, href)?
+    move url.text
+}
+
+/// The storage and network brokers share the canonical scheme, host and port.
+pub fn origin(url: str) -> str fails { FetchError } {
+    target("", url)?.origin()
+}
+
+pub fn same_origin(a: str, b: str) -> bool {
+    let left = origin(a) ?? return false
+    let right = origin(b) ?? return false
+    left == right
+}
+
+// get_all skips non-UTF-8 values. Check the raw header count as well so a
+// second malformed value cannot silently change a navigation decision.
+priv fn single_header(headers: http.ClientHeaders, name: str) -> Option<str> {
+    let found = false
+    for entry in headers.entries() {
+        if std.text.eq_ignore_ascii_case(entry.name, name) {
+            if found { return .None }
+            found = true
+        }
+    }
+    headers.get(name)
+}
+
+priv fn redirect(current: str, headers: http.ClientHeaders) -> std.url.Url fails { FetchError } {
+    let location = single_header(headers, "Location") ?? fail .Redirect
+    if location.trim_view().is_empty() { fail .Redirect }
+    let next = target(current, location)?
+    if current.starts_with("https://") && next.scheme != "https" { fail .Blocked }
+    next
+}
+
+@derive(Copy, Eq)
+priv enum Charset { Utf8, Windows1252 }
+
+priv fn response_charset(header: str) -> Charset fails { FetchError } {
+    let declared: Option<Charset> = .None
+    for parameter in std.text.split_views(header, ";") {
+        let equals = parameter.find("=") ?? continue
+        if !std.text.eq_ignore_ascii_case(parameter[..equals].trim_view(), "charset") { continue }
+        let value = std.text.ascii_lower_str(parameter[equals + 1..].trim())
+        let label: view str = if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+            value[1..value.len() - 1].trim_view()
+        } else { value }
+        // Web content uses the Windows-1252 mapping for ISO-8859-1 labels.
+        let charset: Charset = match label {
+            "utf-8" | "utf8" | "us-ascii" => .Utf8,
+            "iso-8859-1" | "iso8859-1" | "latin1" | "windows-1252" | "cp1252" => .Windows1252,
+            _ => fail .UnsupportedCharset,
+        }
+        if declared is .Some(previous) && previous != charset { fail .UnsupportedCharset }
+        declared = .Some(charset)
+    }
+    declared ?? .Utf8
+}
+
+// Each Windows-1252 byte expands to at most three UTF-8 bytes. Convert large
+// inputs in independent slices to bound temporary storage during conversion.
+priv fn decode_windows_1252(body: [u8], limit: u64) -> str fails { FetchError } {
+    if body.len() <= limit / 3 { return std.text.from_windows_1252(body) }
+    let source = ""
+    let at = 0u64
+    while at < body.len() {
+        let end = std.num.min(body.len(), at + 65_536)
+        let part = std.text.from_windows_1252(body[at..end])
+        if part.len() > limit - source.len() { fail .TooLarge }
+        source.push(part)
+        at = end
+    }
+    source
+}
+
+fn decode(move reply: http.ClientResponse, kind: Kind = .Document) -> str fails { FetchError } {
+    if !reply.is_ok() { fail .Status(reply.status) }
+    let header = single_header(reply.headers, "Content-Type") ?? fail .UnsupportedType
+    let end = header.find(";") ?? header.len()
+    let media = std.text.ascii_lower_str(header[..end].trim())
+    let valid = match kind {
+        .Document => media == "text/html" || media == "application/xhtml+xml",
+        .Style => media == "text/css",
+        .Script => media == "text/javascript" || media == "application/javascript",
+        .Media => match media {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" |
+            "audio/wav" | "audio/x-wav" | "audio/wave" | "video/x-msvideo" => true,
+            _ => false,
+        },
+    }
+    if !valid { fail .UnsupportedType }
+    let limit = kind.limit()
+    if reply.body.len() > limit { fail .TooLarge }
+    if reply.headers.contains("Content-Encoding") {
+        let encoding = single_header(reply.headers, "Content-Encoding") ?? fail .UnsupportedType
+        if !std.text.eq_ignore_ascii_case(encoding.trim_view(), "identity") {
+            reply.body = http.decode_content(encoding, reply.body, limit, MAX_ZSTD_WINDOW) catch {
+                http.ResponseError.BodyTooLarge { .. } => fail .TooLarge,
+                _ => fail .UnsupportedType,
+            }
+        }
+    }
+    if kind == .Media { return "data:${media};base64,${std.enc.base64_str(reply.body, .Standard)}" }
+    // A UTF-8 byte order mark takes precedence over the HTTP charset.
+    if std.bytes.starts_with(reply.body, [0xef, 0xbb, 0xbf]) {
+        return std.bytes.to_str(reply.body[3..]) ?? fail .InvalidUtf8
+    }
+    if response_charset(header)? == .Windows1252 && !std.bytes.is_ascii(reply.body) {
+        return decode_windows_1252(reply.body, limit)?
+    }
+    std.bytes.Bytes.from_vec(move reply.body).into_str() ?? fail .InvalidUtf8
+}
+
+priv fn transport_error(error: http.ClientError) -> FetchError {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .Timeout,
+            .Tls { .. } => .Tls,
+            .PrivateAddress { .. } => .Blocked,
+            .InvalidUrl { .. } => .InvalidUrl,
+            _ => .Network,
+        },
+        .Response { kind, .. } => if kind is .BodyTooLarge { .TooLarge } else { .Network },
+    }
+}
+
+fn request(url: std.url.Url, kind: Kind, post: Option<str>, cookies: Option<str>, remaining_ms: u64)
+        -> http.ClientRequest fails { FetchError } {
+    let outgoing = if post is .Some(data) {
+        if data.len() > MAX_FORM_BYTES { fail .FormTooLarge }
+        let form = http.ClientRequest.post(url.text).with_text_body(data)
+        form.headers.set("Content-Type", "application/x-www-form-urlencoded") ?? fail .Network
+        form.headers.set("Origin", url.origin()) ?? fail .Network
+        form
+    } else {
+        http.ClientRequest.get(url.text)
+    }
+    let accept = match kind {
+        .Document => "text/html, application/xhtml+xml",
+        .Style => "text/css",
+        .Script => "text/javascript, application/javascript",
+        .Media => "image/png, image/jpeg, image/webp, image/gif, image/bmp, audio/wav, video/x-msvideo",
+    }
+    if cookies is .Some(header) { outgoing.headers.set("Cookie", header) ?? fail .Network }
+    outgoing.headers.set("User-Agent", "Clox/0.1") ?? fail .Network
+    outgoing.headers.set("Accept", accept) ?? fail .Network
+    outgoing.headers.set("Accept-Encoding", "gzip, deflate") ?? fail .Network
+    (move outgoing)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5_000, headers_ms: 5_000, idle_ms: 5_000, total_ms: remaining_ms,
+        })
+        .with_max_response_bytes(kind.limit())
+}
+
+// Each hop gets its own transport policy, including a fresh check of every
+// resolved address. Only the canonical loopback literal can use a local socket.
+priv fn send(url: std.url.Url, request: http.ClientRequest) -> http.ClientResponse
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+        fails { FetchError } {
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: url.host == "127.0.0.1" }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        http.Client.execute(request) catch { error => fail transport_error(error) }
+    }
+}
+
+/// One navigation, including redirects, shares a time budget. The HTTP client
+/// loads the OS trust roots and checks the certificate for each HTTPS host.
+pub fn navigate(mut session: Session, url: str, post: Option<str>, initiator: str = "", form: bool = false)
+        -> Response
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+        fails { FetchError } {
+    let load = Load.start(initiator, url, .Document, post, form)?
+    let timer = std.time.Timer.start()
+    loop {
+        let reply = load.submit(session, timer)?
+        session.receive(load.current, reply.headers, std.time.wall_ns() / 1_000_000_000)?
+        if !http.is_redirect(reply.status) {
+            let policy = document_policy(reply.headers)
+            return Response {
+                url: move load.current.text, source: decode(move reply)?,
+                passive: policy is .None, policy: policy ?? clox_core.WebPolicy {},
+            }
+        }
+        load.follow(reply)?
+    }
+}
+
+/// Read-only cookie snapshots let sibling loads run in parallel without
+/// exchanging credentials or overwriting cookies set by a new navigation.
+pub fn resource(session: Session, base: str, href: str, kind: Kind) -> str
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+        fails { FetchError } {
+    if kind == .Document { fail .Blocked }
+    let load = Load.start(base, href, kind, .None, false)?
+    let timer = std.time.Timer.start()
+    loop {
+        let reply = load.submit(session, timer)?
+        if !http.is_redirect(reply.status) { return decode(move reply, kind)? }
+        load.follow(reply)?
+    }
+}
+
+struct Load {
+    current: std.url.Url,
+    restricted: bool,
+    kind: Kind = .Document,
+    post: Option<str> = .None,
+    cookies: bool = true,
+    hops: u64 = 0,
+}
+
+fn Load.start(base: str, href: str, kind: Kind, post: Option<str>, form: bool) -> Load fails { FetchError } {
+    let current = target(base, href)?
+    let restricted = kind != .Document || form || post is .Some(_)
+    if restricted && base.is_empty() { fail .Blocked }
+    let same = base.is_empty() || origin(base)? == current.origin()
+    if restricted && !same { fail .Blocked }
+    Load { current, restricted, kind, cookies: same, post: post.clone() }
+}
+
+priv fn Load.submit(load: Load, session: Session, timer: std.time.Timer) -> http.ClientResponse
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+        fails { FetchError } {
+    let elapsed_ms = timer.elapsed_ms()
+    if elapsed_ms >= TOTAL_MS { fail .Timeout }
+    let header: Option<str> = if load.cookies {
+        session.header(load.current, std.time.wall_ns() / 1_000_000_000)
+    } else { .None }
+    let req = request(load.current, load.kind, load.post, header, TOTAL_MS - elapsed_ms)?
+    send(load.current, req)?
+}
+
+fn Load.follow(mut load: Load, reply: http.ClientResponse) fails { FetchError } {
+    if load.hops == MAX_REDIRECTS { fail .Redirect }
+    let next = redirect(load.current.text, reply.headers)?
+    if load.current.origin() != next.origin() {
+        if load.restricted { fail .Blocked }
+        load.cookies = false
+    }
+    if http.redirects_to_get(reply.status, .Post) { load.post = .None }
+    load.current = move next
+    load.hops += 1
+}
+
+pub fn fetch(url: str) -> Response
+        needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
+        fails { FetchError } {
+    let session = Session {}
+    navigate(mut session, url, .None)?
+}

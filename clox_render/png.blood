@@ -1,0 +1,30 @@
+namespace clox_render
+
+priv fn chunk(mut output: std.bytes.Bytes, kind: str, data: [u8]) {
+    output.push_u32_be(data.len().to_u32())
+    output.push_str(kind)
+    output.push_bytes(data)
+    output.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), data))
+}
+
+/// Encode the opaque RGBA framebuffer without changing its row order or colors.
+priv fn png(pixels: [u8], width: u64, height: u64) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push_bytes([8u8, 6, 0, 0, 0])
+    chunk(mut output, "IHDR", header)
+
+    let stride = width * 4
+    let rows = std.bytes.Bytes.with_capacity(height * (stride + 1))
+    for y in 0..height {
+        rows.push_byte(0)
+        rows.push_bytes(pixels[y * stride..(y + 1) * stride])
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(rows, 1)
+    chunk(mut output, "IDAT", compressed)
+    chunk(mut output, "IEND", [])
+    output
+}

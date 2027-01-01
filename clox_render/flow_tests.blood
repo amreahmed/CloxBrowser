@@ -1,0 +1,36 @@
+namespace clox_render
+
+test "automatic direction aligns mixed TrueType text and respects authored leading and alignment" {
+    provide { std.sys.Host } {
+        let source = r#"<div dir="auto" style="line-height:32px">12 س</div><div style="line-height:2;text-align:center">W</div>"#
+        let doc = clox_engine.parse(source)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_page(doc, styles, fonts, 300, 80, 0)?
+        assert page.content_height == 64 && page.items.len() == 5
+        let .Letter(first) = page.items[0] else { assert false; return }
+        let .Letter(last) = page.items[3] else { assert false; return }
+        assert first.rtl && first.y == 0 && first.height == 32
+        assert last.code == '2' && last.x + last.width.to_u64() == 300
+        let .Letter(center) = page.items[4] else { assert false; return }
+        assert center.y == 32 && center.height == 32
+        assert center.x == (300 - center.width.to_u64()) / 2
+    }
+}
+
+test "a changed flex child needs full reflow and moves subsequent links" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse(r#"<main style="display:flex"><div>i</div><a href="a">A</a></main>"#)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_editable(doc, styles, fonts, 300, 80, 0, 0, 0)?
+        let .Letter(old) = page.items[1] else { assert false; return }
+        doc.nodes[3].text = "WWW"
+        assert !clox_engine.refresh_text(mut page, doc, styles, fonts, 2)
+        let next = clox_engine.layout_editable(doc, styles, fonts, 300, 80, 0, 0, 0)?
+        let .Letter(current) = next.items[3] else { assert false; return }
+        assert current.link == 4 && current.x > old.x
+    }
+}

@@ -1,0 +1,180 @@
+namespace clox_local
+
+// Keep host filesystem access outside the engine. Read only the faces used by a
+// document and share their parsed tables and glyph masks between windows/tabs.
+priv fn load(mut fonts: clox_engine.Fonts, family: clox_engine.Family, bold: bool, path: str)
+        -> bool needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) else {
+        return false
+    }
+    fonts.insert(family, bold, bytes.into_vec())
+}
+
+pub fn ensure_face(mut fonts: clox_engine.Fonts, family: clox_engine.Family, bold: bool)
+        -> bool needs { std.sys.Fs } {
+    if fonts.has(family, bold) { return true }
+    if std.path.host_flavor() is .Windows {
+        let name = match family {
+            .Serif => if bold { "timesbd" } else { "times" },
+            .Sans => if bold { "arialbd" } else { "arial" },
+            .Mono => if bold { "courbd" } else { "cour" },
+        }
+        return load(mut fonts, family, bold, "C:/Windows/Fonts/$name.ttf")
+    }
+    let name = match family { .Serif => "Serif", .Sans => "Sans", .Mono => "Mono" }
+    let weight = if bold { "Bold" } else { "Regular" }
+    for directory in ["liberation", "truetype/liberation2", "truetype/liberation", "TTF"] {
+        let path = "/usr/share/fonts/$directory/Liberation$name-$weight.ttf"
+        if load(mut fonts, family, bold, path) { return true }
+    }
+    let dejavu = if family == .Mono { "SansMono" } else { name }
+    let suffix = if bold { "-Bold" } else { "" }
+    for directory in ["truetype/dejavu", "TTF", "dejavu"] {
+        let path = "/usr/share/fonts/$directory/DejaVu$dejavu$suffix.ttf"
+        if load(mut fonts, family, bold, path) { return true }
+    }
+    let noto = if family == .Mono { "SansMono" } else { name }
+    load(mut fonts, family, bold, "/usr/share/fonts/noto/Noto$noto-$weight.ttf")
+}
+
+// CSS supplies lookup keys only. Paths come exclusively from the OS font
+// directories. Most pages need only generic faces and skip discovery entirely.
+priv struct Catalog {
+    paths: Map<str, str>,
+    scanned: bool = false,
+}
+
+priv fn compact(name: str) -> str {
+    let value = std.text.ascii_lower_str(name)
+    value.replace(" ", "").replace("-", "").replace("_", "")
+}
+
+priv fn Catalog.scan(mut catalog: Catalog, directory: str) needs { std.sys.Fs } {
+    let .Ok(report) = try std.fs_ops.walk_dir_report(directory) else { return }
+    for entry in report.entries {
+        if entry.is_dir || entry.path.len() < 5 { continue }
+        let .Ok(file) = try std.path.file_name(entry.path) else { continue }
+        if file.len() < 5 || !std.text.ascii_lower_str(file).ends_with(".ttf") { continue }
+        let key = compact(file[..file.len() - 4].clone())
+        if catalog.paths.len() >= 8192 { break }
+        catalog.paths.insert(move key, entry.path.clone())
+    }
+}
+
+priv fn Catalog.discover(mut catalog: Catalog) needs { std.sys.Fs } {
+    if catalog.scanned { return }
+    catalog.scanned = true
+    if std.path.host_flavor() is .Windows {
+        catalog.scan("C:/Windows/Fonts")
+    } else {
+        catalog.scan("/usr/local/share/fonts")
+        catalog.scan("/usr/share/fonts")
+    }
+}
+
+// Windows ships some faces under abbreviated filenames.
+priv fn font_stem(name: str, bold: bool) -> str {
+    match name {
+        "times new roman" => if bold { "timesbd" } else { "times" },
+        "courier new" => if bold { "courbd" } else { "cour" },
+        "segoe ui" => if bold { "segoeuib" } else { "segoeui" },
+        "consolas" => if bold { "consolab" } else { "consola" },
+        "arial" => if bold { "arialbd" } else { "arial" },
+        "tahoma" | "verdana" | "georgia" => if bold { "${name}b" } else { name.clone() },
+        _ => "",
+    }
+}
+
+priv fn Catalog.named(catalog: Catalog, mut fonts: clox_engine.Fonts, face: clox_engine.Typeface,
+                     name: str, bold: bool) -> bool needs { std.sys.Fs } {
+    if fonts.bind(face, name, face.family, bold) { return true }
+    let stem = compact(name)
+    let key = if bold { "${stem}bold" } else { "${stem}regular" }
+    let plain = if bold { "" } else { stem.clone() }
+    for candidate in [key, plain, font_stem(name, bold)] {
+        if candidate.is_empty() { continue }
+        let .Some(path) = catalog.paths.get_cloned(candidate) else { continue }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) else { continue }
+        if fonts.insert_named(name, face.family, bold, bytes.into_vec()) {
+            return fonts.bind(face, name, face.family, bold)
+        }
+    }
+    false
+}
+
+priv fn Catalog.resolve(mut catalog: Catalog, mut fonts: clox_engine.Fonts,
+                       face: clox_engine.Typeface, names: str) -> bool
+        needs { std.sys.Fs } fails { clox_engine.RenderError } {
+    let at = 0u64
+    while at < names.len() {
+        let name = std.text.ascii_lower_str(clox_engine.next_family(names, mut at)?.to_owned())
+        if clox_engine.generic_family(name) is .Some(family) {
+            let bold = face.bold && ensure_face(mut fonts, family, true)
+            if !bold && !ensure_face(mut fonts, family, false) { continue }
+            return fonts.bind(face, "", family, bold)
+        }
+        if fonts.bind(face, name, face.family, face.bold) { return true }
+        catalog.discover()
+        if catalog.named(mut fonts, face, name, face.bold) { return true }
+        if face.bold && catalog.named(mut fonts, face, name, false) { return true }
+    }
+    false
+}
+
+pub fn ensure_arabic(mut fonts: clox_engine.Fonts, text: str) needs { std.sys.Fs } {
+    if fonts.has_glyph(0xfe91) { return }
+    for code in text.chars() {
+        if code < 0x600 || (code > 0x8ff && code < 0xfb50) || code > 0xfefc { continue }
+        if std.path.host_flavor() is .Windows {
+            let _ = ensure_face(mut fonts, .Sans, false)
+            if !fonts.has_glyph(0xfe91) {
+                let _ = load_arabic(mut fonts, "Tahoma", "C:/Windows/Fonts/tahoma.ttf")
+            }
+        } else {
+            for directory in ["noto", "truetype/noto"] {
+                if load_arabic(mut fonts, "Noto Sans Arabic",
+                        "/usr/share/fonts/$directory/NotoSansArabic-Regular.ttf") { return }
+            }
+            for directory in ["truetype/dejavu", "TTF", "dejavu"] {
+                if load_arabic(mut fonts, "DejaVu Sans", "/usr/share/fonts/$directory/DejaVuSans.ttf") { return }
+            }
+        }
+        return
+    }
+}
+
+priv fn load_arabic(mut fonts: clox_engine.Fonts, name: str, path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) else { return false }
+    fonts.insert_named(name, .Sans, false, bytes.into_vec())
+}
+
+pub fn load_fonts(mut fonts: clox_engine.Fonts, doc: clox_engine.Document, styles: [clox_engine.Style])
+        needs { std.sys.Fs } fails { clox_engine.RenderError } {
+    let attempted = [false, false, false, false, false, false]
+    let catalog = Catalog { paths: Map.new() }
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].tag != "#text" && !doc.nodes[i].is_value() { continue }
+        let face = styles[i].face
+        if face.stack != 0 {
+            if fonts.resolved(face) || catalog.resolve(mut fonts, face, styles[i].families(doc))? { continue }
+        }
+        let base = match face.family { .Serif => 0u64, .Sans => 2u64, .Mono => 4u64 }
+        let slot = if face.bold { base + 1 } else { base }
+        if !attempted[slot] {
+            attempted[slot] = true
+            if !ensure_face(mut fonts, face.family, face.bold) && face.bold {
+                let _ = ensure_face(mut fonts, face.family, false)
+            }
+        }
+        if face.stack != 0 {
+            let _ = fonts.bind(face, "", face.family, face.bold && fonts.has(face.family, true))
+        }
+    }
+    if fonts.is_empty() && !ensure_face(mut fonts, .Sans, false) { fail .MissingFont }
+    ensure_arabic(mut fonts, doc.title)
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].tag == "select" || !doc.nodes[i].text.is_empty() {
+            ensure_arabic(mut fonts, doc.caption(i))
+        }
+    }
+}

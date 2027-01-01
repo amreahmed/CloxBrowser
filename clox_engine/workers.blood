@@ -1,0 +1,214 @@
+namespace clox_engine
+
+// Dedicated workers get private globals and object arenas. Boot, requests
+// and replies are separate turns on the renderer's bounded task queue.
+struct MessageHandler {
+    param: str,
+    body: str,
+}
+
+struct Worker {
+    active: bool = true,
+    bindings: Map<str, Binding> = Map.new(),
+    objects: Vec<ScriptObject> = [],
+    handler: Option<MessageHandler> = .None,
+    page_handler: Option<MessageHandler> = .None,
+}
+
+@derive(Copy, Eq)
+enum MessageKind { Start, Request, Reply }
+
+struct WorkerMessage {
+    id: u64,
+    kind: MessageKind,
+    data: ScriptValue,
+    objects: Vec<ScriptObject> = [],
+    bytes: u64 = 0,
+}
+
+// Snapshot only reachable plain objects and arrays at postMessage time.
+// Assign the destination slot before following edges to preserve aliases
+// and cycles. No live object index crosses between arenas.
+priv struct MessageClone {
+    slots: Map<u64, u64> = Map.new(),
+    queue: Vec<u64> = [],
+    bytes: u64 = 0,
+}
+
+priv fn MessageClone.value(mut graph: MessageClone, item: ScriptValue, mut target: Vec<ScriptObject>)
+        -> ScriptValue fails { RenderError } {
+    match item {
+        .Object(id) => {
+            if graph.slots.get_view(id) is .Some(slot) { return .Object(slot) }
+            graph.bytes += 32
+            if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
+            let slot = allocate_slot(mut target, ScriptObject { props: Map.new() })?
+            graph.slots.insert(id, slot)
+            graph.queue.push(id)
+            return .Object(slot)
+        },
+        .Text(text) => { graph.bytes += text.len() },
+        .Boolean(_) | .Number(_) | .Decimal(_) | .NaN | .Null | .Undefined => {},
+        _ => fail .UnsupportedScript,
+    }
+    if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
+    item.clone()
+}
+
+priv fn MessageClone.transfer(mut graph: MessageClone, data: ScriptValue, source: [ScriptObject],
+                              mut target: Vec<ScriptObject>) -> ScriptValue fails { RenderError } {
+    let result = graph.value(data, mut target)?
+    let i = 0u64
+    while i < graph.queue.len() {
+        let id = graph.queue[i]
+        let object = source[id]
+        if object.worker_id is .Some(_) || object.boxed is .Some(_) || !object.exception.is_empty() {
+            fail .UnsupportedScript
+        }
+        let slot = graph.slots.get_view(id) ?? fail .UnsupportedScript
+        target[slot].length = object.length
+        for key in object.props.keys_view() {
+            graph.bytes += key.len() + 16
+            if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
+            let item = object.props.get_view(key) ?? fail .UnsupportedScript
+            let value = graph.value(item, mut target)?
+            target[slot].props.insert(key.clone(), move value)
+        }
+        i += 1
+    }
+    result
+}
+
+priv fn Script.queue_message(mut s: Script, id: u64, kind: MessageKind, data: ScriptValue)
+        fails { RenderError } {
+    if s.timers.added.len() >= 64 || s.timers.next_id > 2147483647 { fail .Limit }
+    let graph = MessageClone {}
+    let objects: Vec<ScriptObject> = []
+    let snapshot = graph.transfer(data, s.objects, mut objects)?
+    let message = WorkerMessage { id, kind, data: move snapshot, objects: move objects, bytes: graph.bytes }
+    // Negative IDs keep clearTimeout from consuming a worker message.
+    let task = Timer {
+        id: -s.timers.next_id, due_ms: s.now_ms, period_ms: 0, body: "",
+        message: .Some(move message),
+    }
+    s.timers.next_id += 1
+    s.timers.added.push(move task)
+}
+
+fn Script.new_worker(mut s: Script, url: str) -> ScriptValue fails { RenderError } {
+    if s.worker_id is .Some(_) { fail .UnsupportedScript }
+    let id = s.workers.len()
+    if id >= 4 || url.len() > MAX_SCRIPT_BYTES { fail .Limit }
+    let comma = url.find(",") ?? fail .UnsupportedScript
+    let header = std.text.ascii_lower_str(url[..comma].clone())
+    let encoded = header.ends_with(";base64")
+    let end = if encoded { header.len() - 7 } else { header.len() }
+    let mime = header[..end]
+    if mime != "data:text/javascript" && mime != "data:application/javascript" { fail .UnsupportedScript }
+    let bytes = std.enc.percent_decode_bytes(url[comma + 1..]) ?? fail .UnsupportedScript
+    if encoded { bytes = std.enc.base64_decode_vec(bytes, .Standard) ?? fail .UnsupportedScript }
+    let source = bytes.into_str() ?? fail .UnsupportedScript
+    s.workers.push(Worker {})
+    s.queue_message(id, .Start, .Text(move source))?
+    s.allocate_object(ScriptObject { props: Map.new(), worker_id: .Some(id) })?
+}
+
+fn Script.message_handler(mut s: Script, doc: Document) -> MessageHandler fails { RenderError } {
+    if s.mode != .Load || !s.take('=')? { fail .UnsupportedScript }
+    if s.take_keyword("function")? {
+        let callback = s.function_literal(doc, "", false)?
+        let .Function { params, body, .. } = move callback else { fail .UnsupportedScript }
+        if params.len() > 1 { fail .UnsupportedScript }
+        return MessageHandler { param: params.pop() ?? "", body: move body }
+    }
+    let parens = s.take('(')?
+    let param = ""
+    if !parens || !s.take(')')? {
+        param = s.name()?
+        if reserved_name(param) || (parens && !s.take(')')?) { fail .UnsupportedScript }
+    }
+    s.skip()?
+    if !s.source.matches_at(s.at, "=>") { fail .UnsupportedScript }
+    let arrow = s.at
+    s.at += 2
+    s.skip()?
+    let body = if s.source.matches_at(s.at, "{") {
+        s.at = arrow
+        s.callback(doc)?
+    } else {
+        let start = s.at
+        s.mode = .CheckBody
+        s.statement(doc)?
+        s.mode = .Load
+        s.source[start..s.at].clone()
+    }
+    MessageHandler { param: move param, body: move body }
+}
+
+fn Script.worker_member(mut s: Script, doc: Document, id: u64, name: str) fails { RenderError } {
+    if name == "onmessage" {
+        let handler = s.message_handler(doc)?
+        if !s.skipping() && s.workers[id].active { s.workers[id].page_handler = .Some(move handler) }
+        return
+    }
+    if !s.take('(')? { fail .UnsupportedScript }
+    if name == "postMessage" { return s.post_message(doc, id, false)? }
+    if name != "terminate" || !s.take(')')? { fail .UnsupportedScript }
+    if !s.skipping() { s.workers[id] = Worker { active: false } }
+}
+
+fn Script.post_message(mut s: Script, doc: Document, id: u64, reply: bool) fails { RenderError } {
+    let data = s.expression(doc)?
+    if !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() || (!reply && !s.workers[id].active) { return }
+    match try s.queue_message(id, if reply { .Reply } else { .Request }, data) {
+        .Ok(_) => {},
+        .Err(.UnsupportedScript) => { let _ = s.raise("DOMException", "DataCloneError")? },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn Script.run_message(mut s: Script, doc: Document, move handler: MessageHandler, message: WorkerMessage)
+        fails { RenderError } {
+    if !handler.param.is_empty() {
+        let event = ScriptObject { props: Map.new() }
+        let graph = MessageClone {}
+        event.props.insert("data", graph.transfer(message.data, message.objects, mut s.objects)?)
+        let value = s.allocate_object(move event)?
+        s.locals.insert(move handler.param, Binding { constant: false, value: move value })
+    }
+    s.source = move handler.body
+    s.execute(doc)?
+}
+
+fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) fails { RenderError } {
+    let id = message.id
+    if !s.workers[id].active { return }
+    if message.kind == .Reply {
+        let .Some(callback) = s.workers[id].page_handler else { return }
+        return s.run_message(doc, callback.clone(), message)?
+    }
+    let empty: Map<str, Binding> = Map.new()
+    let scopes: Vec<TimerScope> = []
+    let blank = Document { nodes: [], css: "", policy: doc.policy }
+    let worker = Script {
+        source: "", worker_id: .Some(id), globals: empty, scopes, locals: Map.new(),
+        bindings: std.mem.take(mut s.workers[id].bindings), objects: std.mem.take(mut s.workers[id].objects),
+        writes: Map.new(), listeners: [], now_ms: s.now_ms,
+        timers: TimerEdits { next_id: s.timers.next_id },
+    }
+    if message.kind == .Start {
+        let .Text(source) = message.data else { fail .UnsupportedScript }
+        worker.source = source.clone()
+        worker.execute(blank)?
+        s.workers[id].handler = worker.worker_handler.take()
+    } else if s.workers[id].handler is .Some(callback) {
+        worker.mode = .Dispatch
+        worker.run_message(blank, callback.clone(), message)?
+    }
+    worker.validate_bindings(Set.with_capacity(0))?
+    s.workers[id].objects = move worker.objects
+    s.workers[id].bindings = move worker.bindings
+    s.timers.next_id = worker.timers.next_id
+    for timer in move worker.timers.added { s.timers.added.push(move timer) }
+}

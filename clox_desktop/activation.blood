@@ -1,0 +1,103 @@
+namespace clox_desktop
+
+// Only a validated remote submit can request a brokered navigation.
+fn Browser.submit_form(mut b: Browser) -> bool needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let index = b.active
+    let node = b.tabs[index].focused_link
+    let form = b.tabs[index].page.doc.form_owner(node)
+    if form == 0 { return false }
+    let invalid = b.tabs[index].page.doc.invalid_field(form)
+    if invalid == 0 {
+        let _ = b.dispatch_event(form, .Submit)?
+        return true
+    }
+    b.pressed_link = invalid
+    if b.dispatch_event(invalid, .Invalid)? || b.pressed_link == 0 { return true }
+    if b.tabs[index].focused_link != b.pressed_link {
+        b.leave_control()?
+        let target = b.pressed_link
+        b.blur_page()
+        if target == 0 { return true }
+        b.tabs[index].focused_link = target
+        if b.tabs[index].field() != 0 { b.tabs[index].select_field(0, 0) }
+        b.fire(.Focus)?
+    }
+    b.notice = "Complete the required field."
+    true
+}
+
+priv fn Browser.toggle(mut b: Browser, radio: bool) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let index = b.active
+    let node = b.tabs[index].focused_link
+    let before = b.tabs[index].page.doc.checked(node)
+    // A click handler sees the tentative state. Track the old radio by DOM
+    // position too, so cancellation survives a tree edit during the click.
+    b.pressed_link = if radio { b.tabs[index].page.doc.checked_peer(node) } else { 0u64 }
+    b.tabs[index].page.doc.set_checked(node, radio || !before)
+    let cancelled = b.dispatch_event(node, .Click)?
+    let current = b.tabs[index].focused_link
+    let previous = b.pressed_link
+    b.pressed_link = 0
+    if cancelled {
+        if current != 0 { b.tabs[index].page.doc.set_checked(current, before) }
+        if previous != 0 { b.tabs[index].page.doc.set_checked(previous, true) }
+    }
+    if previous != 0 { b.refresh_field(previous, 0) }
+    if current == 0 { return }
+    b.refresh_field(current, 0)
+    if !cancelled && b.tabs[index].page.doc.checked(current) != before {
+        b.fire(.Input)?
+        b.fire(.Change)?
+    }
+}
+
+fn Browser.activate_control(mut b: Browser, reverse: bool)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let index = b.active
+    let node = b.tabs[index].focused_link
+    if node == 0 { return }
+    let kind = b.tabs[index].page.doc.control_kind(node)
+    if kind == .Checkbox || kind == .Radio {
+        b.toggle(kind == .Radio)?
+        return
+    }
+    if b.dispatch_event(node, .Click)? { return }
+    let current = b.tabs[index].focused_link
+    if current == 0 { return }
+    if b.tabs[index].page.doc.nodes[current].tag == "audio" || b.tabs[index].page.doc.nodes[current].tag == "video" {
+        b.playback.request = current
+    } else if kind == .Submit {
+        let _ = b.submit_form()?
+    } else if kind == .Select && b.tabs[index].page.doc.choose(current, reverse) {
+        let caption = b.tabs[index].page.doc.caption(current).to_owned()
+        b.ensure_text_font(caption)?
+        b.fire(.Input)?
+        b.fire(.Change)?
+    }
+    b.sync_focus(true)?
+}
+
+priv fn key_name(key: u32, shift: bool) -> str {
+    match key {
+        8 => "Backspace", 9 => "Tab", 13 | 0x40000058 => "Enter", 27 => "Escape", 127 => "Delete",
+        0x4000004a => "Home", 0x4000004d => "End", 0x4000004f => "ArrowRight",
+        0x40000050 => "ArrowLeft", 0x40000051 => "ArrowDown", 0x40000052 => "ArrowUp",
+        _ => {
+            if key < 32 || key > 0x10ffff { return "Unidentified" }
+            let value = ""
+            let upper = shift && key >= 'a' && key <= 'z'
+            value.push_scalar(if upper { key - 32 } else { key })
+            value
+        },
+    }
+}
+
+fn Browser.page_key(mut b: Browser, key: u32, shift: bool) -> bool
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let node = b.tabs[b.active].focused_link
+    if node == 0 || !b.tabs[b.active].page.listens(node, .Keydown) { return false }
+    let name = key_name(key, shift)
+    let result = b.apply_task(.Key { node, key: name })?
+    b.cancel_text = result.prevented && key >= 32 && key < 0x110000
+    result.prevented || b.tabs[b.active].focused_link == 0
+}

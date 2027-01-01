@@ -1,0 +1,213 @@
+namespace clox_desktop
+
+test "mixed direction pointer selection copies the logical Arabic source at every display scale" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 264)
+        let doc = clox_engine.parse_local(
+            "<div style='direction:rtl;font-size:32px'>سلام ABC 123</div><input dir=rtl>")?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        let .Letter(ligature) = b.layout.items[9] else { assert false; return }
+        assert ligature.code == 0xfefc
+        let y = TOOLBAR_BOTTOM + ligature.y + 2
+        for scale in [1.0f32, 1.25f32, 1.5f32, 2.0f32] {
+            b.density = scale
+            let right = ligature.x + ligature.width.to_u64() - 1
+            assert b.handle(.Down { x: right, y })?
+            assert b.handle(.Motion { x: ligature.x, y })?
+            let _ = b.handle(.Up { x: ligature.x, y })?
+            assert b.tabs[0].selected() == "لا"
+            let frame = b.frame()?
+            assert frame.width == frame.pixel(b.width)
+        }
+        b.move_focus(false)?
+        assert b.handle(.Text { value: "سلام" })?
+        let field = b.layout.controls[0]
+        let row = TOOLBAR_BOTTOM + field.y + 2
+        assert b.handle(.Down { x: field.x + field.width - 1, y: row })?
+        assert b.handle(.Motion { x: field.x + 1, y: row })?
+        let _ = b.handle(.Up { x: field.x + 1, y: row })?
+        assert b.tabs[0].selected() == "سلام"
+    }
+}
+
+test "a local page receives edits and button activations in its own tab until reload" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 264)
+        b.open("fixtures/manifest.html", .NewTab)?
+        assert b.layout.links.len() == 4 && b.tabs[0].page.title == "Ferry (17)"
+        let field = b.layout.links[0].node
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].field() == field && b.tabs[0].selected() == "Nadia"
+        assert b.handle(.Text { value: "Mira" })?
+        let status = clox_engine.element_by_id(b.tabs[0].page.doc, "status") ?? 0
+        assert b.tabs[0].page.doc.nodes[status + 1].text == "Mira is next in line."
+        assert !b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        b.move_focus(false)?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.title == "Ferry (18)"
+        assert b.tabs[0].page.doc.nodes[status + 1].text == "Mira boarded."
+        b.open("fixtures/manifest.html", .NewTab)?
+        assert b.tabs[1].page.title == "Ferry (17)" && b.tabs[1].page.doc.nodes[field].text == "Nadia"
+        assert b.handle(.Key { key: 9, ctrl: true, shift: false, alt: false })?
+        assert b.handle(.Key { key: 32, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.title == "Ferry (19)" && b.tabs[0].history.len() == 1
+        assert b.tabs[0].page.doc.nodes[field].text == "Mira"
+        b.move_focus(false)?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.title == "Ferry (17)" && b.tabs[0].page.doc.nodes[field].text == "Nadia"
+        b.move_focus(true)?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.title == "Ferry (18)"
+        assert b.handle(.Key { key: 'r', ctrl: true, shift: false, alt: false })?
+        assert b.tabs[0].page.title == "Ferry (17)" && b.tabs[0].focused_link == 0
+        assert b.tabs[0].history.len() == 1
+    }
+}
+
+test "pointer presses on padded controls require matching releases and support field selection" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(960, 720)
+        b.open("fixtures/manifest.html", .NewTab)?
+        let field = b.layout.controls[0]
+        let button = b.layout.controls[1]
+        let x = button.x + 2
+        let y = button.y + TOOLBAR_BOTTOM + 2
+        assert b.handle(.Down { x, y })?
+        assert !b.handle(.Up { x: x + button.width, y })?
+        assert b.tabs[0].page.title == "Ferry (17)"
+        assert b.handle(.Down { x, y })?
+        assert b.handle(.Up { x, y })?
+        assert b.tabs[0].page.title == "Ferry (18)"
+        let row = field.y + TOOLBAR_BOTTOM + 3
+        assert b.handle(.Down { x: field.x + 1, y: row })?
+        assert b.handle(.Motion { x: field.x + field.width, y: row })?
+        let _ = b.handle(.Up { x: field.x + field.width, y: row })?
+        assert b.tabs[0].selected() == "Nadia"
+        assert b.handle(.Text { value: "Léa" })?
+        let frame = b.frame()?
+        assert frame.width == 960 && b.tabs[0].page.doc.nodes[field.node].text == "Léa"
+        assert b.handle(.Key { key: 'l', ctrl: true, shift: false, alt: false })?
+        assert b.tabs[0].field() == 0 && b.address.editing
+        assert b.handle(.Text { value: "draft" })?
+        assert b.address.value == "draft" && b.tabs[0].page.doc.nodes[field.node].text == "Léa"
+    }
+}
+
+test "overlapping controls receive clicks in reverse paint order" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 300)
+        let doc = clox_engine.parse_local(
+            "<div style='height:1px'><button>First</button></div><button>Second</button>")?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        let first = b.layout.controls[0]
+        let second = b.layout.controls[1]
+        assert second.y + 2 < first.y + first.height
+        assert b.handle(.Down { x: second.x + 2, y: TOOLBAR_BOTTOM + second.y + 2 })?
+        assert b.tabs[0].focused_link == second.node
+    }
+}
+
+test "a field clipped by a background resize loses focus before receiving text" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(600, 480)
+        let doc = clox_engine.parse_local("<input value='Draft' style='margin:160px'>")?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.tabs[0].selected() == "Draft"
+        b.open("fixtures/first-light.html", .NewTab)?
+        assert b.handle(.Resize { width: 280, height: 480 })?
+        b.activate(0)?
+        assert b.layout.links.is_empty()
+        assert !b.handle(.Text { value: "x" })?
+        assert b.tabs[0].field() == 0 && b.tabs[0].page.doc.nodes[1].text == "Draft"
+    }
+}
+
+test "releasing a drag after scrolling the field away preserves the caret" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 230)
+        let doc = clox_engine.parse_local("<input value='Draft'><div style='height:600px'></div>")?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        let field = b.layout.controls[0]
+        let x = field.x + field.width - 2
+        let y = TOOLBAR_BOTTOM + field.y + 2
+        assert b.handle(.Down { x, y })?
+        let caret = b.tabs[0].selection.focus
+        assert (caret & 0xffffffff) == 5
+        assert b.handle(.Wheel { delta: 200 })?
+        assert b.layout.controls.is_empty()
+        let _ = b.handle(.Up { x, y })?
+        assert !b.dragging && b.tabs[0].selection.focus == caret
+    }
+}
+
+test "field editing preserves Unicode, clips long values and isolates page selection" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(270, 200)
+        let doc = clox_engine.parse_local("<p>Start</p><input style='width:85px'><p>End</p>")?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        let node = b.tabs[0].field()
+        assert b.handle(.Text { value: "é🌐 z" })?
+        assert b.handle(.Key { key: 0x4000004a, ctrl: false, shift: false, alt: false })?
+        assert b.handle(.Key { key: 0x4000004f, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].selected() == "é"
+        assert b.handle(.Key { key: 8, ctrl: false, shift: false, alt: false })?
+        assert b.handle(.Key { key: 127, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.doc.nodes[node].text == " z"
+        assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+        assert b.handle(.Text { value: "two\nlines" })?
+        assert b.tabs[0].selected() == " z" && !b.notice.is_empty()
+        assert b.handle(.Text { value: "é".repeat(4096) })?
+        assert b.notice.is_empty()
+        assert b.handle(.Text { value: "a" })?
+        assert !b.notice.is_empty() && b.tabs[0].page.doc.nodes[node].text.len() == 8192
+        assert b.handle(.Resize { width: 240, height: 220 })?
+        let box = b.layout.controls[0]
+        let x = box.x + 10
+        let y = box.y + TOOLBAR_BOTTOM + 10 - b.scroll()
+        assert b.handle(.Down { x, y })?
+        let caret = b.tabs[0].selection.focus
+        assert (caret & 0xffffffff) > 8000
+        let _ = b.handle(.Up { x, y })?
+        assert b.tabs[0].selection.focus == caret && b.tabs[0].selected() == ""
+        assert b.handle(.Key { key: 27, ctrl: false, shift: false, alt: false })?
+        assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+        assert b.tabs[0].selected() == "Start\nEnd"
+        let _ = b.frame()?
+    }
+}
+
+test "handler errors preserve the edit and a retry can insert text before the field" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 320)
+        let doc = clox_engine.parse_local(r#"<p id=out></p><input id=name><script>
+          let count = 0;
+          document.getElementById('name').addEventListener('input', () => {
+            count = count + 1;
+            document.title = count;
+            document.getElementById('out').textContent = count;
+            document.getElementById('name').value = document.getElementById('name').value + '!';
+          });
+        </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.handle(.Text { value: "a".repeat(8192) })?
+        assert b.notice.contains("handler failed") && b.tabs[0].page.title == "local.html"
+        assert b.tabs[0].field() == 2 && b.tabs[0].page.doc.nodes[2].text.len() == 8192
+        assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+        assert b.handle(.Text { value: "A" })?
+        assert b.notice.is_empty() && b.tabs[0].page.title == "1"
+        assert b.tabs[0].field() == 3 && b.tabs[0].page.doc.nodes[2].text == "1"
+        assert b.tabs[0].page.doc.nodes[3].text == "A!"
+        assert b.handle(.Text { value: "b" })?
+        assert b.tabs[0].page.doc.nodes[3].text == "A!b!" && b.tabs[0].page.title == "2"
+        let _ = b.frame()?
+    }
+}

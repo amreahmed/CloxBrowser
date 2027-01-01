@@ -1,0 +1,170 @@
+namespace clox_engine
+
+test "CSS specificity, source order and inline declarations resolve per property" {
+    let doc = parse(r#"<style>
+        #notice { color: #12Ab34; padding: 0; margin: 4px }
+        .a { color: blue; background: red; margin: 8px }
+        .b { background-color: #4aF }
+        P, h1 { color: black; padding: 2px; width: 40px }
+    </style><p id="notice" class="b a" style="margin: 2px; margin: 1px">x</p>"#)?
+    let styles = compute_styles(doc)?
+    let p = styles[1]
+    assert p.color == 0x12ab34ff
+    assert p.background == 0x44aaffff
+    assert p.padding == 0 && p.margin == 1
+    assert p.width == 40 && p.height == 0
+}
+
+test "CSS inherits only text properties and matches whole case-sensitive class tokens" {
+    let doc = parse(r#"<style>
+        .Hot { COLOR: red; font-size: 16px; padding: 1px; background: gray }
+        .hot { color: green }
+    </style><div class="a&#9;Hot b"><p>Hello</p></div><p class="Hotter">next</p>"#)?
+    let styles = compute_styles(doc)?
+    assert styles[1].background == 0x808080ff
+    assert styles[2].background == 0 && styles[2].padding == 0
+    assert styles[2].color == 0xff0000ff && styles[2].scale == 2
+    assert styles[3].color == styles[2].color && styles[3].scale == 2
+    assert styles[4].color == 0x000000ff && styles[4].scale == 1
+}
+
+test "CSS inline styles reset dimensions and override an ID selector" {
+    let doc = parse(r#"<style>
+        #box { width: 19px; height: 10px; background: blue }
+    </style><div id="box" style="width: auto; background: transparent"></div>"#)?
+    let styles = compute_styles(doc)?
+    assert styles[1].width == 0 && styles[1].height == 10 && styles[1].background == 0
+}
+
+test "CSS selects a supported family and inherits the resolved face" {
+    let doc = parse(r#"<style>
+        body { font-family: 'Missing, Inc', 'Times New Roman', sans-serif; font-weight: 700 }
+        .ui { font-family: system-ui; font-size: 11px }
+        #code { font-family: "Liberation Mono"; font-weight: normal }
+    </style><body><p class="ui">Menu</p><div id="code">Code</div></body>"#)?
+    let styles = compute_page_styles(doc)?
+    assert styles[1].face.family == Family.Serif && styles[1].face.size == 16 && styles[1].face.bold
+    assert styles[1].families(doc) == "'Missing, Inc', 'Times New Roman', sans-serif"
+    assert styles[2].face == Typeface { family: .Sans, size: 11, bold: true }
+    assert styles[3].face == styles[2].face
+    assert styles[4].face.family == Family.Mono && styles[4].face.size == 16 && !styles[4].face.bold
+    assert styles[5].families(doc) == "\"Liberation Mono\""
+    assert styles[5].face == styles[4].face
+    assert css_family("missing, arial, serif")? == Family.Sans
+    assert css_family("missing")? == Family.Sans
+    assert !css_bold("500")? && css_bold("600")?
+}
+
+test "page defaults respect author overrides and size block margins using final font size" {
+    let doc = parse(r#"<body><h1>Title</h1><p style="font-size:20px">Body</p>
+        <h2 style="margin:0;font-weight:400">Serif</h2><a href="index.html">Home</a></body>"#)?
+    let styles = compute_page_styles(doc)?
+    assert styles[1].margin == 8 && styles[1].margin_top == 8 && styles[1].margin_bottom == 8
+    assert styles[2].face == Typeface { family: .Serif, size: 32, bold: true }
+    assert styles[2].margin == 0 && styles[2].margin_top == 21 && styles[2].margin_bottom == 22
+    assert styles[4].margin == 0 && styles[4].margin_top == 20 && styles[4].margin_bottom == 20
+    assert styles[6].face.size == 24 && !styles[6].face.bold && styles[6].margin_top == 0
+    assert styles[8].color == 0x0000eeff && styles[9].color == styles[8].color
+    let bitmap = compute_styles(doc)?
+    assert bitmap[1].margin == 0 && bitmap[2].margin_top == 0 && bitmap[2].scale == 1
+}
+
+test "local controls use readable page defaults and respect author CSS" {
+    let doc = parse_local(r#"<style>.custom { background:red; color:black; margin:0; padding:2px;
+        font-family:monospace; font-weight:normal; font-size:14px }</style>
+        <input><button>Save</button><input class="custom"><button class="custom">Clear</button>"#)?
+    let styles = compute_page_styles(doc)?
+    let field = styles[1]
+    assert field.face == Typeface { family: .Sans, size: 16, bold: false }
+    assert field.background == 0xffffffff && field.color == 0x1e273bff
+    assert field.margin_top == 6 && field.margin_bottom == 6 && field.padding == 8
+    let button = styles[2]
+    assert button.face == Typeface { family: .Sans, size: 16, bold: true }
+    assert button.background == 0x3c52c9ff && button.color == 0xffffffff
+    assert styles[3].face == button.face && styles[3].color == button.color
+    for i in 4..6 {
+        let custom = styles[i]
+        assert custom.face == Typeface { family: .Mono, size: 14, bold: false }
+        assert custom.background == 0xff0000ff && custom.color == 0x000000ff
+        assert custom.margin_top == 0 && custom.margin_bottom == 0 && custom.padding == 2
+    }
+    assert styles[6].face == styles[5].face && styles[6].color == styles[5].color
+}
+
+test "CSS rejects invalid, unsupported and excessive styles" {
+    assert (try parse_sheet("{color:red}")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p, {color:red}")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p {color:#g00}")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p {color:red")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p {margin}")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p > h1 {color:red}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {font-size:0}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {font-size:129px}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {font-weight:950}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {font-family:'broken}")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p {font-family:serif,}")) is .Err(.InvalidCss)
+    assert (try parse_sheet("p {position:absolute}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {height:16385px}")) is .Err(.Limit)
+    let sheet = ""
+    for _ in 0..257 { sheet.push("p{}") }
+    assert (try parse_sheet(sheet)) is .Err(.Limit)
+}
+
+test "web CSS ranks compound selectors by specificity and resolves ties in source order" {
+    let page = prepare_web(r#"<style>
+        button.primary#save { width: 110px; margin: 7px }
+        #save { color: white; width: 70px }
+        .toolbar > button.primary.active { color: red; background: blue }
+        .toolbar > button.active.primary { background: #15803d }
+        .toolbar BUTTON.primary { background: gray; padding: 12px }
+        button.primary { padding: 4px }
+        :not(div, .toolbar > button, p), #unrelated { height: 6px }
+        * { padding: 0; height: 28px }
+    </style><div class="toolbar"><button class="active primary" id="save"
+        style="margin: 1px; unknown: bad">Save</button></div>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    let save = styles[element_by_id(doc, "save") ?? 0]
+    assert save.color == 0xffffffff && save.background == 0x15803dff
+    assert save.padding == 12 && save.margin == 1
+    assert save.width == 110 && save.height == 28
+    assert styles[0].height == 0 && styles[1].height == 28
+}
+
+test "web CSS distinguishes children and descendants and retries partial ancestor chains" {
+    let page = prepare_web(r#"<style>
+        .menu > .row > a { background: blue }
+        a:hover, .menu > .row a.Action { color: red }
+        .menu > * > * > a { padding: 8px }
+    </style><div class="menu"><div class="row">
+        <a id="direct" class="Action" href="/">Home</a>
+        <div class="row"><a id="deep" class="Action" href="/">News</a></div>
+        <a id="lower" class="action" href="/">About</a>
+        <a id="partial" class="Actions" href="/">Blog</a>
+    </div></div><a id="outside" class="Action" href="/">More</a>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    let direct = styles[element_by_id(doc, "direct") ?? 0]
+    let deep = styles[element_by_id(doc, "deep") ?? 0]
+    assert direct.color == 0xff0000ff && direct.background == 0x0000ffff && direct.padding == 0
+    assert deep.color == 0xff0000ff && deep.background == 0 && deep.padding == 8
+    for name in ["lower", "partial", "outside"] {
+        assert styles[element_by_id(doc, name) ?? 0].color == 0x0000eeff
+    }
+}
+
+test "web CSS limits selector complexity and bounds repeated ancestor scans" {
+    let long = "div ".repeat(16)
+    let page = prepare_web("<style>$long p {color:blue} .item {color:red}</style><div><p class=item>Text</p></div>")?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let rules = web_sheet(doc.css)
+    assert rules.len() == 1
+    assert web_styles(doc)?[3].color == 0xff0000ff
+    assert web_sheet("p {color:blue}".repeat(257)).len() == 256
+    let groups = parse_selectors("body p.item")?
+    let budget = StyleBudget { tests: 7, class_bytes: 4 }
+    assert matches_web_rule(mut budget, doc, 3, groups[0])
+    assert !matches_web_rule(mut budget, doc, 3, groups[0])
+    let short = StyleBudget { class_bytes: 3 }
+    assert !matches_web_rule(mut short, doc, 3, groups[0])
+}

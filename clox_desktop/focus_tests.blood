@@ -1,0 +1,228 @@
+namespace clox_desktop
+
+test "standalone image link opens by keyboard and pointer" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let strip = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAD0lEQVR4nGP4z8DwHwgbABB5A359Y87XAAAAAElFTkSuQmCC"
+        for keyboard in [true, false] {
+            let b = Browser.new(480, 320)
+            let doc = clox_engine.parse_local("<a href='first-light.html'><img width='40' src='${strip}' alt='First'></a>")?
+            let page = make_page("fixtures/index.html", move doc, mut b.fonts)?
+            b.commit(0, move page, .NewTab)?
+            if keyboard {
+                b.move_focus(false)?
+                assert b.tabs[0].focused_link == 1
+                assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+            } else {
+                assert b.handle(.Down { x: 8, y: TOOLBAR_BOTTOM + 8 })?
+                assert b.handle(.Up { x: 8, y: TOOLBAR_BOTTOM + 8 })?
+            }
+            assert b.tabs[0].page.title == "First light"
+        }
+    }
+}
+
+test "F6 moves the accessible focus between regions and restores the field selection" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(960, 720)
+        b.open("fixtures/manifest.html", .NewTab)?
+        b.move_focus(false)?
+        let f6 = Event.Key { key: 0x4000003f, ctrl: false, shift: false, alt: false }
+        let reverse = Event.Key { key: 0x4000003f, ctrl: false, shift: true, alt: false }
+        assert b.handle(f6)?
+        assert b.chrome == .Tab
+        assert !b.handle(.Text { value: "x" })?
+        assert b.handle(f6)?
+        let focused = 0u64
+        for item in b.accessibility() {
+            if item.name == "Back" || item.name == "Forward" { assert !item.enabled }
+            if !item.focused { continue }
+            focused += 1
+            assert item.role == .Button && item.name == "Reload" && item.enabled
+        }
+        assert focused == 1
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.chrome == .Address && b.address.editing
+        assert b.handle(reverse)?
+        assert b.chrome == .Tab && !b.address.editing
+        assert b.handle(reverse)?
+        focused = 0
+        for item in b.accessibility() {
+            if !item.focused { continue }
+            focused += 1
+            assert item.role == .Entry && item.name == "Passenger name"
+            assert item.value == "Nadia" && item.anchor == 0 && item.caret == 5
+        }
+        assert focused == 1
+    }
+}
+
+test "tab strip traversal and Delete keep one focused and selected accessible tab" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 400)
+        b.open("fixtures/index.html", .NewTab)?
+        b.open("fixtures/manifest.html", .NewTab)?
+        b.open("fixtures/first-light.html", .NewTab)?
+        assert b.handle(.Key { key: 0x4000003f, ctrl: false, shift: false, alt: false })?
+        let keys = [0x4000004au32, 0x40000050u32, 0x4000004fu32, 0x4000004du32, 127u32]
+        let expected = [0u64, 2u64, 0u64, 2u64, 1u64]
+        for index in 0..keys.len() {
+            assert b.handle(.Key { key: keys[index], ctrl: false, shift: false, alt: false })?
+            assert b.active == expected[index] && b.chrome == .Tab
+            let focused = 0u64
+            for item in b.accessibility() {
+                if !item.selected && !item.focused { continue }
+                focused += 1
+                assert item.role == .Tab && item.focused && item.selected
+                assert item.name == b.tabs[b.active].page.title
+            }
+            assert focused == 1
+        }
+        assert b.tabs.len() == 2 && b.tabs[b.active].page.title == "Ferry (17)"
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.chrome == .None
+    }
+}
+
+test "Tab reveals offscreen links in both directions and Enter follows the focused link" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 172)
+        b.open("fixtures/index.html", .NewTab)?
+        assert b.layout.links.len() == 8
+        let first = b.layout.links[0]
+        let second = b.layout.links[1]
+        let demo = b.layout.links[2]
+        let manifest = b.layout.links[3]
+        let departure = b.layout.links[4]
+        let booking = b.layout.links[5]
+        let worker = b.layout.links[6]
+        let web = b.layout.links[7]
+        assert first.top > b.view_height()
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].focused_link == first.node && !b.address.editing
+        assert b.scroll() <= first.top && first.bottom <= b.scroll() + b.view_height()
+        let frame = b.frame()?
+        let outlined = false
+        for item in b.layout.items {
+            let .Letter(letter) = item else { continue }
+            if letter.link.to_u64() != first.node { continue }
+            let y = TOOLBAR_BOTTOM + letter.y - b.scroll()
+            let at = (y * b.width + letter.x - 3) * 4
+            assert std.bytes.load_u32_be(frame.pixels, at) == 0x3c52c9ff
+            outlined = true
+            break
+        }
+        assert outlined
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].focused_link == second.node && b.scroll() > first.top
+        assert b.scroll() <= second.top && second.bottom <= b.scroll() + b.view_height()
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == first.node && b.scroll() <= first.top
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == 0 && b.address.editing
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == web.node && !b.address.editing
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.next_request() is .Some(request) && request.url == "https://www.iana.org/"
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == worker.node
+        assert b.tabs[0].page.doc.nodes[worker.node].href == "worker.html"
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == booking.node
+        assert b.tabs[0].page.doc.nodes[booking.node].href == "booking.html"
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == departure.node
+        assert b.tabs[0].page.doc.nodes[departure.node].href == "departure.html"
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == manifest.node
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == demo.node
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == second.node && !b.address.editing
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.next_request() is .None
+        assert b.tabs[0].page.title == "The last ferry"
+        assert b.tabs[0].focused_link == 0 && b.tabs[0].cursor == 1
+    }
+}
+
+test "link focus belongs to one tab and clears on Escape, address focus and pointer input" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(640, 480)
+        b.open("fixtures/index.html", .NewTab)?
+        b.move_focus(false)?
+        let first = b.tabs[0].focused_link
+        assert first != 0
+        b.open("fixtures/first-light.html", .NewTab)?
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.address.editing && b.tabs[1].focused_link == 0
+        assert b.handle(.Key { key: 9, ctrl: true, shift: false, alt: false })?
+        assert b.active == 0 && b.tabs[0].focused_link == first
+        assert b.handle(.Key { key: 27, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].focused_link == 0
+        assert !b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        b.move_focus(false)?
+        assert b.handle(.Key { key: 'l', ctrl: true, shift: false, alt: false })?
+        assert b.address.editing && b.tabs[0].focused_link == 0
+        b.move_focus(false)?
+        assert b.tabs[0].focused_link == first
+        assert b.handle(.Down { x: 1, y: 90 })?
+        assert b.tabs[0].focused_link == 0
+    }
+}
+
+test "a wrapped link with nested blocks has one target and retains focus after resize" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(320, 220)
+        b.open("fixtures/index.html", .NewTab)?
+        let source = "<a href='empty.html'></a><a>label</a><div style='height:300px'></div>"
+        source.push("<a href='first-light.html'><h2>First light</h2><p>A long description of this story</p></a>")
+        let doc = clox_engine.parse(source)?
+        b.tabs[0].page.styles = clox_engine.compute_page_styles(doc)?
+        b.tabs[0].page.doc = move doc
+        b.reflow()?
+        assert b.layout.links.len() == 1
+        b.move_focus(false)?
+        let node = b.tabs[0].focused_link
+        assert node != 0 && b.tabs[0].page.doc.nodes[node].href == "first-light.html"
+        assert b.handle(.Resize { width: 90, height: 130 })?
+        let link = b.layout.links[0]
+        assert b.layout.links.len() == 1 && b.tabs[0].focused_link == node
+        assert link.bottom - link.top > b.view_height()
+        assert b.scroll() <= link.top && link.top < b.scroll() + b.view_height()
+        let _ = b.frame()?
+        b.move_focus(false)?
+        assert b.address.editing && b.tabs[0].focused_link == 0
+    }
+}
+
+test "inline link hit testing and copying keep their source spaces across nodes" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 300)
+        b.open("fixtures/index.html", .NewTab)?
+        let source = "<p>See <a href='first-light.html'>First light</a> now.<br>Next</p><p>Last</p>"
+        let doc = clox_engine.parse(source)?
+        b.tabs[0].page.styles = clox_engine.compute_page_styles(doc)?
+        b.tabs[0].page.doc = move doc
+        b.reflow()?
+        assert b.layout.links.len() == 1
+        let link = b.layout.links[0]
+        let spaces = 0u64
+        for item in b.layout.items {
+            let .Letter(letter) = item else { continue }
+            if letter.code != 32 { continue }
+            assert letter.y == link.top
+            let node = b.tabs[0].page.doc.nodes[letter.node.to_u64()]
+            assert node.text.byte(letter.offset.to_u64()) == 32
+            let hit = b.hit(letter.x, TOOLBAR_BOTTOM + letter.y)
+            assert hit.link == (if spaces == 1 { link.node } else { 0u64 })
+            spaces += 1
+        }
+        assert spaces == 3
+        assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+        assert b.tabs[0].selected() == "See First light now.\nNext\nLast"
+        b.move_focus(false)?
+        assert b.tabs[0].focused_link == link.node
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.title == "First light"
+    }
+}

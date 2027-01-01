@@ -1,0 +1,422 @@
+namespace clox_desktop
+
+const TAB_ROW: u64 = 38
+const TAB_START: u64 = 44
+const FIELD_LEFT: u64 = 118
+const TEXT_LEFT: u64 = 150
+priv const INK: u32 = 0x1e273bff
+priv const MUTED: u32 = 0x58667eff
+priv const DISABLED: u32 = 0xb1b9c8ff
+priv const ACCENT: u32 = 0x3c52c9ff
+priv const CHROME: u32 = 0xf9fafcff
+
+@derive(Copy)
+pub struct Strip {
+    start: u64,
+    count: u64,
+    slot: u64,
+}
+
+fn Browser.strip(b: Browser) -> Strip {
+    let room = b.width - std.num.min(b.width, TAB_START + 44)
+    let count = std.num.min(b.tabs.len(), std.num.max(1u64, room / 112))
+    let start = if b.active < count { 0u64 } else { b.active + 1 - count }
+    Strip { start, count, slot: std.num.clamp(room / count, 72, 210) }
+}
+
+priv fn ui(size: u16, bold: bool) -> clox_engine.Typeface {
+    clox_engine.Typeface { family: .Sans, bold, size }
+}
+
+// Small line icons are rasterized directly at the target resolution. Blend
+// their boundary pixels against the actual tab/toolbar background.
+priv fn dot(mut c: clox_engine.Canvas, x: u64, y: u64, coverage: f32, color: u32) {
+    if x >= c.width || y < c.clip_top || y >= c.clip_bottom || coverage <= 0.0 { return }
+    let at = (y * c.width + x) * 4
+    let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round().to_u32()
+    for k in 0..3 {
+        let ink = (color >> (24 - 8 * k).to_u32()) & 255
+        let old = c.pixels[at + k].to_u32()
+        c.pixels[at + k] = ((old * (255 - alpha) + ink * alpha + 127) / 255).to_u8()
+    }
+}
+
+priv fn stroke(mut c: clox_engine.Canvas, left: u64, top: u64, right: u64, bottom: u64, color: u32) {
+    let x = c.pixel(left)
+    let y = c.pixel(top)
+    let x2 = c.pixel(right)
+    let y2 = c.pixel(bottom)
+    let radius = 0.8f32 * c.density + 0.5
+    let margin = radius.to_u64()
+    let dx = x2.to_f32() - x.to_f32()
+    let dy = y2.to_f32() - y.to_f32()
+    let length2 = dx * dx + dy * dy
+    for row in (std.num.min(y, y2) - margin)..(std.num.max(y, y2) + margin + 1) {
+        for col in (std.num.min(x, x2) - margin)..(std.num.max(x, x2) + margin + 1) {
+            let u = col.to_f32() - x.to_f32()
+            let v = row.to_f32() - y.to_f32()
+            let t = ((u * dx + v * dy) / length2).clamp(0.0, 1.0)
+            let ax = u - t * dx
+            let ay = v - t * dy
+            dot(mut c, col, row, radius - std.f32.sqrt(ax * ax + ay * ay), color)
+        }
+    }
+}
+
+priv fn ring(mut c: clox_engine.Canvas, center_x: u64, center_y: u64, logo: bool) {
+    let x = c.pixel(center_x)
+    let y = c.pixel(center_y)
+    let margin = c.pixel(12)
+    let r = if logo { 9.0f32 } else { 6.5f32 }
+    let weight = if logo { 2.25f32 } else { 0.82f32 }
+    for row in (y - margin)..(y + margin + 1) {
+        for col in (x - margin)..(x + margin + 1) {
+            let u = (col.to_f32() - x.to_f32()) / c.density
+            let v = (row.to_f32() - y.to_f32()) / c.density
+            if logo && u > 0.0 && v.abs() < 5.0 { continue }
+            if !logo && u > 0.0 && v > -4.0 && v < 2.0 { continue }
+            let d = (std.f32.sqrt(u * u + v * v) - r).abs()
+            let color = if !logo { INK } else if v > u { ACCENT } else { 0x2b9deaff }
+            dot(mut c, col, row, (weight - d) * c.density + 0.5, color)
+        }
+    }
+}
+
+priv fn rounded(mut c: clox_engine.Canvas, left: u64, top: u64, width: u64, height: u64, radius: u64, color: u32)
+        fails { clox_engine.RenderError } {
+    let x = c.pixel(left)
+    let y = c.pixel(top)
+    let w = c.pixel(left + width) - x
+    let h = c.pixel(top + height) - y
+    let r = std.num.min(c.pixel(radius), std.num.min(h, w) / 2)
+    c.pixel_rect(x, y + r, w, h - 2 * r, color)?
+    for i in 0..r {
+        let dy = (r - i).to_f32() - 0.5
+        let cut = r.to_f32() - std.f32.sqrt((r * r).to_f32() - dy * dy)
+        let skip = cut.to_u64() + 1
+        for row in [y + i, y + h - i - 1] {
+            c.pixel_rect(x + skip, row, w - 2 * skip, 1, color)?
+            let opacity = skip.to_f32() - cut
+            dot(mut c, x + skip - 1, row, opacity, color)
+            dot(mut c, x + w - skip, row, opacity, color)
+        }
+    }
+}
+
+priv fn outline(mut c: clox_engine.Canvas, x: u64, y: u64, width: u64, height: u64)
+        fails { clox_engine.RenderError } {
+    c.rect(x, y, width, 2, ACCENT)?
+    c.rect(x, y + height - 2, width, 2, ACCENT)?
+    c.rect(x, y, 2, height, ACCENT)?
+    c.rect(x + width - 2, y, 2, height, ACCENT)?
+}
+
+priv fn Browser.draw_tabs(mut b: Browser, mut c: clox_engine.Canvas) fails { clox_engine.RenderError } {
+    c.rect(0, 0, b.width, TAB_ROW, 0xe5e9f0ff)?
+    ring(mut c, 22, 20, true)
+    let strip = b.strip()
+    for slot in 0..strip.count {
+        let index = strip.start + slot
+        let active = index == b.active
+        let x = TAB_START + slot * strip.slot
+        if active {
+            rounded(mut c, x, 5, strip.slot, 34, 9, CHROME)?
+            c.rect(x, 24, strip.slot, 14, CHROME)?
+        } else if slot > 0 && index != b.active + 1 {
+            c.rect(x, 12, 1, 18, 0xc7cfdbff)?
+        }
+        let color = if active { INK } else { MUTED }
+        let padding = 0u64
+        if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None {
+            let background = if active { CHROME } else { 0xe5e9f0ff }
+            rounded(mut c, x + 10, 15, 13, 13, 6, ACCENT)?
+            rounded(mut c, x + 14, 12, 12, 12, 6, background)?
+            padding = 14
+        } else if b.tabs[index].memory.keep_awake {
+            rounded(mut c, x + 12, 18, 6, 6, 3, 0x147960ff)?
+            padding = 10
+        }
+        let _ = c.label(mut b.fonts, ui(13, active), b.tabs[index].page.title,
+                        x + 14 + padding, 14, strip.slot - 48 - padding, color)?
+        let close = x + strip.slot - 19
+        stroke(mut c, close - 4, 17, close + 4, 25, MUTED)
+        stroke(mut c, close + 4, 17, close - 4, 25, MUTED)
+        if active && b.chrome == .Tab { outline(mut c, x + 2, 6, strip.slot - 4, 31)? }
+        if active && b.chrome == .Close { outline(mut c, close - 12, 9, 25, 25)? }
+    }
+    let plus = TAB_START + strip.slot * strip.count + 20
+    stroke(mut c, plus - 6, 21, plus + 6, 21, INK)
+    stroke(mut c, plus, 15, plus, 27, INK)
+    if b.chrome == .New { outline(mut c, plus - 14, 7, 29, 29)? }
+}
+
+fn Browser.field_width(b: Browser) -> u64 {
+    let right = if b.saver_button() { 62u64 } else { 26u64 }
+    b.width - std.num.min(b.width, TEXT_LEFT + right)
+}
+
+priv fn Browser.draw_saver_button(b: Browser, mut c: clox_engine.Canvas) fails { clox_engine.RenderError } {
+    let x = b.width - 25
+    let ink = if b.saver.minutes != 0 { 0x147960ffu32 } else { MUTED }
+    if b.chrome == .MemoryPanel { rounded(mut c, x - 16, 44, 32, 33, 10, 0xe5e9f0ff)? }
+    if b.chrome == .Memory { outline(mut c, x - 16, 44, 32, 33)? }
+    stroke(mut c, x - 8, 69, x + 3, 58, ink)
+    stroke(mut c, x - 5, 66, x - 6, 62, ink)
+    stroke(mut c, x - 6, 62, x - 5, 58, ink)
+    stroke(mut c, x - 5, 58, x - 1, 55, ink)
+    stroke(mut c, x - 1, 55, x + 8, 52, ink)
+    stroke(mut c, x + 8, 52, x + 7, 61, ink)
+    stroke(mut c, x + 7, 61, x + 4, 65, ink)
+    stroke(mut c, x + 4, 65, x, 66, ink)
+    stroke(mut c, x, 66, x - 5, 66, ink)
+}
+
+priv fn Browser.draw_saver_panel(mut b: Browser, mut c: clox_engine.Canvas) fails { clox_engine.RenderError } {
+    let x = b.saver_left()
+    let rows = b.saver_rows()
+    let first = b.saver_first()
+    let w = b.width - x - 8
+    let h = SAVER_TOP - 72 + rows * SAVER_ROW
+    rounded(mut c, x, 81, w, h, 16, 0xbcc6d7ff)?
+    rounded(mut c, x + 1, 82, w - 2, h - 2, 15, 0xffffffff)?
+    let sleeping = 0u64
+    for tab in b.tabs {
+        if tab.memory.sleeping && tab.pending is .None { sleeping += 1 }
+    }
+    let _ = c.label(mut b.fonts, ui(20, true), "Memory saver", x + 18, 97, w - 126, INK)?
+    let _ = c.label(mut b.fonts, ui(12, false), "$sleeping sleeping", x + w - 99, 102, 90, MUTED)?
+    for i in 0..rows {
+        let row = i + first
+        let top = SAVER_TOP + i * SAVER_ROW
+        let selected = row == b.saver.panel_row
+        if selected { rounded(mut c, x + 8, top, w - 16, SAVER_ROW, 8, 0xeef1ffff)? }
+        let label = b.saver_label(row)
+        let ink = if selected { ACCENT } else if row < SAVER_ACTIONS { INK } else { MUTED }
+        let _ = c.label(mut b.fonts, ui(13, selected), label, x + 18, top + 9, w - 36, ink)?
+    }
+    let count = SAVER_ACTIONS + b.tabs.len()
+    if count > rows {
+        let track = rows * SAVER_ROW
+        let thumb = std.num.max(8u64, track * rows / count)
+        let offset = (track - thumb) * first / (count - rows)
+        c.rect(x + w - 6, SAVER_TOP + offset, 3, thumb, DISABLED)?
+    }
+}
+
+priv fn Browser.address_items(b: Browser, width: u64) -> Vec<clox_engine.Draw> {
+    let caret = if b.address.editing { b.address.caret } else { 0u64 }
+    clox_engine.label_items(b.fonts, ui(14, false), b.address.value, TEXT_LEFT, 52, width, INK, caret)
+}
+
+fn Browser.address_hit(b: Browser, x: u64) -> u64 {
+    clox_engine.hit_offset(b.address_items(b.field_width()), x, b.address.caret)
+}
+
+priv fn Browser.draw_address(mut b: Browser, mut c: clox_engine.Canvas) fails { clox_engine.RenderError } {
+    if b.width <= TEXT_LEFT + 26 { return }
+    let editing = b.address.editing
+    if b.saver_button() { b.draw_saver_button(mut c)? }
+    let w = b.width - FIELD_LEFT - (if b.saver_button() { 48u64 } else { 12u64 })
+    let border = if editing { ACCENT } else { 0xd7dee9ff }
+    rounded(mut c, FIELD_LEFT, 44, w, 33, 10, border)?
+    rounded(mut c, FIELD_LEFT + 1, 45, w - 2, 31, 9, 0xffffffff)?
+    // Document icon
+    stroke(mut c, 131, 54, 131, 66, MUTED)
+    stroke(mut c, 131, 54, 137, 54, MUTED)
+    stroke(mut c, 137, 54, 141, 58, MUTED)
+    stroke(mut c, 141, 58, 141, 66, MUTED)
+    stroke(mut c, 131, 66, 141, 66, MUTED)
+    let limit = b.field_width()
+    if !editing && b.width >= 360 {
+        let page = b.tabs[b.active].page
+        if b.private_mode {
+            limit -= 66
+            rounded(mut c, b.width - 79, 49, 61, 23, 7, 0xeee9ffff)?
+            let _ = c.label(mut b.fonts, ui(12, true), "Private", b.width - 69, 54, 47, 0x543288ff)?
+        }
+        if is_web(page.path) && !b.tabs[b.active].memory.sleeping && !page.active_web && limit >= 115 {
+            limit -= 66
+            let left = TEXT_LEFT + limit + 13
+            rounded(mut c, left, 49, 61, 23, 7, 0xeef1ffff)?
+            let _ = c.label(mut b.fonts, ui(12, true), "Reader", left + 10, 54, 47, ACCENT)?
+        }
+    }
+    let items = b.address_items(limit)
+    let selection = if editing {
+        clox_engine.Selection { anchor: b.address.anchor, focus: b.address.caret }
+    } else { clox_engine.Selection {} }
+    c.page(items, mut b.fonts, 0, 0, selection)?
+    if editing {
+        let caret = clox_engine.caret_x(items, b.address.caret.to_u32(), TEXT_LEFT)
+        c.rect(caret, 52, 1, 17, ACCENT)?
+    }
+}
+
+priv fn arrow(mut c: clox_engine.Canvas, x: u64, forward: bool, enabled: bool) {
+    let color = if enabled { INK } else { DISABLED }
+    let tip = if forward { x + 7 } else { x - 7 }
+    stroke(mut c, tip, 60, x, 53, color)
+    stroke(mut c, tip, 60, x, 67, color)
+    stroke(mut c, x - 7, 60, x + 7, 60, color)
+}
+
+// Enclose wrapped text in one outline so the stroke stays clear of the
+// letters between lines. The white edge keeps it visible on dark pages.
+priv fn Browser.draw_focus(b: Browser, mut c: clox_engine.Canvas, scroll: u64)
+        fails { clox_engine.RenderError } {
+    let tab = b.tabs[b.active]
+    let link = tab.focused_link
+    let left = b.width
+    let right = 0u64
+    let top = scroll + b.height
+    let bottom = scroll
+    if tab.page.doc.nodes[link].tag == "a" {
+        for item in b.layout.items {
+            if item is .Image { x, y, width, height, link: owner, .. } && owner.to_u64() == link {
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + width)
+                top = std.num.min(top, y)
+                bottom = std.num.max(bottom, y + height)
+            }
+            let .Letter(letter) = item else { continue }
+            if letter.link.to_u64() != link { continue }
+            left = std.num.min(left, letter.x)
+            right = std.num.max(right, letter.x + letter.width.to_u64())
+            top = std.num.min(top, letter.y)
+            bottom = std.num.max(bottom, letter.y + letter.height.to_u64())
+        }
+    } else {
+        for box in b.layout.controls {
+            if box.node != link { continue }
+            left = box.x
+            right = left + box.width
+            top = box.y
+            bottom = top + box.height
+            if tab.field() != 0 { b.draw_caret(mut c, box, scroll)? }
+            break
+        }
+    }
+    if left == b.width { return }
+    left -= std.num.min(left, 4u64)
+    right = std.num.min(b.width, right + 4)
+    top = TOOLBAR_BOTTOM + std.num.max(scroll + 2, top) - scroll - 2
+    bottom = std.num.min(b.height, TOOLBAR_BOTTOM + bottom - scroll + 2)
+    for inset in 0..3 {
+        if right <= left + 2 * inset || bottom <= top + 2 * inset { break }
+        let color = if inset == 0 { 0xffffffffu32 } else { ACCENT }
+        let width = right - left - 2 * inset
+        let height = bottom - top - 2 * inset
+        c.rect(left + inset, top + inset, width, 1, color)?
+        c.rect(left + inset, bottom - inset - 1, width, 1, color)?
+        c.rect(left + inset, top + inset, 1, height, color)?
+        c.rect(right - inset - 1, top + inset, 1, height, color)?
+    }
+}
+
+priv fn Browser.draw_caret(b: Browser, mut c: clox_engine.Canvas, box: clox_engine.ControlBox, scroll: u64)
+        fails { clox_engine.RenderError } {
+    let tab = b.tabs[b.active]
+    let style = tab.page.styles[box.node]
+    if box.width <= 2 * style.padding { return }
+    let start_x = if style.rtl { box.x + box.width - style.padding } else { box.x + style.padding }
+    let offset = (tab.selection.focus & 0xffffffff).to_u32()
+    let (x, top) = clox_engine.field_caret(b.layout.input_items(box.node), offset, start_x, box.y + style.padding)
+    x = std.num.min(x, box.x + box.width - 1)
+    let bottom = top + b.fonts.line_height(style.face)
+    if bottom <= scroll { return }
+    let start = std.num.max(top, scroll)
+    c.rect(x, TOOLBAR_BOTTOM + start - scroll, 1, bottom - start, ACCENT)?
+}
+
+priv fn draw_video_controls(mut c: clox_engine.Canvas, doc: clox_engine.Document,
+                            controls: [clox_engine.ControlBox], scroll: u64) fails { clox_engine.RenderError } {
+    for box in controls {
+        if doc.nodes[box.node].tag != "video" || box.width < 24 || box.height < 24 { continue }
+        let .Some(index) = doc.media_for(box.node) else { continue }
+        let bottom = box.y + box.height
+        if bottom < scroll + 22 { continue }
+        let x = box.x + 3
+        let y = TOOLBAR_BOTTOM + bottom - scroll - 21
+        rounded(mut c, x, y, 18, 18, 4, INK)?
+        if doc.media[index].playing {
+            c.rect(x + 5, y + 4, 3, 10, 0xffffffff)?
+            c.rect(x + 10, y + 4, 3, 10, 0xffffffff)?
+        } else {
+            for column in 0..5 {
+                c.rect(x + 6 + column * 2, y + 4 + column, 2, 10 - column * 2, 0xffffffff)?
+            }
+        }
+    }
+}
+
+priv fn Browser.paint_page(mut b: Browser, mut c: clox_engine.Canvas) fails { clox_engine.RenderError } {
+    let scroll = b.scroll()
+    let tab = b.tabs[b.active]
+    if b.height > TOOLBAR_BOTTOM {
+        c.page(b.layout.items, mut b.fonts, TOOLBAR_BOTTOM, scroll, tab.selection, tab.page.doc.media)?
+        if !tab.page.doc.media.is_empty() {
+            draw_video_controls(mut c, tab.page.doc, b.layout.controls, scroll)?
+        }
+        if tab.focused_link != 0 && b.chrome == .None { b.draw_focus(mut c, scroll)? }
+        if b.last_scroll() > 0 && b.width > 10 {
+            let view = b.view_height()
+            let h = std.num.min(view, std.num.max(24u64, view * view / b.layout.content_height))
+            let y = TOOLBAR_BOTTOM + (view - h) * scroll / b.last_scroll()
+            rounded(mut c, b.width - 8, y, 6, h, 3, 0x8994a6ff)?
+        }
+    }
+}
+
+fn Browser.next_frame(mut b: Browser) -> clox_engine.Canvas fails { clox_engine.RenderError } {
+    if b.patch_frame && b.chrome != .MemoryPanel && b.layout.dirty_bottom != 0 && b.notice.is_empty() {
+        b.patch_frame = false
+        if std.mem.take(mut b.surface) is .Some(c) {
+            let scroll = b.scroll()
+            let extra = c.overhang
+            let top = c.pixel(TOOLBAR_BOTTOM + std.u64.saturating_sub(b.layout.dirty_top, scroll))
+            let bottom = c.pixel(TOOLBAR_BOTTOM + std.u64.saturating_sub(b.layout.dirty_bottom, scroll))
+            c.repaint(std.num.max(c.pixel(TOOLBAR_BOTTOM), std.u64.saturating_sub(top, extra)), bottom + extra)?
+            b.paint_page(mut c)?
+            // A new glyph can exceed all previously painted ink bounds.
+            if c.overhang <= extra { return c }
+        }
+    }
+    b.surface = .None
+    b.frame()?
+}
+
+fn Browser.frame(mut b: Browser) -> clox_engine.Canvas fails { clox_engine.RenderError } {
+    let c = clox_engine.Canvas.scaled(b.width, b.height, b.density)?
+    b.paint_page(mut c)?
+    let tab = b.tabs[b.active]
+    c.rect(0, TAB_ROW, b.width, TOOLBAR_BOTTOM - TAB_ROW - 1, CHROME)?
+    c.rect(0, TOOLBAR_BOTTOM - 1, b.width, 1, 0xd3dae5ff)?
+    arrow(mut c, 24, false, tab.cursor > 0)
+    arrow(mut c, 60, true, tab.cursor + 1 < tab.history.len())
+    ring(mut c, 96, 60, false)
+    stroke(mut c, 102, 52, 102, 57, INK)
+    stroke(mut c, 97, 57, 102, 57, INK)
+    if b.chrome == .Back { outline(mut c, 9, 45, 31, 31)? }
+    if b.chrome == .Forward { outline(mut c, 45, 45, 31, 31)? }
+    if b.chrome == .Reload { outline(mut c, 81, 45, 31, 31)? }
+    b.draw_tabs(mut c)?
+    b.draw_address(mut c)?
+    if !b.notice.is_empty() && b.height > TOOLBAR_BOTTOM {
+        c.rect(0, TOOLBAR_BOTTOM, b.width, 32, 0xffeeeaff)?
+        let _ = c.label(mut b.fonts, ui(14, false), b.notice, 14, TOOLBAR_BOTTOM + 8, b.width, 0x8c291fff)?
+    }
+    if tab.pending is .Some(p) {
+        c.rect(0, TOOLBAR_BOTTOM - 2, b.width, 2, ACCENT)?
+        if b.height >= TOOLBAR_BOTTOM + 64 {
+            let y = b.height - 32
+            c.rect(0, y, b.width, 32, 0xeef1ffff)?
+            let right = if b.width >= 260 { 110u64 } else { 0u64 }
+            let _ = c.label(mut b.fonts, ui(14, false), "Loading ${p.url}", 14, y + 8, b.width - right, INK)?
+            if right > 0 {
+                let _ = c.label(mut b.fonts, ui(13, true), "Esc to stop", b.width - 90, y + 9, 84, ACCENT)?
+            }
+        }
+    }
+    if b.chrome == .MemoryPanel { b.draw_saver_panel(mut c)? }
+    c
+}

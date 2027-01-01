@@ -1,0 +1,8 @@
+Workspace {
+    members: ["clox_core", "clox_host", "clox_engine", "clox_local", "clox_render", "clox_net", "clox_desktop"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.28"
+}

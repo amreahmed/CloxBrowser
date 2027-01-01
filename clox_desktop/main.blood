@@ -1,0 +1,257 @@
+namespace clox_desktop
+
+priv fn present(mut browser: Browser, window: Window) -> bool needs { Sdl, std.sys.Stdio }
+        fails { clox_engine.RenderError } {
+    if browser.density != window.density { browser.patch_frame = false }
+    browser.density = window.density
+    let frame = browser.next_frame()?
+    browser.publish_accessibility()
+    if window.present(frame.pixels, frame.width, frame.height) {
+        if browser.tabs[browser.active].field() != 0 || browser.deadline() is .Some(_) {
+            browser.surface = .Some(move frame)
+        }
+        return true
+    }
+    std.sys.Stdio.eprintln("Cannot present the page: ${window_error()}")
+    false
+}
+
+@derive(Copy)
+priv enum AfterLoad { Wait, Redraw, DisplayFailed }
+
+fn Browser.deadline(b: Browser) -> Option<u64> {
+    let page = b.tabs[b.active].page
+    let next = if page.active_web { page.deadline } else { clox_engine.next_deadline(page.doc) }
+    let .Some(due) = next else { return .None }
+    .Some(std.u64.saturating_add(page.opened_ms, due))
+}
+
+fn Browser.wake_at(b: Browser) -> Option<u64> {
+    let due = b.deadline()
+    if b.media_deadline() is .Some(next) { due = .Some(std.num.min(next, due ?? next)) }
+    if b.saver.minutes != 0 {
+        let check = b.saver.next_check_ms
+        due = .Some(std.num.min(check, due ?? check))
+    }
+    if b.tabs[b.active].page.renderer == 0 { return due }
+    let check = b.now_ms + 500
+    .Some(std.num.min(check, due ?? check))
+}
+
+// Give input and navigation priority, then run at most one due callback.
+// Inactive tabs keep their deadlines without waking the window.
+fn Browser.process(mut b: Browser, event: Event, now_ms: u64) -> bool
+        needs { Sandbox, std.sys.Fs, Sdl } fails { clox_engine.RenderError } {
+    b.now_ms = now_ms
+    b.layout.dirty_bottom = 0
+    let tab = b.tabs[b.active]
+    let edit = event is .Text { .. } && !b.address.editing && tab.field() != 0
+    let tick = event is .Poll && (tab.selection.anchor == tab.selection.focus || tab.field() != 0)
+    b.patch_frame = (edit || tick) && b.notice.is_empty() && tab.load_error.is_empty() && tab.pending is .None
+    let redraw = b.handle(event)?
+    if b.closed { return false }
+    if b.advance_media() {
+        // A frame change can fall outside a simultaneous field or timer patch.
+        b.patch_frame = false
+        redraw = true
+    }
+    if b.saver.minutes != 0 && b.now_ms >= b.saver.next_check_ms {
+        if b.automatic_sleep() { redraw = true }
+    }
+    let renderer = b.tabs[b.active].page.renderer
+    if renderer != 0 && !renderer_alive(renderer) {
+        b.renderer_failed()
+        return true
+    }
+    if b.deadline() is .Some(due) && due <= now_ms {
+        let changed = b.apply_task(.Timer)?.changed
+        if changed { b.sync_focus(false)? }
+        return changed || redraw
+    }
+    redraw
+}
+
+// One bounded fetch at a time. The UI thread owns the window and fonts.
+// A wake-up from a cancelled job cannot force a join on a newer request.
+priv fn load(request: Pending, mut browser: Browser, mut window: Window) -> AfterLoad needs {
+        std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, Sdl, SdlWake, std.sys.Net, std.sys.Clock,
+        std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, Sandbox, tls.Tls }
+        fails { clox_engine.RenderError } {
+    let renderer = spawn_renderer()
+    let outcome = try load_worker(request, renderer, mut browser, mut window)
+    let retained = false
+    for tab in browser.tabs {
+        if tab.page.renderer == renderer { retained = true }
+    }
+    if renderer != 0 && !retained { stop_renderer(renderer) }
+    match move outcome {
+        .Ok(status) => status,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn load_worker(request: Pending, renderer: u64, mut browser: Browser, mut window: Window)
+        -> AfterLoad needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, Sdl, SdlWake, std.sys.Net,
+        std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, Sandbox, tls.Tls }
+        fails { clox_engine.RenderError } {
+    let cookies = browser.cookies.clone()
+    let local = browser.storage.clone()
+    let tab = browser.tabs[browser.owner(request.id) ?? browser.active].session.clone()
+    scope {
+        let kind = window.ready_event
+        let token = (request.id & 0xffffffff).to_u32()
+        let job = fork {
+            let working = cookies.clone()
+            let reply = fetch_page(request, renderer, mut working, local, tab)
+            wake_window(kind, token)
+            (move reply, move working)
+        }
+        while !job.is_finished() {
+            let event = window.next(true, browser.wake_at())
+            if event is .Ready(id) && id == token { break }
+            let redraw = browser.process(event, std.sys.Clock.now() / 1_000_000) catch {
+                error => {
+                    std.tasks.Task.cancel(move job)
+                    fail error
+                },
+            }
+            if browser.closed || browser.owner(request.id) is .None {
+                std.tasks.Task.cancel(move job)
+                return .Redraw
+            }
+            browser.check_audio_owner()
+            if redraw {
+                let shown = present(mut browser, window) catch {
+                    error => {
+                        std.tasks.Task.cancel(move job)
+                        fail error
+                    },
+                }
+                if !shown {
+                    std.tasks.Task.cancel(move job)
+                    return .DisplayFailed
+                }
+            }
+        }
+        let (reply, updated) = std.tasks.Task.join_ok(move job)
+        // A background load can update shared fallback fonts or a hidden tab's name.
+        let strip = browser.strip()
+        let index = browser.owner(request.id) ?? browser.active
+        let previous = browser.fonts.file_count()
+        if !(reply is .Failed(_)) && browser.owner(request.id) is .Some(_) {
+            browser.cookies = move updated
+        }
+        browser.now_ms = std.sys.Clock.now() / 1_000_000
+        browser.receive(request.id, move reply)?
+        if browser.fonts.file_count() == previous && (index < strip.start || index >= strip.start + strip.count) {
+            browser.publish_accessibility()
+            return .Wait
+        }
+    }
+    .Redraw
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Env, Sandbox, tls.Tls,
+        std.sys.Fs, std.sys.Stdio, Sdl, SdlWake, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { clox_engine.RenderError } {
+    let .Some(window) = open_window(960, 720) else {
+        std.sys.Stdio.eprintln("Cannot open a window: ${window_error()}")
+        return 1
+    }
+    defer window.close()
+    defer stop_accessibility()
+    let browser = Browser.new(window.width, window.height)
+    defer browser.playback.stop()
+    browser.locate_home(sdl_string(Sdl.base_path()))
+    let start = 0u64
+    while start < args.len() {
+        if args[start] == "--private" { browser.private_mode = true }
+        else if args[start] == "--lazy-restore" { browser.saver.lazy_restore = true }
+        else { break }
+        start += 1
+    }
+    if browser.private_mode {
+        browser.saver.lazy_restore = false
+        return run_pages(args[start..], mut browser, mut window)?
+    }
+    let root = profile_root()
+    if !root.is_empty() {
+        if (try browser.attach_profile(root)) is .Ok(fd) {
+            let result = try run_pages(args[start..], mut browser, mut window)
+            if (try std.sys.Fs.close(move fd)) is .Err(_) {
+                std.sys.Stdio.eprintln("Could not release the website storage lock.")
+            }
+            match move result {
+                .Ok(status) => return status,
+                .Err(error) => fail error,
+            }
+        }
+        std.sys.Stdio.eprintln("Website storage is unavailable. Using temporary data for this window.")
+    }
+    run_pages(args[start..], mut browser, mut window)?
+}
+
+priv fn run_pages(args: [str], mut browser: Browser, mut window: Window) -> u8 needs {
+        Sandbox, tls.Tls, std.sys.Fs, std.sys.Stdio, Sdl, SdlWake, std.tasks.Tasks,
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+        fails { clox_engine.RenderError } {
+    if args.is_empty() {
+        browser.now_ms = std.sys.Clock.now() / 1_000_000
+        if browser.saver.lazy_restore { browser.restore_saved_tabs()? }
+        if browser.tabs.is_empty() {
+            let home = browser.home.clone()
+            let notice = browser.notice.clone()
+            browser.open(home, .NewTab)?
+            if browser.notice.is_empty() { browser.notice = move notice }
+        }
+    } else if browser.saver.lazy_restore {
+        browser.now_ms = std.sys.Clock.now() / 1_000_000
+        browser.restore_tabs(args)?
+    } else {
+        for path in args {
+            browser.now_ms = std.sys.Clock.now() / 1_000_000
+            browser.open(path, .NewTab)?
+            if !browser.notice.is_empty() {
+                std.sys.Stdio.eprintln("$path: ${browser.notice}")
+            }
+        }
+    }
+    if browser.tabs.is_empty() {
+        std.sys.Stdio.eprintln("Open a local HTML file or an HTTP or HTTPS address. ${browser.notice}")
+        return 1
+    }
+    let redraw = true
+    while !browser.closed {
+        browser.check_audio_owner()
+        if redraw && !present(mut browser, window)? { return 1 }
+        if browser.next_request() is .Some(request) {
+            match load(request, mut browser, mut window)? {
+                .DisplayFailed => return 1,
+                .Redraw => redraw = true,
+                .Wait => redraw = false,
+            }
+        } else {
+            let event = window.next(false, browser.wake_at())
+            redraw = browser.process(event, std.sys.Clock.now() / 1_000_000)?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
+        std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--clox-renderer" {
+        provide { Sandbox } { return renderer_loop() }
+    }
+    provide { Sdl, SdlWake, Sandbox, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        defer stop_renderers()
+        match try run(args) {
+            .Ok(status) => status,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("Clox rendering error: $error")
+                1
+            },
+        }
+    }
+}

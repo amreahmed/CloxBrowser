@@ -1,0 +1,53 @@
+namespace clox_desktop
+
+// The browser thread owns the opaque process handles. During navigation it
+// lends one handle to the fetch task. There is a single writer per direction.
+shareable extern service Sandbox {
+    fn spawn() -> u64 = "clox_sandbox_spawn"
+    fn secure() -> bool = "clox_sandbox_secure"
+    fn stop(id: u64) = "clox_sandbox_stop"
+    fn stop_all() = "clox_sandbox_stop_all"
+    fn alive(id: u64) -> bool = "clox_sandbox_alive"
+    fn send(id: u64, bytes: [u8]) -> bool = "clox_sandbox_send"
+    fn receive(id: u64, mut bytes: [u8]) -> bool = "clox_sandbox_receive"
+}
+
+fn spawn_renderer() -> u64 needs { Sandbox } { Sandbox.spawn() }
+fn secure_renderer() -> bool needs { Sandbox } { Sandbox.secure() }
+fn stop_renderer(id: u64) needs { Sandbox } { Sandbox.stop(id) }
+fn stop_renderers() needs { Sandbox } { Sandbox.stop_all() }
+fn renderer_alive(id: u64) -> bool needs { Sandbox } { Sandbox.alive(id) }
+
+// A four-byte big-endian length precedes each UTF-8 frame. Reject oversized
+// replies before allocating or accepting any of the body. A failed transfer
+// discards the channel because its next frame boundary is unknown.
+const FRAME_LIMIT: u64 = 8_388_608
+
+fn frame_header(size: u64) -> Option<[u8; 4]> {
+    if size > FRAME_LIMIT { return .None }
+    let header = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut header, 0, size.to_u32())
+    .Some(header)
+}
+
+fn frame_size(header: [u8; 4]) -> Option<u64> {
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    if size > FRAME_LIMIT { return .None }
+    .Some(size)
+}
+
+fn send_frame(id: u64, data: str) -> bool needs { Sandbox } {
+    let .Some(header) = frame_header(data.len()) else { return false }
+    Sandbox.send(id, header) && (data.is_empty() || Sandbox.send(id, data))
+}
+
+fn read_frame(id: u64) -> Option<str> needs { Sandbox } {
+    let header = [0u8; 4]
+    if !Sandbox.receive(id, mut header) { return .None }
+    let .Some(size) = frame_size(header) else { return .None }
+    if size == 0 { return .Some("") }
+    let bytes = Vec.filled(size, 0u8)
+    if !Sandbox.receive(id, mut bytes) { return .None }
+    let frame = bytes.into_str() ?? return .None
+    .Some(move frame)
+}

@@ -1,0 +1,322 @@
+namespace clox_engine
+
+fn Script.literal(mut s: Script, doc: Document, array: bool) -> ScriptValue fails { RenderError } {
+    s.at += 1
+    let object = ScriptObject { props: Map.new() }
+    let end = if array { ']' } else { '}' }
+    while !s.take(end)? {
+        if object.props.len() >= 256 { fail .Limit }
+        if s.at == s.source.len() { fail .UnsupportedScript }
+        let c = s.source.byte(s.at)
+        let key = if array {
+            let i = object.props.len()
+            "$i"
+        } else if c == '"' || c == '\'' {
+            s.quoted()?
+        } else if std.text.is_ascii_digit(c) {
+            let start = s.at
+            s.at = s.source.skip_bytes(start, std.text.is_ascii_digit)
+            s.source[start..s.at].clone()
+        } else { s.name()? }
+        if !array && !s.take(':')? {
+            if std.text.is_ascii_digit(c) { fail .ScriptSyntax }
+            fail .UnsupportedScript
+        }
+        let spread = array && s.source.matches_at(s.at, "...")
+        if spread { s.at += 3 }
+        let value = s.expression(doc)?
+        if !s.skipping() && spread {
+            let .Elements(nodes) = value else { fail .UnsupportedScript }
+            if object.props.len() + nodes.len() > 256 { fail .Limit }
+            for node in nodes {
+                let index = object.props.len()
+                object.props.insert("$index", .Element(node))
+            }
+        } else if !s.skipping() {
+            check_item(key, value)?
+            object.props.insert(move key, move value)
+        }
+        if !s.take(',')? {
+            if !s.take(end)? { fail .UnsupportedScript }
+            break
+        }
+    }
+    if s.skipping() { return .Undefined }
+    if array { object.length = .Some(object.props.len()) }
+    s.allocate_object(move object)?
+}
+
+fn allocate_slot(mut objects: Vec<ScriptObject>, move object: ScriptObject) -> u64 fails { RenderError } {
+    for i in 0..objects.len() {
+        if objects[i].free {
+            objects[i] = move object
+            return i
+        }
+    }
+    let id = objects.len()
+    if id >= 128 { fail .Limit }
+    objects.push(move object)
+    id
+}
+
+fn Script.allocate_object(mut s: Script, move object: ScriptObject) -> ScriptValue fails { RenderError } {
+    .Object(allocate_slot(mut s.objects, move object)?)
+}
+
+fn Script.primitive(s: Script, move value: ScriptValue) -> ScriptValue {
+    if value is .Object(id) && s.objects[id].boxed is .Some(primitive) { return primitive.clone() }
+    value
+}
+
+priv fn check_item(key: str, value: ScriptValue) fails { RenderError } {
+    if key.len() > 256 { fail .Limit }
+    if key == "__proto__" { fail .UnsupportedScript }
+    if value is .Event { fail .UnsupportedScript }
+}
+
+// The optional token ends before a decimal digit, as in "flag?.5:0".
+fn Script.take_optional(mut s: Script, value: ScriptValue) -> bool fails { RenderError } {
+    s.skip()?
+    if !s.source.matches_at(s.at, "?.") { return false }
+    if s.at + 2 < s.source.len() && std.text.is_ascii_digit(s.source.byte(s.at + 2)) { return false }
+    s.at += 2
+    s.skip()?
+    if value.nullish() { s.skip_effects = true }
+    true
+}
+
+fn Script.property_key(mut s: Script, doc: Document, optional: bool) -> Option<str> fails { RenderError } {
+    if optional && !s.source.matches_at(s.at, "[") { return .Some(s.name()?) }
+    if !optional && s.take('.')? { return .Some(s.name()?) }
+    if !s.take('[')? { return .None }
+    let key = s.expression(doc)?.as_text()
+    if !s.take(']')? { fail .UnsupportedScript }
+    .Some(move key)
+}
+
+fn Script.get_property(mut s: Script, value: ScriptValue, key: str) -> ScriptValue fails { RenderError } {
+    if s.skipping() { return .Undefined }
+    if value is .Text(text) && key == "length" {
+        let size = 0i64
+        let at = 0u64
+        while at < text.len() {
+            let ch = std.text.decode_char(text, at)
+            size += if ch.c > 65535 { 2i64 } else { 1i64 }
+            at += ch.len
+        }
+        return .Number(size)
+    }
+    let .Object(id) = value else { fail .UnsupportedScript }
+    let object = s.objects[id]
+    if key == "length" && object.length is .Some(n) { return .Number(n.to_i64()) }
+    if object.props.get_view(key) is .Some(item) {
+        let result = item.to_owned()
+        s.charge(result)?
+        return result
+    }
+    .Undefined
+}
+
+fn Script.set_property(mut s: Script, value: ScriptValue, move key: str, move item: ScriptValue) fails { RenderError } {
+    if s.skipping() { return }
+    let .Object(id) = value else { fail .UnsupportedScript }
+    check_item(key, item)?
+    if s.objects[id].length is .Some(length) {
+        let i = std.num.parse_u64(key) ?? fail .UnsupportedScript
+        if i >= 256 { fail .Limit }
+        if key != "$i" { fail .UnsupportedScript }
+        if i >= length { s.objects[id].length = .Some(i + 1) }
+    }
+    if s.objects[id].props.len() >= 256 && !s.objects[id].props.contains(key) { fail .Limit }
+    s.objects[id].props.insert(move key, move item)
+}
+
+fn Script.push_items(mut s: Script, doc: Document, value: ScriptValue) -> ScriptValue fails { RenderError } {
+    let items: Vec<ScriptValue> = []
+    if !s.take(')')? {
+        loop {
+            if items.len() >= 256 { fail .Limit }
+            items.push(s.expression(doc)?)
+            if s.take(')')? { break }
+            if !s.take(',')? { fail .UnsupportedScript }
+        }
+    }
+    if s.skipping() { return .Undefined }
+    let .Object(id) = value else { fail .UnsupportedScript }
+    let .Some(n) = s.objects[id].length else { fail .UnsupportedScript }
+    let i = n
+    for item in move items {
+        s.set_property(value, "$i", move item)?
+        i += 1
+    }
+    .Number(i.to_i64())
+}
+
+priv fn Script.split_text(mut s: Script, doc: Document, value: ScriptValue) -> ScriptValue fails { RenderError } {
+    let delimiter = s.expression(doc)?.as_text()
+    if !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() { return .Undefined }
+    let .Text(input) = value else { fail .UnsupportedScript }
+    if delimiter.is_empty() { fail .UnsupportedScript }
+    let object = ScriptObject { props: Map.new() }
+    let start = 0u64
+    loop {
+        let index = object.props.len()
+        if index >= 256 { fail .Limit }
+        let end = input.find_from(delimiter, start) ?? input.len()
+        object.props.insert("$index", .Text(input[start..end].clone()))
+        if end == input.len() { break }
+        start = end + delimiter.len()
+    }
+    object.length = .Some(object.props.len())
+    s.allocate_object(move object)?
+}
+
+// Snapshot the length like Array.prototype.find/some, but read each item
+// just before running its callback so earlier mutations are visible.
+priv fn Script.predicate(mut s: Script, doc: Document, value: ScriptValue, find: bool)
+        -> ScriptValue fails { RenderError } {
+    let parens = s.take('(')?
+    let name = s.name()?
+    if reserved_name(name) || (parens && !s.take(')')?) { fail .UnsupportedScript }
+    s.skip()?
+    if !s.source.matches_at(s.at, "=>") { fail .UnsupportedScript }
+    let start = s.at + 2
+    let length = 0u64
+    if !s.skipping() {
+        let .Object(id) = value else { fail .UnsupportedScript }
+        length = s.objects[id].length ?? fail .UnsupportedScript
+    }
+    let answer = if find { ScriptValue.Undefined } else { ScriptValue.Boolean(false) }
+    let skip = s.skip_effects
+    s.skip_effects = skip || length == 0
+    for i in 0..std.num.max(length, 1) {
+        s.step()?
+        let item = s.get_property(value, "$i")?
+        let block: Map<str, Binding> = Map.new()
+        block.insert(name.clone(), Binding { constant: false, value: item.clone() })
+        let capture = s.timers.capture_start()
+        s.blocks.push(move block)
+        s.at = start
+        let result = s.expression(doc)?
+        let bindings = s.blocks.pop() ?? fail .UnsupportedScript
+        s.close_scope(capture, move bindings, -1)?
+        if s.skipping() { break }
+        if result.truthy() {
+            answer = if find { move item } else { ScriptValue.Boolean(true) }
+            break
+        }
+    }
+    s.skip_effects = skip
+    if !s.take(')')? { fail .UnsupportedScript }
+    answer
+}
+
+fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> ScriptValue fails { RenderError } {
+    let skip = s.skip_effects
+    loop {
+        if value is .Element(_) || value is .Elements(_) || value is .Event {
+            value = s.dom_tail(doc, move value, false)?
+            break
+        }
+        let optional = s.take_optional(value)?
+        if s.take('(')? {
+            value = s.call(doc, move value)?
+            continue
+        }
+        let .Some(key) = s.property_key(doc, optional)? else { break }
+        // A missing queried element stored in a binding has no DOM type.
+        // Still parse a skipped event callback with the listener grammar.
+        if optional && s.skipping() && key == "addEventListener" {
+            s.skip()?
+            if s.source.matches_at(s.at, "(") {
+                s.listen(doc, 0)?
+                value = .Undefined
+                continue
+            }
+        }
+        if value is .Object(id) && s.objects[id].props.contains(key) {
+            value = s.get_property(value, key)?
+        } else if key == "push" && s.take('(')? {
+            value = s.push_items(doc, value)?
+        } else if key == "split" && s.take('(')? {
+            value = s.split_text(doc, value)?
+        } else if (key == "find" || key == "some") && s.take('(')? {
+            value = s.predicate(doc, value, key == "find")?
+        } else if key == "valueOf" && s.take('(')? {
+            if !s.take(')')? { fail .UnsupportedScript }
+            value = s.primitive(move value)
+        } else {
+            value = s.get_property(value, key)?
+        }
+    }
+    // Short-circuit all remaining keys and calls in this chain only.
+    if s.skip_effects && !skip { value = .Undefined }
+    s.skip_effects = skip
+    value
+}
+
+// The arena is staged with the task. Walk the post-commit roots once, both
+// to account for shared data and to recycle unreferenced cycles between tasks.
+priv struct Retained {
+    bytes: u64 = 0,
+    marked: Set<u64> = Set.with_capacity(0),
+    queue: Vec<u64> = [],
+}
+
+priv fn Retained.visit(mut usage: Retained, value: ScriptValue) {
+    match value {
+        .Text(text) => { usage.bytes += text.len() },
+        .Elements(nodes) => { usage.bytes += nodes.len() * 8 },
+        .Function { params, body, self_name, .. } => {
+            usage.bytes += body.len() + self_name.len()
+            for param in params { usage.bytes += param.len() }
+        },
+        .Object(id) => {
+            if usage.marked.insert(id) { usage.queue.push(id) }
+        },
+        _ => {},
+    }
+}
+
+fn Script.validate_bindings(mut s: Script, live: Set<i64>) fails { RenderError } {
+    if s.objects.is_empty() && s.bindings.is_empty() && s.captured.is_empty() && s.timers.scopes.is_empty() { return }
+    let usage = Retained {}
+    let locals = 0u64
+    for name in s.globals.keys_view() {
+        if s.bindings.contains(name) { continue }
+        if s.globals.get_view(name) is .Some(binding) { usage.visit(binding.value) }
+    }
+    for binding in s.bindings.values_view() { usage.visit(binding.value) }
+    for i in 0..s.scopes.len() {
+        let scope = s.scopes[i]
+        if !live.contains(scope.id) { continue }
+        locals += scope.bindings.len()
+        for name in scope.bindings.keys_view() {
+            if s.captured.get_view(name) is .Some(binding) && capture_index(s.scopes, s.scope, name) == .Some(i) {
+                usage.visit(binding.value)
+            } else if scope.bindings.get_view(name) is .Some(binding) {
+                usage.visit(binding.value)
+            }
+        }
+    }
+    for scope in s.timers.scopes {
+        if !live.contains(scope.id) { continue }
+        locals += scope.bindings.len()
+        for binding in scope.bindings.values_view() { usage.visit(binding.value) }
+    }
+    let i = 0u64
+    while i < usage.queue.len() {
+        if s.objects[usage.queue[i]].boxed is .Some(value) { usage.visit(value) }
+        let props = s.objects[usage.queue[i]].props
+        for key in props.keys_view() { usage.bytes += key.len() + 16 }
+        for value in props.values_view() { usage.visit(value) }
+        i += 1
+    }
+    if usage.bytes > OPERAND_BYTES || locals > 256 { fail .Limit }
+    for id in 0..s.objects.len() {
+        if !s.objects[id].free && !usage.marked.contains(id) {
+            s.objects[id] = ScriptObject { props: Map.new(), free: true }
+        }
+    }
+}

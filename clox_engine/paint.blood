@@ -1,0 +1,380 @@
+namespace clox_engine
+
+pub struct Canvas {
+    // The framebuffer is measured in device pixels. Layout and hit-testing
+    // keep using CSS pixels even when the window changes monitors.
+    pub width: u64,
+    pub height: u64,
+    pub density: f32 = 1.0,
+    pub pixels: Vec<u8>,
+    pub clip_top: u64 = 0,
+    pub clip_bottom: u64,
+    pub overhang: u64 = 4,
+    remaining_pixels: u64,
+}
+
+pub fn Canvas.new(width: u64, height: u64) -> Canvas fails { RenderError } {
+    Canvas.scaled(width, height, 1.0)?
+}
+
+pub fn Canvas.scaled(css_width: u64, css_height: u64, scale: f32) -> Canvas fails { RenderError } {
+    if !valid_size(css_width, css_height) || !scale.is_finite() || scale < 1.0 || scale > 4.0 {
+        fail .InvalidSize
+    }
+    let limit = 4096.0f32 / std.num.max(css_width, css_height).to_f32()
+    let density = scale.clamp(1.0, limit)
+    let width = (css_width.to_f32() * density).round().to_u64()
+    let height = (css_height.to_f32() * density).round().to_u64()
+    Canvas { width, height, density, clip_bottom: height, pixels: Vec.filled(width * height * 4, 255u8),
+             remaining_pixels: 128 * 1024 * 1024 }
+}
+
+// Reuse the window's only RGBA buffer. Clear all changed scanlines before
+// replaying the display list so transparent ink cannot accumulate on edits.
+pub fn Canvas.repaint(mut c: Canvas, top: u64, bottom: u64) fails { RenderError } {
+    c.clip_top = std.num.min(top, c.height)
+    c.clip_bottom = std.num.min(bottom, c.height)
+    c.remaining_pixels = 128 * 1024 * 1024
+    fill_rect(mut c, 0, 0, c.width, c.height, 0xffffffff)?
+}
+
+pub fn Canvas.pixel(canvas: Canvas, value: u64) -> u64 {
+    (value.to_f32() * canvas.density).round().to_u64()
+}
+
+priv fn Canvas.device_face(canvas: Canvas, face: Typeface) -> Typeface {
+    let result = face
+    result.size = canvas.pixel(face.size.to_u64()).to_u16()
+    result
+}
+
+pub fn Canvas.pixel_rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32)
+        fails { RenderError } {
+    fill_rect(mut canvas, x, y, width, height, color)?
+}
+
+pub fn Canvas.rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32)
+        fails { RenderError } {
+    if canvas.density == 1.0 { return fill_rect(mut canvas, x, y, width, height, color)? }
+    if x >= canvas.width || y >= canvas.height { return }
+    // Snap shared edges once. Rounding separate widths produces gaps at 125%.
+    let left = canvas.pixel(x)
+    let top = canvas.pixel(y)
+    let right = canvas.pixel(x + std.num.min(width, canvas.width))
+    let bottom = canvas.pixel(y + std.num.min(height, canvas.height))
+    fill_rect(mut canvas, left, top, right - left, bottom - top, color)?
+}
+
+priv fn blend(mut canvas: Canvas, mask: Mask, left: i64, top: i64, clip_top: u64,
+              start: u64, end: u64, color: u32)
+        fails { RenderError } {
+    let x = left + mask.left
+    let y = top + mask.top
+    let start_x = std.num.max(0i64, start.to_i64() - x)
+    let start_y = std.num.max(0i64, std.num.max(canvas.clip_top, clip_top).to_i64() - y)
+    let end_x = std.num.min(mask.width.to_i64(), std.num.min(canvas.width, end).to_i64() - x)
+    let end_y = std.num.min(mask.height.to_i64(), canvas.clip_bottom.to_i64() - y)
+    if start_x >= end_x || start_y >= end_y || (color & 255) == 0 { return }
+    let area = ((end_x - start_x) * (end_y - start_y)).to_u64()
+    if area > canvas.remaining_pixels { fail .Limit }
+    canvas.remaining_pixels = canvas.remaining_pixels - area
+    let rgb = [color >> 24, (color >> 16) & 255, (color >> 8) & 255]
+    for row in start_y..end_y {
+        let offset = ((row + y).to_u64() * canvas.width + (x + start_x).to_u64()) * 4
+        let src = row.to_u64() * mask.width
+        for col in start_x..end_x {
+            let alpha = mask.alpha[src + col.to_u64()].to_u32()
+            if alpha == 255 {
+                canvas.pixels.put_u32_be(offset, color)
+            } else if alpha > 0 {
+                for channel in 0..3 {
+                    let old = canvas.pixels[offset + channel].to_u32()
+                    let value = old * (255 - alpha) + rgb[channel] * alpha
+                    canvas.pixels[offset + channel] = ((value + 127) / 255).to_u8()
+                }
+            }
+            offset = offset + 4
+        }
+    }
+}
+
+pub fn Canvas.label(mut canvas: Canvas, mut fonts: Fonts, face: Typeface, text: str,
+                    x: u64, y: u64, max_width: u64, color: u32) -> u64 fails { RenderError } {
+    if x >= canvas.width || y >= canvas.height { return 0 }
+    let limit = std.num.min(canvas.width - x, max_width)
+    let items = label_items(fonts, face, text, x, y, limit, color, 0)
+    canvas.page(items, mut fonts, 0, 0, Selection {})?
+    if !items.is_empty() && items[items.len() - 1] is .Letter(last) {
+        return last.x + last.width.to_u64() - x
+    }
+    0
+}
+
+priv fn Canvas.picture(mut canvas: Canvas, item: Media, x: u64, y: u64, width: u64,
+                       height: u64, top: u64, scroll: u64) fails { RenderError } {
+    if x >= canvas.width || y >= scroll + canvas.height || width == 0 || height == 0 { return }
+    if width > 16384 || height > 16384 || !item.valid("img") { fail .InvalidSize }
+    let left = canvas.pixel(x)
+    let origin = canvas.pixel(top) + canvas.pixel(y)
+    let shift = canvas.pixel(scroll)
+    let w = canvas.pixel(x + width) - left
+    let h = canvas.pixel(y + height) - canvas.pixel(y)
+    let first = shift + std.num.max(canvas.pixel(top), canvas.clip_top)
+    let start = std.num.max(origin, first)
+    let end = std.num.min(origin + h, shift + canvas.clip_bottom)
+    let right = std.num.min(left + w, canvas.width)
+    if right <= left || end <= start { return }
+    let area = (right - left) * (end - start)
+    if area > canvas.remaining_pixels { fail .Limit }
+    canvas.remaining_pixels -= area
+    for row in start..end {
+        let src = (item.frame * item.height + (row - origin) * item.height / h) * item.width
+        let dst = (row - shift) * canvas.width
+        for col in left..right {
+            let offset = (src + (col - left) * item.width / w) * 4
+            let out = (dst + col) * 4
+            let alpha = item.bytes[offset + 3].to_u32()
+            if alpha == 255 {
+                canvas.pixels.copy_from_slice(out, item.bytes, offset, 4)
+            } else if alpha > 0 {
+                for channel in 0..3 {
+                    let old = canvas.pixels[out + channel].to_u32()
+                    let value = old * (255 - alpha) + item.bytes[offset + channel].to_u32() * alpha
+                    canvas.pixels[out + channel] = ((value + 127) / 255).to_u8()
+                }
+            }
+        }
+    }
+}
+
+pub fn Canvas.page(mut canvas: Canvas, items: [Draw], mut fonts: Fonts, top: u64,
+                   scroll: u64, selection: Selection, media: [Media] = []) fails { RenderError } {
+    if top >= canvas.height || scroll > 0xffffffff { fail .InvalidSize }
+    let low = std.num.min(selection.anchor, selection.focus)
+    let high = std.num.max(selection.anchor, selection.focus)
+    for item in items {
+        match item {
+            .Image { x, y, width, height, index, .. } => {
+                if index < media.len() { canvas.picture(media[index], x, y, width, height, top, scroll)? }
+            },
+            .Rect { x, y, width, height, color } => {
+                let cut = scroll - std.num.min(scroll, y)
+                if cut < height && y < scroll + canvas.height {
+                    canvas.rect(x, top + (y + cut - scroll), width, height - cut, color)?
+                }
+            },
+            .Glyph { x, y, code, scale, color } => {
+                if scale == 0 || scale > 4 {
+                    fail .InvalidSize
+                }
+                draw_glyph(mut canvas, x, y, code, scale, color)?
+            },
+            .Letter(letter) => {
+                let x = letter.x
+                let y = top.to_i64() + letter.y.to_i64() - scroll.to_i64()
+                let bottom = y + letter.height.to_i64()
+                // A field owns its selection. Page-wide copy skips editable values.
+                let begin = letter.position()
+                let end = begin + letter.bytes.to_u64()
+                let selected = low < high && low < end && high > begin &&
+                    (!letter.field || (low >> 32) == (high >> 32))
+                let from = x
+                let until = x + letter.width.to_u64()
+                let partial = selected && (low > begin || high < end)
+                if partial {
+                    let a = letter.caret_x((std.num.max(low, begin) & 0xffffffff).to_u32())
+                    let b = letter.caret_x((std.num.min(high, end) & 0xffffffff).to_u32())
+                    from = std.num.min(a, b)
+                    until = std.num.max(a, b)
+                }
+                if selected && bottom > top.to_i64() {
+                    let start = std.num.max(top.to_i64(), y)
+                    canvas.rect(from, start.to_u64(), until - from, (bottom - start).to_u64(), 0x3459caff)?
+                }
+                let color = if selected { 0xffffffff } else { letter.color }
+                if letter.link != 0 && bottom >= top.to_i64() + 2 {
+                    canvas.rect(x, (bottom - 2).to_u64(), letter.width.to_u64(), 1, color)?
+                }
+                if letter.code != 32 && letter.code != 160 {
+                    let leading = letter.height.to_i64() - fonts.line_height(letter.face).to_i64()
+                    let mask = fonts.mask(canvas.device_face(letter.face), letter.code)
+                    let overflow = mask.top + mask.height.to_i64() - canvas.pixel(letter.height.to_u64()).to_i64()
+                    let extra = std.num.max(-mask.top, overflow) + 1
+                    if extra > 0 { canvas.overhang = std.num.max(canvas.overhang, extra.to_u64()) }
+                    let left = canvas.pixel(x).to_i64()
+                    let baseline = ((y.to_f32() + leading.to_f32() * 0.5) * canvas.density).round().to_i64()
+                    let clip = canvas.pixel(top)
+                    if partial {
+                        let a = canvas.pixel(from)
+                        let b = canvas.pixel(until)
+                        blend(mut canvas, mask, left, baseline, clip, 0, a, letter.color)?
+                        blend(mut canvas, mask, left, baseline, clip, a, b, color)?
+                        blend(mut canvas, mask, left, baseline, clip, b, canvas.width, letter.color)?
+                    } else {
+                        blend(mut canvas, mask, left, baseline, clip, 0, canvas.width, color)?
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub fn paint(items: [Draw], viewport_width: u64, viewport_height: u64) -> Vec<u8> fails { RenderError } {
+    let canvas = Canvas.new(viewport_width, viewport_height)?
+    let fonts = Fonts.new()
+    canvas.page(items, mut fonts, 0, 0, Selection {})?
+    canvas.pixels
+}
+
+priv fn fill_rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32) fails { RenderError } {
+    if width == 0 || height == 0 || x >= canvas.width || y >= canvas.clip_bottom || (color & 255) == 0 {
+        return
+    }
+    // Clip before adding, even for an oversized rectangle.
+    let columns = std.num.min(width, canvas.width - x)
+    let top = std.num.max(y, canvas.clip_top)
+    let bottom = y + std.num.min(height, canvas.clip_bottom - y)
+    if top >= bottom { return }
+    let rows = bottom - top
+    // Cap cumulative visible writes, including overdraw by nested backgrounds.
+    let area = rows * columns
+    if area > canvas.remaining_pixels {
+        fail .Limit
+    }
+    canvas.remaining_pixels = canvas.remaining_pixels - area
+    // A solid rectangle has identical scanlines. Reuse the first one in-place.
+    let start = (top * canvas.width + x) * 4
+    for col in 0..columns {
+        canvas.pixels.put_u32_be(start + col * 4, color)
+    }
+    for row in 1..rows {
+        canvas.pixels.copy_within(start + row * canvas.width * 4, start, columns * 4)
+    }
+}
+
+priv fn draw_glyph(mut canvas: Canvas, x: u64, y: u64, code: u32, scale: u64, color: u32) fails { RenderError } {
+    if x >= canvas.width || y >= canvas.height || (color & 255) == 0 {
+        return
+    }
+    let rows = glyph_rows(code)
+    // Fully visible unit-scale glyphs need no per-pixel clip tests.
+    let direct = canvas.density == 1.0 && scale == 1 && x + 5 <= canvas.width && y + 7 <= canvas.height
+        && canvas.remaining_pixels >= 35
+    for row in 0..7 {
+        for col in 0..5 {
+            if (rows[row] & (16u8 >> col.to_u8())) == 0 {
+                continue
+            }
+            if direct {
+                let offset = ((y + row) * canvas.width + x + col) * 4
+                canvas.pixels.put_u32_be(offset, color)
+                canvas.remaining_pixels = canvas.remaining_pixels - 1
+            } else {
+                canvas.rect(x + col * scale, y + row * scale, scale, scale, color)?
+            }
+        }
+    }
+}
+
+/// Rows of an original 5x7 bitmap face, with the leftmost pixel in bit 4.
+/// Layout leaves the sixth column and eighth row clear between cells.
+priv fn glyph_rows(code: u32) -> [u8; 7] {
+    match code {
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [15, 16, 16, 16, 16, 16, 15],
+        'D' => [28, 18, 17, 17, 17, 18, 28],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [15, 16, 16, 23, 17, 17, 15],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [7, 2, 2, 2, 2, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 25, 21, 19, 19, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 27, 17],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        'a' => [0, 0, 14, 1, 15, 17, 15],
+        'b' => [16, 16, 30, 17, 17, 17, 30],
+        'c' => [0, 0, 15, 16, 16, 16, 15],
+        'd' => [1, 1, 15, 17, 17, 17, 15],
+        'e' => [0, 0, 14, 17, 31, 16, 14],
+        'f' => [6, 8, 8, 30, 8, 8, 8],
+        'g' => [0, 0, 15, 17, 15, 1, 14],
+        'h' => [16, 16, 30, 17, 17, 17, 17],
+        'i' => [4, 0, 12, 4, 4, 4, 14],
+        'j' => [2, 0, 6, 2, 2, 18, 12],
+        'k' => [16, 16, 17, 18, 28, 18, 17],
+        'l' => [12, 4, 4, 4, 4, 4, 14],
+        'm' => [0, 0, 26, 21, 21, 21, 21],
+        'n' => [0, 0, 30, 17, 17, 17, 17],
+        'o' => [0, 0, 14, 17, 17, 17, 14],
+        'p' => [0, 0, 30, 17, 30, 16, 16],
+        'q' => [0, 0, 15, 17, 15, 1, 1],
+        'r' => [0, 0, 22, 25, 16, 16, 16],
+        's' => [0, 0, 15, 16, 14, 1, 30],
+        't' => [8, 8, 30, 8, 8, 8, 6],
+        'u' => [0, 0, 17, 17, 17, 17, 15],
+        'v' => [0, 0, 17, 17, 17, 10, 4],
+        'w' => [0, 0, 17, 17, 21, 21, 10],
+        'x' => [0, 0, 17, 10, 4, 10, 17],
+        'y' => [0, 0, 17, 17, 15, 1, 14],
+        'z' => [0, 0, 31, 2, 4, 8, 31],
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [7, 8, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 2, 28],
+        ' ' | 160 => [0, 0, 0, 0, 0, 0, 0],
+        '!' => [4, 4, 4, 4, 4, 0, 4],
+        '"' => [10, 10, 10, 0, 0, 0, 0],
+        '#' => [10, 10, 31, 10, 31, 10, 10],
+        '$' => [4, 15, 20, 14, 5, 30, 4],
+        '%' => [25, 26, 2, 4, 8, 11, 19],
+        '&' => [12, 18, 20, 8, 21, 18, 13],
+        '\'' => [4, 4, 8, 0, 0, 0, 0],
+        '(' => [2, 4, 8, 8, 8, 4, 2],
+        ')' => [8, 4, 2, 2, 2, 4, 8],
+        '*' => [0, 4, 21, 14, 21, 4, 0],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        ',' => [0, 0, 0, 0, 0, 4, 8],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0, 0, 4],
+        '/' => [1, 2, 2, 4, 8, 8, 16],
+        ':' => [0, 0, 4, 0, 0, 4, 0],
+        ';' => [0, 0, 4, 0, 0, 4, 8],
+        '<' => [1, 2, 4, 8, 4, 2, 1],
+        '=' => [0, 0, 31, 0, 31, 0, 0],
+        '>' => [16, 8, 4, 2, 4, 8, 16],
+        '?' => [14, 17, 1, 2, 4, 0, 4],
+        '@' => [14, 17, 23, 21, 23, 16, 14],
+        '[' => [14, 8, 8, 8, 8, 8, 14],
+        '\\' => [16, 8, 8, 4, 2, 2, 1],
+        ']' => [14, 2, 2, 2, 2, 2, 14],
+        '^' => [4, 10, 17, 0, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '`' => [8, 4, 0, 0, 0, 0, 0],
+        '{' => [6, 8, 8, 16, 8, 8, 6],
+        '|' => [4, 4, 4, 4, 4, 4, 4],
+        '}' => [12, 2, 2, 1, 2, 2, 12],
+        '~' => [0, 0, 0, 9, 22, 0, 0],
+        _ => [31, 17, 21, 17, 21, 17, 31],
+    }
+}

@@ -1,0 +1,64 @@
+namespace clox_engine
+
+// A JS exception suppresses subsequent effects until the nearest catch.
+// Engine errors, work limits and unsupported grammar always abort the task.
+fn Script.raise(mut s: Script, kind: str, name: str) -> ScriptValue fails { RenderError } {
+    let object = ScriptObject { props: Map.new(), exception: kind.clone() }
+    object.props.insert("name", .Text(name.clone()))
+    let error = s.allocate_object(move object)?
+    s.thrown = .Some(move error)
+    .Undefined
+}
+
+fn Script.try_catch(mut s: Script, doc: Document) fails { RenderError } {
+    s.skip()?
+    if !s.source.matches_at(s.at, "{") { fail .ScriptSyntax }
+    let active = !s.skipping()
+    s.branch(doc, true)?
+    if !s.take_keyword("catch")? { fail .UnsupportedScript }
+    let name = ""
+    if s.take('(')? {
+        name = s.name()?
+        if reserved_name(name) || !s.take(')')? { fail .ScriptSyntax }
+    }
+    s.skip()?
+    if !s.source.matches_at(s.at, "{") { fail .ScriptSyntax }
+    let caught = active && s.thrown is .Some(_)
+    let bindings: Map<str, Binding> = Map.new()
+    if caught {
+        let value = s.thrown.take() ?? fail .UnsupportedScript
+        if !name.is_empty() { bindings.insert(move name, Binding { constant: false, value: move value }) }
+    }
+    let start = s.timers.capture_start()
+    s.blocks.push(move bindings)
+    s.branch(doc, caught)?
+    let locals = s.blocks.pop() ?? fail .UnsupportedScript
+    s.close_scope(start, move locals, -1)?
+}
+
+// Direct evaluation stays inside the same interpreter and consumes its
+// existing expression, statement, scope and operand budgets.
+fn Script.direct_eval(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    let args = s.arguments(doc)?
+    if s.skipping() || args.is_empty() { return .Undefined }
+    let .Text(code) = args[0] else { return args[0].clone() }
+    if !doc.policy.eval_strings { fail .UnsupportedScript }
+    if code.len() > MAX_SCRIPT_BYTES { fail .Limit }
+    let outer = std.mem.replace(mut s.source, code.clone())
+    let at = s.at
+    s.at = 0
+    let value = ScriptValue.Undefined
+    s.enter()?
+    loop {
+        if s.take(';')? { continue }
+        if s.at == s.source.len() { break }
+        s.step()?
+        if s.take_keyword("var")? { s.declare(doc, "var")? }
+        else { value = s.expression(doc)? }
+        if !s.take(';')? && s.at < s.source.len() { fail .UnsupportedScript }
+    }
+    s.nesting -= 1
+    s.source = move outer
+    s.at = at
+    value
+}

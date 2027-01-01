@@ -1,0 +1,257 @@
+namespace clox_desktop
+
+@derive(Copy)
+struct MemorySaver {
+    lazy_restore: bool = false,
+    minutes: u32 = 0,
+    next_check_ms: u64 = 0,
+    last_id: u32 = 0,
+    last_visit: u64 = 0,
+    panel_row: u64 = 0,
+    site_rules_valid: bool = true,
+}
+
+@derive(Copy)
+struct TabMemory {
+    id: u32,
+    revision: u32 = 0,
+    visit: u64 = 0,
+    hidden_ms: u64 = 0,
+    sleeping: bool = false,
+    keep_awake: bool = false,
+    changed: bool = false,
+    auto_slept_ms: Option<u64> = .None,
+    cooldown_ms: u64 = 0,
+}
+
+fn TabMemory.modified(mut memory: TabMemory) {
+    memory.changed = true
+    memory.revision += 1
+}
+
+fn TabMemory.committed(mut memory: TabMemory, now_ms: u64) {
+    memory.changed = false
+    memory.sleeping = false
+    memory.auto_slept_ms = .None
+    memory.hidden_ms = now_ms
+    memory.revision += 1
+}
+
+fn Browser.append_tab(mut b: Browser, move page: Page, sleeping: bool) {
+    b.saver.last_id += 1
+    let memory = TabMemory { id: b.saver.last_id, hidden_ms: b.now_ms, sleeping }
+    b.tabs.push(Tab { history: [Visit { path: page.path.clone() }], page: move page, memory })
+}
+
+fn Browser.note_activation(mut b: Browser, index: u64) {
+    if b.active != index { b.tabs[b.active].memory.hidden_ms = b.now_ms }
+    b.saver.last_visit += 1
+    b.tabs[index].memory.visit = b.saver.last_visit
+    b.tabs[index].memory.revision += 1
+    if b.tabs[index].memory.auto_slept_ms.take() is .Some(when) &&
+            std.u64.saturating_sub(b.now_ms, when) <= 60_000 {
+        b.tabs[index].memory.cooldown_ms = b.now_ms + 1_800_000
+    }
+}
+
+// Keep only shell metadata. History, scroll positions and session storage
+// belong to the tab, not the document, and survive a failed or cancelled wake.
+fn unloaded_page(move path: str, move title: str) -> Page {
+    Page { path, title, doc: clox_engine.Document { nodes: [], css: "" }, styles: [] }
+}
+
+fn Browser.restore_tabs(mut b: Browser, paths: [str]) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    for input in paths {
+        let path = if is_web(input.trim_view()) {
+            clox_net.resolve("", input.trim_view()) ?? continue
+        } else {
+            html_path(input) ?? continue
+        }
+        let page = unloaded_page(move path, "")
+        page.title = page_title(page.path, page.doc)
+        b.append_tab(move page, true)
+    }
+    if !b.tabs.is_empty() { b.activate(b.tabs.len() - 1)? }
+}
+
+// Only inert pages with no live renderer can be released. The window thread
+// owns their full state, so no IPC or asynchronous approval is needed.
+fn Browser.sleep_blocker(b: Browser, index: u64) -> str {
+    if b.private_mode { return "Private window" }
+    if index == b.active { return "Selected tab" }
+    if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None { return "Sleeping" }
+    b.reload_blocker(index)
+}
+
+// Saving a tab list also requires a safe reload, even for the selected tab.
+fn Browser.reload_blocker(b: Browser, index: u64) -> str {
+    let tab = b.tabs[index]
+    if tab.pending is .Some(_) { return "Loading" }
+    if tab.memory.keep_awake { return "Keep awake" }
+    if is_web(tab.page.path) {
+        if !b.saver.site_rules_valid { return "Site rules unavailable" }
+        if !b.awake_sites.is_empty() {
+            let origin = clox_net.origin(tab.page.path) ?? return "Unknown site"
+            if b.awake_sites.contains(origin) { return "Protected site" }
+        }
+    }
+    if !tab.load_error.is_empty() { return "Load failed" }
+    if tab.history[tab.cursor].submitted { return "Form submission" }
+    if tab.memory.changed || tab.edited { return "Page changes" }
+    let page = tab.page
+    if page.renderer != 0 || !page.events.is_empty() || page.deadline is .Some(_) ||
+            (page.active_web && !page.doc.fields.is_empty()) ||
+            clox_engine.next_deadline(page.doc) is .Some(_) || !clox_engine.event_types(page.doc).is_empty() {
+        return "Interactive page"
+    }
+    for node in page.doc.nodes {
+        if node.tag == "audio" || node.tag == "video" { return "Media" }
+    }
+    ""
+}
+
+fn Browser.sleep_tab(mut b: Browser, index: u64, automatic: bool) -> bool {
+    if !b.sleep_blocker(index).is_empty() { return false }
+    let path = b.tabs[index].page.path.clone()
+    let title = b.tabs[index].page.title.clone()
+    b.tabs[index].page = unloaded_page(move path, move title)
+    b.tabs[index].focused_link = 0
+    b.tabs[index].selection = clox_engine.Selection {}
+    b.tabs[index].memory.sleeping = true
+    b.tabs[index].memory.revision += 1
+    if automatic { b.tabs[index].memory.auto_slept_ms = .Some(b.now_ms) }
+    b.patch_frame = false
+    true
+}
+
+fn Browser.sleep_background(mut b: Browser) {
+    let count = 0u64
+    for index in 0..b.tabs.len() {
+        if b.sleep_tab(index, false) { count += 1 }
+    }
+    if count > 0 { let _ = std.mem.trim_heap() }
+    b.notice = if b.private_mode { "Memory saver is disabled in private windows." }
+        else if count == 0 { "No background tabs can sleep." }
+        else if count == 1 { "1 background tab went to sleep." }
+        else { "$count background tabs went to sleep." }
+}
+
+fn Browser.toggle_protection(mut b: Browser) {
+    let keep = !b.tabs[b.active].memory.keep_awake
+    b.tabs[b.active].memory.keep_awake = keep
+    b.tabs[b.active].memory.revision += 1
+    b.notice = if keep { "This tab will stay awake." } else { "Tab protection removed." }
+}
+
+// Store only normalized origins in the locked profile. A damaged setting
+// leaves web tabs protected until it can be read again.
+fn read_awake_sites(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? return .None) { return .Some([]) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 131_072) ?? return .None
+    let json = bytes.into_str() ?? return .None
+    let sites = std.json.decode<Vec<str>>(json) ?? return .None
+    let seen: Set<str> = Set.new()
+    for site in sites {
+        let origin = clox_net.origin(site) ?? return .None
+        if origin != site || !seen.insert(origin) { return .None }
+    }
+    .Some(move sites)
+}
+
+fn Browser.toggle_site(mut b: Browser) needs { std.sys.Fs } {
+    if b.private_mode || !b.saver.site_rules_valid {
+        b.notice = "Site settings unavailable."
+        return
+    }
+    let .Ok(origin) = try clox_net.origin(b.tabs[b.active].page.path) else {
+        b.notice = "Site protection requires a web address."
+        return
+    }
+    let sites = b.awake_sites.clone()
+    let add = !sites.contains(origin)
+    if add {
+        sites.push(origin.clone())
+    } else {
+        for i in 0..sites.len() {
+            if sites[i] == origin {
+                let _ = sites.try_remove(i)
+                break
+            }
+        }
+    }
+    if !b.profile.is_empty() {
+        let path = b.profile_file("awake.json") ?? return
+        let data = std.json.encode(sites)
+        if data.len() > 131_072 || (try std.sys.write_text(path, data)) is .Err(_) {
+            b.notice = "Could not save site protection."
+            return
+        }
+    }
+    b.awake_sites = move sites
+    let action = if add { "Keeping $origin awake" } else { "Removed protection for $origin" }
+    b.notice = if b.profile.is_empty() { "$action in this window." } else { "$action." }
+}
+
+fn Browser.cycle_threshold(mut b: Browser) {
+    if b.private_mode {
+        b.notice = "Memory saver is disabled in private windows."
+        return
+    }
+    b.saver.minutes = match b.saver.minutes {
+        0 => 30,
+        30 => 10,
+        10 => 60,
+        _ => 0,
+    }
+    b.saver.next_check_ms = b.now_ms + 30_000
+    b.notice = if b.saver.minutes == 0 { "Automatic sleep off." }
+        else { "Automatic sleep after ${b.saver.minutes} minutes. The last two background tabs stay awake." }
+}
+
+// Keep the two most recently viewed background pages resident. A visit
+// counter distinguishes switches even when they occur in the same millisecond.
+priv fn Browser.recent_cutoff(b: Browser) -> u64 {
+    let newest = 0u64
+    let second = 0u64
+    for index in 0..b.tabs.len() {
+        let tab = b.tabs[index]
+        if index == b.active || tab.memory.sleeping { continue }
+        let visit = tab.memory.visit
+        if visit > newest {
+            second = newest
+            newest = visit
+        } else if visit > second { second = visit }
+    }
+    second
+}
+
+fn Browser.automatic_sleep(mut b: Browser) -> bool {
+    if b.saver.minutes == 0 || b.now_ms < b.saver.next_check_ms { return false }
+    b.saver.next_check_ms = b.now_ms + 30_000
+    if b.private_mode || b.tabs.len() <= 3 { return false }
+    let cutoff = b.recent_cutoff()
+    let snapshot: Vec<clox_core.Tab> = []
+    for index in 0..b.tabs.len() {
+        let memory = b.tabs[index].memory
+        if memory.visit >= cutoff || memory.cooldown_ms > b.now_ms { continue }
+        let idle = std.u64.saturating_sub(b.now_ms, memory.hidden_ms) / 60_000
+        if idle < b.saver.minutes.to_u64() { continue }
+        let blocked = !b.sleep_blocker(index).is_empty()
+        snapshot.push(clox_core.Tab {
+            id: memory.id, rev: memory.revision, idle: std.num.min(idle, 0xffffffffu64).to_u32(),
+            blockers: if blocked { 1 } else { 0 },
+        })
+    }
+    let ranked = clox_core.rank_sleep(snapshot, b.saver.minutes) ?? return false
+    if ranked.is_empty() { return false }
+    let choice = ranked[0]
+    for index in 0..b.tabs.len() {
+        let memory = b.tabs[index].memory
+        if memory.id != choice.id || memory.revision != choice.rev { continue }
+        if !b.sleep_tab(index, true) { return false }
+        let _ = std.mem.trim_heap()
+        return true
+    }
+    false
+}

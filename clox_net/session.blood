@@ -1,0 +1,59 @@
+namespace clox_net
+
+// Only the trusted broker receives Set-Cookie or generates Cookie headers.
+// Even a broad Domain attribute cannot share state across hosts or ports.
+struct Site {
+    origin: str,
+    jar: http.CookieJar,
+}
+
+pub struct Session {
+    sites: Vec<Site> = [],
+}
+
+priv const MAX_SITES: u64 = 32
+priv const MAX_HEADER: u64 = 8192
+
+fn Session.header(session: Session, url: std.url.Url, now: i64) -> Option<str> {
+    let key = url.origin()
+    for site in session.sites {
+        if site.origin == key {
+            let header = site.jar.cookie_header(url.host, url.path, url.scheme == "https", now) ?? return .None
+            if header.len() <= MAX_HEADER { return .Some(move header) }
+            break
+        }
+    }
+    .None
+}
+
+fn Session.receive(mut session: Session, url: std.url.Url, headers: http.ClientHeaders, now: i64)
+        needs { std.sys.Random } fails { FetchError } {
+    if !headers.contains("Set-Cookie") { return }
+    let key = url.origin()
+    let index = 0u64
+    while index < session.sites.len() && session.sites[index].origin != key { index += 1 }
+    if index == session.sites.len() {
+        let limits = http.CookieJarLimits { max_per_domain: 32, max_cookies: 32 }
+        let jar = http.CookieJar.new(limits) ?? fail .Network
+        session.sites.push(Site { origin: key, jar: move jar })
+    }
+    for line in headers.get_all("Set-Cookie") {
+        if line.len() > 4096 { continue }
+        let _ = session.sites[index].jar.store_set_cookie(url.host, url.path, url.scheme == "https", line, now)
+    }
+    if session.sites[index].jar.is_empty() {
+        let _ = session.sites.try_remove(index)
+    } else if session.sites.len() > MAX_SITES {
+        let _ = session.sites.try_remove(0)
+    }
+}
+
+pub fn Session.clear_origin(mut session: Session, url: str) {
+    let key = origin(url) ?? return
+    for index in 0..session.sites.len() {
+        if session.sites[index].origin == key {
+            let _ = session.sites.try_remove(index)
+            return
+        }
+    }
+}

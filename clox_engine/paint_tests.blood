@@ -1,0 +1,75 @@
+namespace clox_engine
+
+test "paint clips rectangles before arithmetic and keeps RGBA byte order" {
+    let items = [
+        Draw.Rect { x: 1, y: 0, width: std.u64.MAX, height: 2, color: 0x112233FF },
+        Draw.Rect { x: 0, y: 1, width: 2, height: std.u64.MAX, color: 0xABCDEFFF },
+        Draw.Rect { x: 0, y: 0, width: 3, height: 2, color: 0 },
+        Draw.Rect { x: std.u64.MAX, y: 0, width: 2, height: 1, color: 0x000000FF },
+    ]
+    let pixels = paint(items, 3, 2)?
+    let expected: Vec<u8> = [
+        255, 255, 255, 255, 17, 34, 51, 255, 17, 34, 51, 255,
+        171, 205, 239, 255, 171, 205, 239, 255, 17, 34, 51, 255,
+    ]
+    assert pixels == expected
+}
+
+test "paint scales an A over its background and clips a resized frame" {
+    let items = [
+        Draw.Rect { x: 0, y: 0, width: 13, height: 17, color: 0xEFFAFFFF },
+        Draw.Glyph { x: 1, y: 1, code: 'A', scale: 2, color: 0x234567FF },
+    ]
+    let unit = paint([
+        Draw.Rect { x: 0, y: 0, width: 6, height: 8, color: 0xEFFAFFFF },
+        Draw.Glyph { x: 0, y: 0, code: 'A', scale: 1, color: 0x234567FF },
+    ], 6, 8)?
+    let full = paint(items, 13, 17)?
+    let clipped = paint(items, 9, 12)?
+    let expected = [
+        ".###..", "#...#.", "#...#.", "#####.",
+        "#...#.", "#...#.", "#...#.", "......",
+    ]
+    for y in 0..17 {
+        for x in 0..13 {
+            let ink = y > 0 && x > 0 && expected[(y - 1) / 2].byte((x - 1) / 2) == '#'
+            let color: u32 = if ink { 0x234567FF } else { 0xEFFAFFFF }
+            assert std.bytes.load_u32_be(full, (y * 13 + x) * 4) == color
+            if y > 0 && x > 0 {
+                let offset = ((y - 1) / 2 * 6 + (x - 1) / 2) * 4
+                assert std.bytes.load_u32_be(unit, offset) == color
+            }
+            if y < 12 && x < 9 {
+                assert std.bytes.load_u32_be(clipped, (y * 9 + x) * 4) == color
+            }
+        }
+    }
+}
+
+test "paint has a distinct fallback, blank spaces and full printable ASCII" {
+    let fallback = glyph_rows(0xFFFD)
+    assert glyph_rows(160) == glyph_rows(' ')
+    for code in 33u32..127u32 {
+        assert glyph_rows(code) != fallback
+        assert glyph_rows(code) != glyph_rows(' ')
+    }
+}
+
+test "paint rejects invalid dimensions and scales" {
+    let empty: Vec<Draw> = []
+    assert (try paint(empty, 0, 8)) is .Err(.InvalidSize)
+    assert (try paint(empty, 8, std.u64.MAX)) is .Err(.InvalidSize)
+    let glyph = Draw.Glyph { x: 0, y: 0, code: 'A', scale: 5, color: 0x000000FF }
+    assert (try paint([glyph], 6, 8)) is .Err(.InvalidSize)
+}
+
+test "paint budget counts clipped pixels and rejects excess overdraw" {
+    let canvas = Canvas {
+        width: 1, height: 1, clip_bottom: 1,
+        pixels: Vec.filled(4, 255u8),
+        remaining_pixels: 1,
+    }
+    fill_rect(mut canvas, 0, 0, 16, 16, 0x112233FF)?
+    assert (try fill_rect(mut canvas, 0, 0, 1, 1, 0x000000FF)) is .Err(.Limit)
+    assert std.bytes.load_u32_be(canvas.pixels, 0) == 0x112233FF
+}

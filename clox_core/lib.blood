@@ -1,0 +1,52 @@
+namespace clox_core
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tab {
+    pub id: u32,
+    pub rev: u32,
+    pub idle: u32,
+    pub blockers: u32,
+}
+
+@derive(Copy, std.Json)
+pub struct Candidate {
+    pub id: u32,
+    pub rev: u32,
+    pub score: u32,
+}
+
+@derive(Copy)
+pub enum InvalidBatch { TooManyTabs, DuplicateId }
+
+/// Zero disables suggestions. Any blocker, including an unknown bit, protects the tab.
+pub fn sleep_score(idle_minutes: u32, blockers: u32, threshold: u32) -> u32 {
+    if threshold == 0 || blockers != 0 || idle_minutes < threshold {
+        return 0
+    }
+    idle_minutes
+}
+
+pub fn rank_sleep(tabs: [Tab], threshold: u32) -> Vec<Candidate> fails { InvalidBatch } {
+    if tabs.len() > 1000 {
+        fail .TooManyTabs
+    }
+    let seen: Set<u32> = Set.with_capacity(tabs.len())
+    let candidates: Vec<Candidate> = Vec.with_capacity(tabs.len())
+    for tab in tabs {
+        if !seen.insert(tab.id) {
+            fail .DuplicateId
+        }
+        let score = sleep_score(tab.idle, tab.blockers, threshold)
+        if score != 0 {
+            candidates.push(Candidate { id: tab.id, rev: tab.rev, score })
+        }
+    }
+    candidates.sort_by { a, b =>
+        match b.score.cmp(a.score) {
+            .Equal => a.id.cmp(b.id),
+            order => order,
+        }
+    }
+    candidates
+}

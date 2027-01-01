@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Evening crossing</title>
+  <style>
+    body { margin: 0; background: #f6f4ec; color: #142c36; font-size: 20px }
+    header { padding: 28px; background: #142c36; color: #beefb3 }
+    .series { font-family: sans-serif; font-size: 14px }
+    h1 { margin: 0; font-size: 40px; color: #faf9ed }
+    #horizon { height: 5px; background: #f66a44 }
+    article { padding: 28px }
+    #count { margin: 0; color: #185854; font-size: 34px; font-weight: bold }
+    footer { padding: 28px; background: #d9eadc; font-family: sans-serif; font-size: 16px }
+    a { color: #185854 }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="series">CLOX / FIELD NOTES</div>
+    <h1>Evening crossing</h1>
+  </header>
+  <div id="horizon"></div>
+  <article>
+    <p id="count">Counting passengers…</p>
+    <p>Fourteen people boarded at the landing. As the boat pulled away,
+      three schoolchildren came running down the steps. The ferryman
+      put the engine in reverse.</p>
+    <p>“Every evening,” he said, smiling.</p>
+  </article>
+  <footer><a href="ferry.html">Read The last ferry</a></footer>
+  <script>
+    let passengers = 14;
+    const children = 3;
+    passengers = passengers + children;
+    document.getElementById("count").textContent = passengers + " passengers aboard";
+    document.title = document.title + " (" + passengers + ")";
+  </script>
+</body>
+</html>

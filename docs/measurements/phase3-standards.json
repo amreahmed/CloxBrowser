@@ -1,0 +1,317 @@
+{
+  "binary_sha256": "b8980ede01cbc13cde703d4297a668ff20ccce81ba6ab791b698367c1597efce",
+  "lock_sha256": "a2cbd4575f341935952c8befbdc330400decb03327cfe0b236bb2574d9c98157",
+  "scope": "Local inline scripts. Adapted Test262 non-strict files and individual WPT callbacks.",
+  "suites": {
+    "test262": {
+      "repository": "tc39/test262",
+      "revision": "3bdf15a6e251c469fea90cc613486b84272785a7",
+      "totals": {
+        "pass": 24,
+        "fail": 8,
+        "skip": 14
+      },
+      "results": [
+        {
+          "path": "test/language/literals/boolean/S7.8.2_A1_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/literals/boolean/S7.8.2_A1_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/literals/boolean/false-with-unicode.js",
+          "status": "skip",
+          "reason": "Negative parse tests require a distinct syntax error signal"
+        },
+        {
+          "path": "test/language/literals/boolean/true-with-unicode.js",
+          "status": "skip",
+          "reason": "Negative parse tests require a distinct syntax error signal"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A1.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.1_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.1_T2.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.1_T3.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.4_T1.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.4_T2.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.4_T3.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A2.4_T4.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A3.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A4.1_T1.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A4.1_T2.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A4.2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A4.3.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A5.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A6.1.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A6.2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A7.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A8_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A8_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A8_T3.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A8_T4.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/expressions/strict-equals/S11.9.4_A8_T5.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A1.1_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A1.1_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A1.2_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A1.2_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A10_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A10_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A11.js",
+          "status": "skip",
+          "reason": "Negative parse tests require a distinct syntax error signal"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A12_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A12_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A12_T3.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A12_T4.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A1_T1.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A1_T2.js",
+          "status": "pass"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A2.js",
+          "status": "fail",
+          "reason": "RenderError.UnsupportedScript"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A3.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A4.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A5.js",
+          "status": "skip",
+          "reason": "The Test262 error adapter cannot preserve try/catch propagation"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A6_T1.js",
+          "status": "skip",
+          "reason": "Negative parse tests require a distinct syntax error signal"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A6_T2.js",
+          "status": "skip",
+          "reason": "Negative parse tests require a distinct syntax error signal"
+        },
+        {
+          "path": "test/language/statements/if/S12.5_A8.js",
+          "status": "skip",
+          "reason": "Negative parse tests require a distinct syntax error signal"
+        }
+      ]
+    },
+    "wpt": {
+      "repository": "web-platform-tests/wpt",
+      "revision": "c2ded94c20d9e7b6fdba62966c3036960099d871",
+      "totals": {
+        "pass": 14,
+        "fail": 0,
+        "skip": 2
+      },
+      "results": [
+        {
+          "path": "dom/nodes/ParentNode-querySelector-All-comma-selector.html",
+          "name": "Basic comma-separated selector",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-All-comma-selector.html",
+          "name": "Repeated identical querySelectorAll calls with repeated selectors should work on empty elements",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-case-insensitive.html",
+          "name": "querySelector",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-case-insensitive.html",
+          "name": "querySelectorAll",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-empty-attribute-value.html",
+          "name": "[title=''] matches element with empty title attribute",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-empty-attribute-value.html",
+          "name": "Compound [title][title=''] matches element with empty title attribute",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-hyphen-prefix.html",
+          "name": "ID selector with hyphen-prefix followed by letters",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-hyphen-prefix.html",
+          "name": "Class selector with hyphen-prefix followed by letters",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-hyphen-prefix.html",
+          "name": "ID selector with hyphen-prefix followed by numbers",
+          "status": "skip",
+          "reason": "Missing WPT helper: assert_throws_dom"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-hyphen-prefix.html",
+          "name": "Class selector with hyphen-prefix followed by numbers",
+          "status": "skip",
+          "reason": "Missing WPT helper: assert_throws_dom"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-tag-case.html",
+          "name": "The same element should be found with both lowercase and uppercase div selectors",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-tag-case.html",
+          "name": "The same paragraph should be found with both lowercase and uppercase p selectors",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-tag-case.html",
+          "name": "The same NodeList should be returned for querySelectorAll with lowercase and uppercase p selectors",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-tag-case.html",
+          "name": "Mixed case selectors should work correctly",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-tag-case.html",
+          "name": "Tag name case-insensitivity with child combinator (>) dynamically created",
+          "status": "pass"
+        },
+        {
+          "path": "dom/nodes/ParentNode-querySelector-tag-case.html",
+          "name": "Case-insensitivity with non-standard tag names",
+          "status": "pass"
+        }
+      ]
+    }
+  }
+}

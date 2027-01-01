@@ -1,0 +1,151 @@
+namespace clox_engine
+
+priv fn rtl_scalar(code: u32) -> bool {
+    (code >= 0x0590 && code <= 0x08ff) || (code >= 0xfb1d && code <= 0xfdff) ||
+        (code >= 0xfe70 && code <= 0xfefc) || code == 0x200f
+}
+
+priv fn number(code: u32) -> bool {
+    (code >= '0' && code <= '9') || (code >= 0x0660 && code <= 0x0669) ||
+        (code >= 0x06f0 && code <= 0x06f9)
+}
+
+priv fn neutral(code: u32) -> bool {
+    if code < 128 { return !std.text.is_ascii_alnum(code.to_u8()) }
+    (code >= 0xa0 && code <= 0xbf && code != 0xaa && code != 0xb5 && code != 0xba) ||
+        code == 0x060c || code == 0x061b || code == 0x061f ||
+        (code >= 0x2000 && code <= 0x200d) || (code >= 0x2010 && code <= 0x206f)
+}
+
+// First strong character in this directional scope. Skip child scopes
+// (including controls) so an embedded address cannot flip a whole paragraph.
+priv fn automatic_direction(doc: Document, index: u64) -> bool {
+    let at = index
+    while at < doc.nodes.len() {
+        let node = doc.nodes[at]
+        if at != index {
+            if node.parent < index { break }
+            if node.auto_dir || node.rtl is .Some(_) || node.is_value() {
+                at = after_subtree(doc, at)
+                continue
+            }
+        }
+        for code in node.text.chars() {
+            if number(code) || neutral(code) || arabic_mark(code) { continue }
+            if rtl_scalar(code) { return true }
+            if (code >= 'A' && code <= 'Z') || (code >= 'a' && code <= 'z') ||
+                    (code >= 0xc0 && code < 0x590) || (code >= 0x900 && code < 0x2000)
+                    || (code >= 0x3040 && code <= 0xd7ff) || code == 0x200e { return false }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn mirror(code: u32) -> u32 {
+    match code {
+        '(' => ')', ')' => '(', '[' => ']', ']' => '[',
+        '{' => '}', '}' => '{', '<' => '>', '>' => '<',
+        0xab => 0xbb, 0xbb => 0xab,
+        _ => code,
+    }
+}
+
+// Resolve implicit paragraph, RTL and nested LTR levels for Arabic/Latin
+// lines. A number after Arabic reads left to right within its RTL run.
+// Between opposing runs, whitespace takes the paragraph direction.
+priv fn levels(items: [Draw], rtl: bool) -> Vec<u8> {
+    let base = if rtl { 1u8 } else { 0u8 }
+    let latin = if rtl { 2u8 } else { 0u8 }
+    let result = Vec.filled(items.len, base)
+    let strong_rtl = rtl
+    let preceding = rtl
+    let pending = 0u64
+    let digit = false
+    for i in 0..items.len {
+        let .Letter(letter) = items[i] else { continue }
+        let code = letter.code
+        let numeric = number(code)
+        if neutral(code) {
+            if digit && (code == '.' || code == ',' || code == ':' || code == '/') && i + 1 < items.len {
+                if items[i + 1] is .Letter(next) && number(next.code) {
+                    result[i] = result[i - 1]
+                    pending = i + 1
+                }
+            }
+            digit = false
+            continue
+        }
+        digit = numeric
+        if !numeric { strong_rtl = rtl_scalar(code) }
+        let current = strong_rtl || (code >= 0x660 && code <= 0x669)
+        if current == preceding {
+            for j in pending..i { result[j] = if current { 1u8 } else { latin } }
+        }
+        result[i] = if current { if numeric { 2u8 } else { 1u8 } } else { latin }
+        preceding = current
+        pending = i + 1
+    }
+    result
+}
+
+priv fn reverse_runs(mut items: Vec<Draw>, start: u64, order: [u8], level: u8) {
+    let at = 0u64
+    while at < order.len {
+        if order[at] < level {
+            at += 1
+            continue
+        }
+        let first = at
+        while at < order.len && order[at] >= level { at += 1 }
+        for i in 0..(at - first) / 2 {
+            items.swap(start + first + i, start + at - 1 - i)
+        }
+    }
+}
+
+fn Line.arrange(line: Line, mut items: Vec<Draw>) {
+    if line.count == 0 { return }
+    let spare = std.u64.saturating_sub(line.width, (line.used + 32) / 64)
+    let shift = match line.align {
+        .Right => spare,
+        .Start if line.rtl => spare,
+        .End if !line.rtl => spare,
+        .Center => spare / 2,
+        _ => 0u64,
+    }
+    if !line.rtl && !line.mixed && shift == 0 { return }
+    let start = items.len() - line.count
+    if items[start] is .Glyph {
+        for i in start..items.len() {
+            if items[i] is .Glyph { x, y, code, scale, color } {
+                items[i] = .Glyph { x: x + shift, y, code, scale, color }
+            }
+        }
+        return
+    }
+    if !line.rtl && !line.mixed {
+        for i in start..items.len() {
+            if items[i] is .Letter(letter) {
+                items[i] = .Letter(Letter { x: letter.x + shift, ..letter })
+            }
+        }
+        return
+    }
+    let order = levels(items.view_of()[start..], line.rtl)
+    for i in start..items.len() {
+        if order[i - start] != 1 { continue }
+        let .Letter(letter) = items[i] else { continue }
+        items[i] = .Letter(Letter { rtl: true, code: mirror(letter.code), ..letter })
+    }
+    // Level-two reversals stay entirely within the level-one runs, so the
+    // second pass can reuse the original levels. DOM offsets never move.
+    reverse_runs(mut items, start, order, 2)
+    reverse_runs(mut items, start, order, 1)
+    let x = line.left + shift
+    for i in start..items.len() {
+        let .Letter(letter) = items[i] else { continue }
+        items[i] = .Letter(Letter { x, ..letter })
+        x += letter.width.to_u64()
+    }
+}

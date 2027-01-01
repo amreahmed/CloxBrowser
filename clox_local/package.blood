@@ -1,0 +1,6 @@
+Package {
+    name: "clox_local"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "clox_engine", caps: [] }]
+}

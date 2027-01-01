@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Clox demo</title>
+    <link rel="icon" href="icon.svg">
+    <link rel="stylesheet" href="example.css">
+    <script src="example.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header><img src="icon.svg" alt="" width="24" height="24">Clox demo</header>
+    </main>
+
+    <template id="coast">
+      <h1>The tide pools at dawn</h1>
+      <p>At low tide, the path below the lighthouse leads to a shelf of black rock.
+        Each hollow holds a little circle of sky.</p>
+      <p>Stand still for a minute and the pebbles begin to move. Hermit crabs carry
+        their borrowed shells from one patch of green weed to the next.</p>
+      <aside>This page starts with 72 minutes of simulated idle time. Try putting an
+        idle article to sleep in the sidebar, then select it to read it again.</aside>
+    </template>
+
+    <template id="forest">
+      <h1>After the rain</h1>
+      <p>The rain stopped before we reached the ridge. Under the cedars it carried
+        on, one heavy drop at a time, all the way to the clearing.</p>
+      <p>We took the longer path back along the stream. On the far bank, a pair of
+        wagtails darted between the stones and shook the water from their wings.</p>
+      <aside>This page starts with 45 minutes of simulated idle time. Try putting an
+        idle article to sleep in the sidebar, then select it to read it again.</aside>
+    </template>
+
+    <template id="audio">
+      <h1>Audio test</h1>
+      <p>Play a quiet, continuous tone. Switch tabs and put an idle article to sleep
+        while you listen.</p>
+      <button type="button" id="tone">Play test tone</button>
+      <div id="error" role="alert"></div>
+      <aside>This tab starts with 90 minutes of simulated idle time. Clox keeps the
+        audio demo awake even when the tone is paused.</aside>
+    </template>
+
+    <template id="draft">
+      <h1>Field notes</h1>
+      <label for="draft-text">Write a sample note, switch tabs, then come back to check your draft.</label>
+      <textarea id="draft-text" rows="5" dir="auto" autocomplete="off"
+        placeholder="What did you see on the trail?"></textarea>
+      <aside>This tab starts with 90 minutes of simulated idle time. Clox keeps it awake
+        to protect your draft. Closing or reloading the page can clear your note.</aside>
+    </template>
+  </body>
+</html>

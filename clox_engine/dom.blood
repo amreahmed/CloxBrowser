@@ -1,0 +1,405 @@
+namespace clox_engine
+
+// During syntax checking a callback may refer to a binding declared later.
+// Recognize DOM methods by their spelling then, and by value type at runtime.
+fn Script.starts_dom(mut s: Script, name: str) -> bool fails { RenderError } {
+    s.skip()?
+    let dot = s.source.matches_at(s.at, ".")
+    if !dot && !s.source.matches_at(s.at, "[") { return false }
+    if !s.skipping() {
+        let item = s.binding(name)?.value
+        return item is .Element(_) || item is .Event || item is .Elements(_)
+    }
+    if !dot { return false }
+    let start = s.at
+    s.at += 1
+    let property = s.name()?
+    s.at = start
+    match property {
+        "querySelector" | "querySelectorAll" | "appendChild" | "insertBefore" | "remove" |
+        "insertAdjacentHTML" | "append" | "prepend" | "children" |
+        "removeChild" | "setAttribute" | "removeAttribute" | "getAttribute" | "hasAttribute" |
+        "target" | "currentTarget" | "parentElement" | "addEventListener" | "classList" | "style" | "preventDefault" | "stopPropagation" => true,
+        _ => false,
+    }
+}
+
+fn Script.dom_value(mut s: Script, doc: Document, name: str) -> ScriptValue fails { RenderError } {
+    s.dom_chain(doc, name, false)?
+}
+
+fn Script.dom_statement(mut s: Script, doc: Document, first: str) fails { RenderError } {
+    let _ = s.dom_chain(doc, first, true)?
+}
+
+priv fn Script.event_property(mut s: Script, name: str) -> ScriptValue fails { RenderError } {
+    match name {
+        "target" => .Element(s.event.target),
+        "currentTarget" => .Element(s.event.current),
+        "defaultPrevented" => .Boolean(s.event.prevented),
+        "type" => .Text(s.event.kind.name()),
+        "key" => .Text(s.event.key.clone()),
+        "preventDefault" | "stopPropagation" => {
+            if !s.take('(')? || !s.take(')')? { fail .UnsupportedScript }
+            if !s.skipping() {
+                if name == "stopPropagation" { s.event.stopped = true }
+                else if s.event.kind != .Focus && s.event.kind != .Blur
+                        && s.event.kind != .Input && s.event.kind != .Change {
+                    s.event.prevented = true
+                }
+            }
+            .Undefined
+        },
+        _ => fail .UnsupportedScript,
+    }
+}
+
+priv fn Script.dom_chain(mut s: Script, doc: Document, name: str, statement: bool)
+        -> ScriptValue fails { RenderError } {
+    if s.worker_id is .Some(_) { fail .UnsupportedScript }
+    let value = if name == "document" {
+        ScriptValue.Element(0)
+    } else if s.skipping() {
+        ScriptValue.Undefined
+    } else {
+        s.binding(name)?.value.clone()
+    }
+    s.dom_tail(doc, move value, statement)?
+}
+
+fn Script.dom_tail(mut s: Script, doc: Document, move value: ScriptValue, statement: bool)
+        -> ScriptValue fails { RenderError } {
+    let skip = s.skip_effects
+    let depth = 0u64
+    let chain = false
+    loop {
+        let optional = s.take_optional(value)?
+        if optional { chain = true }
+        if chain && s.skipping() && s.take('(')? {
+            value = s.call(doc, .Undefined)?
+            continue
+        }
+        let .Some(property) = s.property_key(doc, optional)? else { break }
+        depth += 1
+        if depth > 64 { fail .Limit }
+        if value is .Event || (s.skipping() && (property == "preventDefault" || property == "stopPropagation")) {
+            value = s.event_property(property)?
+            continue
+        }
+        if value is .Elements(list) {
+            if property == "length" { value = .Number(list.len().to_i64()) }
+            else {
+                let i = std.num.parse_u64(property) ?? fail .UnsupportedScript
+                value = if i < list.len() { ScriptValue.Element(list[i]) } else { ScriptValue.Undefined }
+            }
+            continue
+        }
+        if !s.skipping() && !(value is .Element(_)) {
+            value = s.get_property(value, property)?
+            continue
+        }
+        let node = if value is .Element(id) { id } else { 0u64 }
+        if property == "addEventListener" {
+            if !statement && !chain { fail .UnsupportedScript }
+            s.listen(doc, node)?
+            value = .Undefined
+            break
+        }
+        if property == "getElementById" || property == "querySelector" ||
+                property == "querySelectorAll" || property == "createElement" {
+            if node != 0 && (property == "getElementById" || property == "createElement") {
+                fail .UnsupportedScript
+            }
+            if !s.take('(')? { fail .UnsupportedScript }
+            let argument = s.selector_argument(doc)?
+            if !s.take(')')? { fail .UnsupportedScript }
+            if s.skipping() { value = .Undefined }
+            else if property == "createElement" { value = s.create_element(doc, argument)? }
+            else { value = s.query(doc, node, property, argument)? }
+            continue
+        }
+        if property == "insertAdjacentHTML" {
+            s.insert_html(doc, node)?
+            value = .Undefined
+            continue
+        }
+        if property == "appendChild" || property == "insertBefore" || property == "removeChild" || property == "remove"
+                || property == "append" || property == "prepend" {
+            value = s.mutate_tree(doc, node, property)?
+            continue
+        }
+        if property == "getAttribute" || property == "hasAttribute" ||
+                property == "setAttribute" || property == "removeAttribute" {
+            value = s.attribute_call(doc, node, property)?
+            continue
+        }
+        if property == "style" && s.take('.')? {
+            value = s.style_property(doc, node, statement && !chain)?
+            continue
+        }
+        if property == "classList" {
+            value = s.class_call(doc, node)?
+            continue
+        }
+        s.skip()?
+        let assign = statement && !chain && !s.source.matches_at(s.at, ".") &&
+                !s.source.matches_at(s.at, "[") && !s.source.matches_at(s.at, "?.")
+        if assign {
+            let old = if s.source.matches_at(s.at, "=") || s.skipping() {
+                ScriptValue.Undefined
+            } else { s.read_property(doc, node, property)? }
+            let item = s.update_value(doc, move old)?
+            if !s.skipping() { s.write_property(doc, node, property, move item)? }
+            value = .Undefined
+            break
+        }
+        value = if s.skipping() { ScriptValue.Undefined } else { s.read_property(doc, node, property)? }
+    }
+    if s.skip_effects && !skip { value = .Undefined }
+    s.skip_effects = skip
+    value
+}
+
+priv fn Script.mutate_tree(mut s: Script, doc: Document, parent: u64, method: str)
+        -> ScriptValue fails { RenderError } {
+    if !s.take('(')? { fail .UnsupportedScript }
+    let arg = if method == "remove" { ScriptValue.Element(parent) } else { s.expression(doc)? }
+    let reference = if method == "insertBefore" {
+        if !s.take(',')? { fail .UnsupportedScript }
+        s.expression(doc)?
+    } else { ScriptValue.Null }
+    if !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() { return .Undefined }
+    let .Element(child) = arg else { fail .UnsupportedScript }
+    let before = match reference {
+        .Element(node) => node, .Null => 0u64, _ => fail .UnsupportedScript,
+    }
+    s.begin_tree(doc)?
+    if method == "prepend" {
+        let position = s.position(parent)?
+        if position + 1 < s.dom.order.len() {
+            let next = s.dom.order[position + 1]
+            if s.dom.node(doc, next).parent == parent { before = next }
+        }
+    }
+    if method == "removeChild" && s.dom.node(doc, child).parent != parent { fail .UnsupportedScript }
+    let dest = if method == "remove" || method == "removeChild" { DETACHED } else { parent }
+    s.attach(doc, dest, child, before)?
+    if method == "remove" || method == "append" || method == "prepend" { .Undefined } else { .Element(child) }
+}
+
+priv fn Script.read_property(mut s: Script, doc: Document, id: u64, name: str)
+        -> ScriptValue fails { RenderError } {
+    if id == 0 && name == "body" { return s.query(doc, 0, "querySelector", "body")? }
+    if name == "children" { return s.children(doc, id)? }
+    if id == 0 && name != "title" { fail .UnsupportedScript }
+    if id == 0 { return .Text(s.text_content(doc, id)?) }
+    let node = s.dom.node(doc, id)
+    match name {
+        "id" => .Text(node.id.clone()),
+        "lang" => {
+            if s.dom.attribute(doc, id, "lang") is .Some(lang) { .Text(lang.to_owned()) }
+            else { .Text("") }
+        },
+        "className" => .Text(node.classes.clone()),
+        "href" if node.tag == "a" => .Text(node.href.clone()),
+        "checked" if node.tag == "input" => .Boolean(s.dom.checked_value(doc, id)),
+        "value" if node.tag == "input" && doc.control_kind(id) == .Password => .Text(""),
+        "value" if node.is_value() => .Text(s.text_content(doc, id)?),
+        "textContent" if !node.is_value() && node.tag != "br" => .Text(s.text_content(doc, id)?),
+        "parentElement" if node.parent == 0 || node.parent == DETACHED => .Null,
+        "parentElement" => .Element(node.parent),
+        _ => fail .UnsupportedScript,
+    }
+}
+
+priv fn Script.write_property(mut s: Script, doc: Document, id: u64, name: str, move item: ScriptValue)
+        fails { RenderError } {
+    if id == 0 && name != "title" { fail .UnsupportedScript }
+    if id == 0 { return s.set_text(doc, id, item.as_text())? }
+    let node = s.dom.node(doc, id)
+    match name {
+        "value" if node.is_value() => s.set_text(doc, id, item.as_text())?,
+        "textContent" if !node.is_value() && node.tag != "br" => s.set_text(doc, id, item.as_text())?,
+        "checked" if node.tag == "input" => s.dom.set_checked(doc, id, item.truthy())?,
+        "id" | "className" | "href" | "style" | "lang" => s.set_attribute(doc, id, name, item.as_text())?,
+        _ => fail .UnsupportedScript,
+    }
+}
+
+priv fn DomEdits.checked_value(dom: DomEdits, doc: Document, id: u64) -> bool {
+    let result = doc.checked(id)
+    for (key, checked) in dom.checked {
+        if key == id { result = checked }
+    }
+    result
+}
+
+priv fn DomEdits.set_checked(mut dom: DomEdits, doc: Document, id: u64, checked: bool)
+        fails { RenderError } {
+    let kind = doc.control_kind(id)
+    if kind != .Checkbox && kind != .Radio { fail .UnsupportedScript }
+    if checked && kind == .Radio {
+        for i in 0..doc.fields.len() {
+            if doc.fields[i].node != id { continue }
+            for j in 0..doc.fields.len() {
+                if i != j && doc.same_group(i, j) { dom.checked.push((doc.fields[j].node, false)) }
+            }
+        }
+    }
+    dom.checked.push((id, checked))
+}
+
+priv fn Script.attribute_call(mut s: Script, doc: Document, id: u64, method: str)
+        -> ScriptValue fails { RenderError } {
+    if !s.take('(')? { fail .UnsupportedScript }
+    let name = std.text.ascii_lower_str(s.expression(doc)?.as_text())
+    let value = ""
+    if method == "setAttribute" {
+        if !s.take(',')? { fail .UnsupportedScript }
+        value = s.expression(doc)?.as_text()
+    }
+    if !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() { return .Undefined }
+    if method == "hasAttribute" || method == "getAttribute" {
+        let raw = s.dom.attribute(doc, id, name)
+        if method == "hasAttribute" { return .Boolean(raw is .Some(_)) }
+        if raw is .Some(text) { return .Text(text.to_owned()) }
+        return .Null
+    }
+    s.set_attribute(doc, id, name, move value)?
+    .Undefined
+}
+
+priv fn Script.set_attribute(mut s: Script, doc: Document, id: u64, name: str, move value: str)
+        fails { RenderError } {
+    if id == 0 { fail .UnsupportedScript }
+    if name == "lang" {
+        if value.len() > 128 { fail .Limit }
+        s.begin_tree(doc)?
+        s.dom.languages.insert(id, move value)
+        return
+    }
+    let node = s.dom.node(doc, id).to_owned()
+    match name {
+        "id" => node.id = move value,
+        "class" | "className" => node.classes = move value,
+        "href" if node.tag == "a" => node.href = move value,
+        "style" => {
+            if !doc.policy.inline_styles { fail .UnsupportedScript }
+            let _ = declarations(value, id, 0)?
+            node.inline_style = move value
+        },
+        _ => fail .UnsupportedScript,
+    }
+    s.dom.nodes.insert(id, move node)
+}
+
+priv fn Script.class_call(mut s: Script, doc: Document, id: u64) -> ScriptValue fails { RenderError } {
+    if !s.take('.')? { fail .UnsupportedScript }
+    let method = s.name()?
+    if !s.take('(')? { fail .UnsupportedScript }
+    let name = s.expression(doc)?.as_text()
+    if !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() { return .Undefined }
+    if name.is_empty() || (name.skip_bytes(0) { c => !std.text.is_ascii_space(c) }) != name.len() {
+        fail .UnsupportedScript
+    }
+    let classes = s.dom.node(doc, id).classes.clone()
+    s.scan_bytes(classes.len())?
+    let present = has_class(classes, name)
+    let add = match method {
+        "contains" => return .Boolean(present),
+        "add" => true, "remove" => false, "toggle" => !present,
+        _ => fail .UnsupportedScript,
+    }
+    if present != add {
+        let next = ""
+        let at = 0u64
+        while at < classes.len() {
+            let (start, end) = std.text.next_word(classes, at)
+            if start == classes.len() { break }
+            if classes[start..end] != name {
+                if !next.is_empty() { next.push(" ") }
+                next.push(classes[start..end])
+            }
+            at = end
+        }
+        if add {
+            if !next.is_empty() { next.push(" ") }
+            next.push(name)
+        }
+        s.set_attribute(doc, id, "class", move next)?
+    }
+    if method == "toggle" { .Boolean(add) } else { .Undefined }
+}
+
+// Literal selectors count against script length and selector work. Dynamic
+// selector expressions additionally consume the regular operand budget.
+priv fn Script.selector_argument(mut s: Script, doc: Document) -> str fails { RenderError } {
+    s.skip()?
+    let start = s.at
+    if start < s.source.len() && (s.source.byte(start) == '"' || s.source.byte(start) == '\'') {
+        let literal = s.quoted()?
+        s.skip()?
+        if s.source.matches_at(s.at, ")") { return literal }
+        s.at = start
+    }
+    s.expression(doc)?.as_text()
+}
+
+// Replace one inline declaration, preserving other properties. Repeated
+// toggles must not grow the declaration string on every event.
+priv fn Script.style_property(mut s: Script, doc: Document, id: u64, statement: bool)
+        -> ScriptValue fails { RenderError } {
+    let property = s.name()?
+    let name = match property {
+        "display" | "flex" | "gap" => property,
+        "flexGrow" => "flex-grow",
+        "flexShrink" => "flex-shrink",
+        "flexBasis" => "flex-basis",
+        "flexWrap" => "flex-wrap",
+        "flexDirection" => "flex-direction",
+        "alignItems" => "align-items",
+        "justifyContent" => "justify-content",
+        "gridTemplateColumns" => "grid-template-columns",
+        "rowGap" => "row-gap",
+        "columnGap" => "column-gap",
+        "textAlign" => "text-align",
+        "lineHeight" => "line-height",
+        "fontSize" => "font-size",
+        "fontWeight" => "font-weight",
+        "fontFamily" => "font-family",
+        "backgroundColor" => "background-color",
+        "width" | "height" | "padding" | "margin" | "background" | "direction" | "color" => property,
+        _ => fail .UnsupportedScript,
+    }
+    let next = ""
+    let old = ""
+    if !s.skipping() {
+        let style = s.dom.node(doc, id).inline_style.clone()
+        s.scan_bytes(style.len())?
+        for raw in std.text.split_views(style, ";") {
+            let pair = raw.trim_view()
+            if pair.is_empty() { continue }
+            let colon = pair.find(":") ?? fail .InvalidCss
+            if std.text.eq_ignore_ascii_case(pair[..colon].trim_view(), name) {
+                old = pair[colon + 1..].trim()
+            } else if statement {
+                next.push(pair)
+                next.push(";")
+            }
+        }
+    }
+    if !statement { return .Text(move old) }
+    let value = s.update_value(doc, .Text(move old))?.as_text()
+    if s.skipping() { return .Undefined }
+    if value.contains(";") { fail .InvalidCss }
+    if !value.is_empty() {
+        next.push(name)
+        next.push(":")
+        next.push(value)
+    }
+    s.set_attribute(doc, id, "style", move next)?
+    .Undefined
+}

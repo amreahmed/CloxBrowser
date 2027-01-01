@@ -1,0 +1,47 @@
+namespace clox_core
+
+test "the threshold is inclusive" {
+    assert sleep_score(29, 0, 30) == 0
+    assert sleep_score(30, 0, 30) == 30
+    assert sleep_score(91, 0, 30) > sleep_score(30, 0, 30)
+}
+
+test "disabled mode and every blocker take precedence" {
+    assert sleep_score(std.u32.MAX, 0, 0) == 0
+    assert sleep_score(90, 3, 10) == 0
+    let bit: u32 = 1
+    for _ in 0..32 {
+        assert sleep_score(std.u32.MAX, bit, 30) == 0
+        bit = bit << 1
+    }
+}
+
+test "rank by longest idle then ascending ID, preserving revisions" {
+    let tabs = [
+        Tab { id: 7, rev: 1, idle: 30, blockers: 0 },
+        Tab { id: 9, rev: 4, idle: 31, blockers: 1 },
+        Tab { id: 4, rev: 5, idle: 30, blockers: 0 },
+        Tab { id: 3, rev: 2, idle: 29, blockers: 0 },
+        Tab { id: std.u32.MAX, rev: 8, idle: std.u32.MAX, blockers: 0 },
+    ]
+    let ranked = rank_sleep(tabs, 30)?
+    assert ranked.len() == 3
+    assert ranked[0].id == std.u32.MAX && ranked[0].score == std.u32.MAX
+    assert ranked[1].id == 4 && ranked[1].rev == 5
+    assert ranked[2].id == 7 && ranked[2].rev == 1
+}
+
+test "even a protected duplicate invalidates the batch" {
+    let tabs = [
+        Tab { id: 7, rev: 1, idle: 60, blockers: 0 },
+        Tab { id: 7, rev: 2, idle: 60, blockers: 1 },
+    ]
+    assert (try rank_sleep(tabs, 30)) is .Err(.DuplicateId)
+}
+
+test "allow empty batches and reject over-limit snapshots" {
+    let empty: Vec<Tab> = []
+    assert rank_sleep(empty, 30)?.is_empty()
+    let tabs = Vec.filled(1001, Tab { id: 0, rev: 0, idle: 0, blockers: 0 })
+    assert (try rank_sleep(tabs, 30)) is .Err(.TooManyTabs)
+}

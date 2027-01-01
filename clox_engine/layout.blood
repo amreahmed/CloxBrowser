@@ -1,0 +1,679 @@
+namespace clox_engine
+
+/// Document-space extent of one keyboard target, including controls offscreen.
+@derive(Copy, Eq)
+pub struct LinkRange {
+    pub node: u64,
+    pub top: u64,
+    pub bottom: u64,
+}
+
+/// Document-space rectangle for a keyboard or pointer control.
+@derive(Copy, Eq)
+pub struct ControlBox {
+    pub node: u64,
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+    // A visible input's value follows its border commands. Zero when clipped.
+    value_start: u64 = 0,
+    value_count: u64 = 0,
+}
+
+// A zero end marks a subtree that must be walked, e.g. overflowing children.
+@derive(Copy)
+priv struct BlockExtent {
+    end: u32 = 0,
+    height: u32 = 0,
+}
+
+pub struct Layout {
+    pub items: Vec<Draw>,
+    pub content_height: u64,
+    pub links: Vec<LinkRange> = [],
+    pub controls: Vec<ControlBox> = [],
+    blocks: Vec<BlockExtent> = [],
+    width: u64 = 0,
+    pub dirty_top: u64 = 0,
+    pub dirty_bottom: u64 = 0,
+}
+
+priv fn Layout.damage(mut page: Layout, top: u64, bottom: u64) {
+    if page.dirty_bottom == 0 || top < page.dirty_top { page.dirty_top = top }
+    page.dirty_bottom = std.num.max(page.dirty_bottom, bottom)
+}
+
+/// The visible value only, excluding field background and border commands.
+pub fn Layout.input_items(layout: Layout, node: u64) -> [Draw] from { layout } {
+    for box in layout.controls {
+        if box.node == node {
+            return layout.items.view_of()[box.value_start..box.value_start + box.value_count]
+        }
+    }
+    layout.items.view_of()[0..0]
+}
+
+@derive(Copy)
+priv struct Space {
+    node: u64,
+    offset: u64,
+    link: u32,
+}
+
+struct Line {
+    left: u64,
+    width: u64,
+    top: u64,
+    height: u64,
+    // Inline advances accumulate in 1/64 px. Round only at paint positions.
+    used: u64 = 0,
+    space: Option<Space> = .None,
+    rtl: bool = false,
+    align: TextAlign = .Start,
+    mixed: bool = false,
+    count: u64 = 0,
+}
+
+fn Line.advance(mut line: Line, mut items: Vec<Draw>) {
+    line.arrange(mut items)
+    line.top = line.top + line.height
+    line.used = 0
+    line.space = .None
+    line.mixed = false
+    line.count = 0
+}
+
+fn Line.finish(mut line: Line, mut items: Vec<Draw>) {
+    if line.used != 0 || line.count != 0 { line.advance(mut items) }
+}
+
+struct Flow {
+    next: u64 = 0,
+    width: u64,
+    height: u64,
+    scroll: u64,
+    edit_node: u64 = 0,
+    edit_caret: u64 = 0,
+    items: Vec<Draw> = [],
+    links: Vec<LinkRange> = [],
+    controls: Vec<ControlBox> = [],
+    blocks: Vec<BlockExtent> = [],
+    reuse: bool = false,
+    overflows: u64 = 0,
+    measuring: bool = false,
+}
+
+priv fn collapsible(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 12 || byte == 13
+}
+
+priv fn advance_width(fonts: Fonts, style: Style, code: u32) -> u64 {
+    if fonts.is_empty() { return 6 * style.scale * 64 }
+    fonts.advance(style.face, code)
+}
+
+priv fn Flow.link_range(mut flow: Flow, link: u32, top: u64, bottom: u64) {
+    if flow.reuse || flow.measuring || link == 0 { return }
+    let count = flow.links.len()
+    if count > 0 && flow.links[count - 1].node == link.to_u64() {
+        flow.links[count - 1].bottom = std.num.max(flow.links[count - 1].bottom, bottom)
+    } else {
+        flow.links.push(LinkRange { node: link.to_u64(), top, bottom })
+    }
+}
+
+priv fn Flow.letter(mut flow: Flow, mut line: Line, fonts: Fonts, style: Style,
+                    glyph: Cluster, node: u64, offset: u64, advance: u64, link: u32) {
+    let x = line.left + (line.used + 32) / 64
+    line.used = line.used + advance
+    if flow.measuring || x >= flow.width { return }
+    // Capture the first actual letter after wrapping, even for offscreen links.
+    if link != 0 && glyph.code != 32 { flow.link_range(link, line.top, line.top + line.height) }
+    if line.top >= flow.scroll + flow.height || line.top + line.height <= flow.scroll { return }
+    draw_letter(mut flow.items, mut line, x, fonts, style, glyph, node, offset, link, false)
+}
+
+priv fn draw_letter(mut items: Vec<Draw>, mut line: Line, x: u64, fonts: Fonts, style: Style,
+                    glyph: Cluster, node: u64, offset: u64, link: u32, field: bool) {
+    let code = glyph.code
+    if fonts.is_empty() {
+        if code != 32 && code != 160 {
+            line.count += 1
+            items.push(.Glyph {
+                x, y: line.top, code, scale: style.scale, color: style.color,
+            })
+        }
+        return
+    }
+    let right = line.left + (line.used + 32) / 64
+    line.count += 1
+    if rtl_scalar(code) { line.mixed = true }
+    items.push(.Letter(Letter {
+        x, y: line.top, width: (right - x).to_u32(), height: line.height.to_u32(), code, face: style.face,
+        color: style.color, node: node.to_u32(), offset: offset.to_u32(), link, field,
+        bytes: glyph.bytes, parts: glyph.parts,
+    }))
+}
+
+priv fn text_height(fonts: Fonts, style: Style) -> u64 {
+    match style.leading {
+        .Normal => if fonts.is_empty() { 8 * style.scale } else { fonts.line_height(style.face) },
+        .Pixels(px) => px.to_u64(),
+        .Hundredths(n) => std.num.max(1u64, (style.face.size.to_u64() * n.to_u64() + 50) / 100),
+    }
+}
+
+// A field preserves spaces and displays whole characters on a single line.
+// Start far enough back to keep the caret visible without scanning a long prefix.
+fn ControlBox.value(box: ControlBox, mut items: Vec<Draw>, text: str, style: Style,
+                         fonts: Fonts, caret: u64) {
+    if box.width <= 2 * style.padding { return }
+    let line = Line {
+        left: box.x + style.padding, width: box.width - 2 * style.padding,
+        top: box.y + style.padding, height: text_height(fonts, style),
+        rtl: style.rtl, align: style.text_align,
+    }
+    let start = text.floor_char_boundary(std.num.min(text.len(), caret))
+    let used = 0u64
+    while start > 0 {
+        let prev = text.floor_char_boundary(start - 1)
+        used += advance_width(fonts, style, std.text.decode_char(text, prev).c)
+        if used > line.width * 96 { break }
+        start = prev
+    }
+    // Recheck only the short candidate prefix with actual shaped advances.
+    // This keeps the insertion point visible even when a ligature spans it.
+    if used > line.width * 32 {
+        let end = start
+        used = 0
+        while end < text.len() && end < caret {
+            let (_, advance) = next_cluster(fonts, style, text, mut end)
+            used += advance
+        }
+        while used > line.width * 64 && start < end {
+            let (_, advance) = next_cluster(fonts, style, text, mut start)
+            used -= advance
+        }
+    }
+    let at = start
+    while at < text.len() {
+        let offset = at
+        let (glyph, advance) = next_cluster(fonts, style, text, mut at)
+        let x = line.left + (line.used + 32) / 64
+        if line.used + advance > line.width * 64 { break }
+        line.used += advance
+        draw_letter(mut items, mut line, x, fonts, style, glyph, box.node, offset, 0, true)
+    }
+    line.arrange(mut items)
+}
+
+/// Toolbar text shares shaping, scrolling, selection and pointer geometry
+/// with single-line page fields. Node zero is reserved for these labels.
+pub fn label_items(fonts: Fonts, face: Typeface, text: str, x: u64, y: u64,
+                   width: u64, color: u32, caret: u64) -> Vec<Draw> {
+    let style = Style { face, color }
+    let box = ControlBox { node: 0, x, y, width, height: text_height(fonts, style) }
+    let items = Vec.with_capacity<Draw>(std.num.min(text.len(), width))
+    box.value(mut items, text, style, fonts, caret)
+    items
+}
+
+pub fn caret_x(items: [Draw], offset: u32, fallback: u64) -> u64 {
+    let x = fallback
+    for item in items {
+        let .Letter(letter) = item else { continue }
+        if offset < letter.offset || offset > letter.end_offset() { continue }
+        x = letter.caret_x(offset)
+        if offset != letter.end_offset() { break }
+    }
+    x
+}
+
+pub fn hit_offset(items: [Draw], x: u64, fallback: u64) -> u64 {
+    let offset = fallback
+    for item in items {
+        let .Letter(letter) = item else { continue }
+        offset = letter.hit_offset(x).to_u64()
+        if x < letter.x + letter.width.to_u64() { break }
+    }
+    offset
+}
+
+// A text run can grow or shrink without moving the boxes that follow it.
+// Preserve the draw ranges of inputs in that suffix, including empty fields.
+priv fn Layout.replace_items(mut layout: Layout, first: u64, old: u64, values: [Draw]) {
+    let count = values.len
+    if count != old {
+        let tail = layout.items.len() - first - old
+        if count > old {
+            for k in old..count { layout.items.push(values[k]) }
+        }
+        layout.items.copy_within(first + count, first + old, tail)
+        layout.items.truncate(first + count + tail)
+        for j in 0..layout.controls.len() {
+            if layout.controls[j].value_start > first {
+                layout.controls[j].value_start = layout.controls[j].value_start - old + count
+            }
+        }
+    }
+    for k in 0..count { layout.items[first + k] = values[k] }
+}
+
+/// A field has a fixed box, so editing or moving the caret can reuse all other layout.
+pub fn refresh_input(mut layout: Layout, doc: Document, styles: [Style], fonts: Fonts,
+                     node: u64, caret: u64) {
+    if node >= doc.nodes.len() || node >= styles.len || !doc.nodes[node].is_value() { return }
+    for i in 0..layout.controls.len() {
+        let box = layout.controls[i]
+        if box.node != node || box.value_start == 0 { continue }
+        let first = box.value_start
+        let old = box.value_count
+        let text = doc.nodes[node].text
+        // One keystroke normally adds at most one displayed character.
+        let values = Vec.with_capacity<Draw>(std.num.min(text.len(), old + 1))
+        box.control_value(mut values, doc, styles[node], fonts, caret)
+        layout.replace_items(first, old, values)
+        layout.damage(box.y, box.y + box.height)
+        layout.controls[i].value_count = values.len()
+        return
+    }
+}
+
+priv fn Style.content_width(style: Style, available: u64) -> u64 {
+    if style.width > 0 { return style.width }
+    available - std.num.min(available, 2 * (style.margin + style.padding))
+}
+
+// Follow the ancestors of a standalone block without retaining another
+// rectangle per node. Only buttons have a content-dependent horizontal inset.
+priv fn text_bounds(doc: Document, styles: [Style], node: u64, width: u64) -> (u64, u64) {
+    if node == 0 { return (0, width) }
+    let (left, available) = text_bounds(doc, styles, doc.nodes[node].parent, width)
+    let style = styles[node]
+    (left + style.margin + style.padding, style.content_width(available))
+}
+
+/// Update an existing element's single text child in an editable layout.
+/// Tree, styles, fonts and viewport must match. On false the caller must
+/// reflow the page and the original layout is untouched.
+pub fn refresh_text(mut layout: Layout, doc: Document, styles: [Style], fonts: Fonts,
+                    node: u64) -> bool {
+    if node == 0 || node >= layout.blocks.len() || layout.blocks.len() != doc.nodes.len()
+            || styles.len != doc.nodes.len() || fonts.is_empty() { return false }
+    // A changed text run can resize a flex item or affect its siblings.
+    let parent = node
+    while parent != 0 {
+        if styles[parent].container is .Some(_) { return false }
+        parent = doc.nodes[parent].parent
+    }
+    let block = layout.blocks[node]
+    let child = node + 1
+    if block.end.to_u64() != child + 1 || doc.nodes[child].tag != "#text"
+            || doc.nodes[node].tag == "button" || doc.nodes[node].tag == "a" { return false }
+    let style = styles[node]
+    let height = text_height(fonts, style)
+    let inset = style.margin_top + style.margin_bottom + 2 * style.padding
+    if style.height != 0 || block.height.to_u64() <= inset { return false }
+    let rows_height = block.height.to_u64() - inset
+
+    for first in 0..layout.items.len() {
+        let .Letter(letter) = layout.items[first] else { continue }
+        if letter.node.to_u64() != child { continue }
+        if letter.link != 0 { return false }
+        let end = first + 1
+        let last = letter.y
+        while end < layout.items.len() {
+            let .Letter(next) = layout.items[end] else { break }
+            if next.node != letter.node { break }
+            last = next.y
+            end += 1
+        }
+        // A clipped block may have rows outside the display list. Reflow it
+        // when the first and last rows cannot both be accounted for.
+        if last + height != letter.y + rows_height { return false }
+        let (left, width) = text_bounds(doc, styles, node, layout.width)
+        let line = Line { left, width, top: letter.y, height, rtl: style.rtl, align: style.text_align }
+        // Bound the replacement to the old rows until the new extent is known.
+        let text = doc.nodes[child].text
+        let flow = Flow {
+            next: child, width: layout.width, height: rows_height, scroll: letter.y,
+            items: Vec.with_capacity(std.num.min(text.len(), end - first + 1)),
+        }
+        flow.text(mut line, fonts, text, styles, 0)
+        line.finish(mut flow.items)
+        if line.top != last + height || flow.items.is_empty() { return false }
+        layout.replace_items(first, end - first, flow.items)
+        layout.damage(letter.y, last + height)
+        return true
+    }
+    false
+}
+
+/// A word following a space wraps as a unit. Long words may break within it.
+fn Flow.text(mut flow: Flow, mut line: Line, fonts: Fonts, text: str, styles: [Style], link: u32) {
+    let node = flow.next
+    let style = styles[node]
+    let at: u64 = 0
+    while at < text.len() {
+        if collapsible(text.byte(at)) {
+            // The gap before a word can belong to another node and link.
+            if line.used > 0 && line.space is .None {
+                line.space = .Some(Space { node, offset: at, link })
+            }
+            at = at + 1
+            continue
+        }
+        let start = at
+        while at < text.len() && !collapsible(text.byte(at)) { at = at + 1 }
+        let word: view str = text[start..at]
+        if line.space is .Some(space) {
+            let gap = advance_width(fonts, styles[space.node], 32)
+            let word_width = measure_word(fonts, style, word, line.width * 64)
+            if line.used + gap + word_width > line.width * 64 {
+                line.advance(mut flow.items)
+            } else {
+                flow.letter(mut line, fonts, styles[space.node], Cluster { code: 32 },
+                            space.node, space.offset, gap, space.link)
+            }
+            line.space = .None
+        }
+        let cursor = 0u64
+        while cursor < word.len() {
+            let offset = start + cursor
+            let (glyph, advance) = next_cluster(fonts, style, word, mut cursor)
+            if line.used > 0 && line.used + advance > line.width * 64 { line.advance(mut flow.items) }
+            flow.letter(mut line, fonts, style, glyph, node, offset, advance, link)
+        }
+    }
+}
+
+/// Text-only anchors share a line with their siblings. Keep block layout for
+/// nested boxes and links requiring their own dimensions or background.
+pub fn inline_anchor(doc: Document, styles: [Style], index: u64) -> bool {
+    if doc.nodes[index].tag != "a" { return false }
+    let style = styles[index]
+    let parent = styles[doc.nodes[index].parent]
+    if style.container is .Some(_) || parent.container is .Some(_) { return false }
+    if style.width != 0 || style.height != 0 || style.padding != 0 || style.margin != 0
+            || style.background != 0 || style.face.size != parent.face.size { return false }
+    for i in index + 1..doc.nodes.len() {
+        let child = doc.nodes[i]
+        if child.parent != index { break }
+        if child.tag != "#text" && child.tag != "br" { return false }
+    }
+    true
+}
+
+priv fn paints_canvas(doc: Document, index: u64) -> bool {
+    let node = doc.nodes[index]
+    if node.parent == 0 { return node.tag == "html" || node.tag == "body" }
+    let parent = doc.nodes[node.parent]
+    node.tag == "body" && parent.tag == "html" && parent.parent == 0
+}
+
+priv fn button_width(text: str, fonts: Fonts, style: Style) -> u64 {
+    let width = 0u64
+    let gap = false
+    let at = 0u64
+    while at < text.len() {
+        if collapsible(text.byte(at)) {
+            gap = width != 0
+            at += 1
+            continue
+        }
+        if gap { width += advance_width(fonts, style, 32) }
+        gap = false
+        let (_, advance) = next_cluster(fonts, style, text, mut at)
+        width += advance
+    }
+    (width + 63) / 64
+}
+
+priv fn Flow.control(mut flow: Flow, box: ControlBox) -> bool {
+    if flow.measuring || box.width == 0 || box.x >= flow.width { return false }
+    let bottom = box.y + box.height
+    if !flow.reuse { flow.links.push(LinkRange { node: box.node, top: box.y, bottom }) }
+    box.y < flow.scroll + flow.height && bottom > flow.scroll
+}
+
+priv fn Flow.input(mut flow: Flow, doc: Document, node: u64, style: Style, fonts: Fonts,
+                  x: u64, y: u64, available: u64, fit_width: bool) -> u64 {
+    let line_height = text_height(fonts, style)
+    let kind = doc.control_kind(node)
+    let width = if style.width == 0 { 240u64 } else { style.width }
+    if fit_width { width = std.u64.saturating_sub(available, 2 * style.padding) }
+    if kind == .Checkbox || kind == .Radio { width = line_height }
+    let rows = if kind == .Textarea && style.height == 0 { 3u64 } else { 1u64 }
+    let height = std.num.max(style.height, rows * line_height) + 2 * style.padding
+    let box = ControlBox { node, x, y, width: std.num.min(available, width + 2 * style.padding), height }
+    if flow.control(box) {
+        let w = box.width
+        let border = 0x8994a6ffu32
+        flow.items.push(.Rect { x, y, width: w, height, color: style.background })
+        flow.items.push(.Rect { x, y, width: w, height: 1, color: border })
+        flow.items.push(.Rect { x, y: y + height - 1, width: w, height: 1, color: border })
+        flow.items.push(.Rect { x, y, width: 1, height, color: border })
+        flow.items.push(.Rect { x: x + w - 1, y, width: 1, height, color: border })
+        let top = y + style.padding
+        if top < flow.scroll + flow.height && y + height - style.padding > flow.scroll {
+            box.value_start = flow.items.len()
+            let caret = if flow.edit_node == node { flow.edit_caret } else { 0u64 }
+            box.control_value(mut flow.items, doc, style, fonts, caret)
+            box.value_count = flow.items.len() - box.value_start
+        }
+        flow.controls.push(box)
+    }
+    height + style.margin_top + style.margin_bottom
+}
+
+priv fn Flow.control_width(flow: Flow, x: u64, available: u64, margin: u64) -> u64 {
+    let room = available - std.num.min(available, 2 * margin)
+    std.num.min(room, flow.width - std.num.min(flow.width, x))
+}
+
+/// Reserve the parent's paint slot before its children determine the auto height.
+fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left: u64,
+                   top: u64, available: u64, depth: u64, parent_link: u32,
+                   assigned: Allocation) -> u64 fails { RenderError } {
+    if depth > 128 { fail .Limit }
+    let index = flow.next
+    if flow.reuse {
+        let block = flow.blocks[index]
+        let advance = block.height.to_u64()
+        if block.end != 0 && (top >= flow.scroll + flow.height || top + advance <= flow.scroll) {
+            flow.next = block.end.to_u64()
+            return advance
+        }
+    }
+    if styles[index].hidden() || (doc.nodes[index].tag == "audio" && !doc.nodes[index].media_controls) {
+        flow.next = after_subtree(doc, index)
+        return 0
+    }
+    let overflows = flow.overflows
+    let link = if doc.nodes[index].href.is_empty() { parent_link } else { index.to_u32() }
+    flow.next = index + 1
+    let style = styles[index]
+    let x = left + style.margin
+    let y = top + style.margin_top
+    if doc.nodes[index].is_value() {
+        let room = flow.control_width(x, available, style.margin)
+        return flow.input(doc, index, style, fonts, x, y, room, assigned.fit_width)
+    }
+    if doc.nodes[index].media_element() && doc.media_for(index) is .Some(slot) {
+        let item = doc.media[slot]
+        if item.width != 0 {
+            let room = if assigned.fit_width { std.u64.saturating_sub(available, 2 * (style.padding + style.margin)) }
+                else { style.content_width(available) }
+            let natural = if style.height == 0 { item.width } else { style.height * item.width / item.height }
+            let width = if assigned.fit_width { room }
+                else { std.num.min(room, if style.width == 0 { natural } else { style.width }) }
+            let scaled = std.num.min(16384u64, std.num.max(1u64, width * item.height / item.width))
+            let height = if style.height == 0 { scaled } else { style.height }
+            let left_edge = x + style.padding
+            let top_edge = y + style.padding
+            let controls = doc.nodes[index].tag == "video" && doc.nodes[index].media_controls
+            while flow.next < doc.nodes.len() && doc.nodes[flow.next].parent >= index { flow.next += 1 }
+            if controls {
+                let box = ControlBox { node: index, x: left_edge, y: top_edge, width, height }
+                if flow.control(box) { flow.controls.push(box) }
+            } else if width > 0 && left_edge < flow.width {
+                flow.link_range(link, top_edge, top_edge + height)
+            }
+            if width > 0 && top_edge < flow.scroll + flow.height && top_edge + height > flow.scroll {
+                flow.items.push(.Image { x: left_edge, y: top_edge, width, height, index: slot, link })
+            }
+            return height + style.margin_top + style.margin_bottom + 2 * style.padding
+        }
+    }
+    let inset = style.margin + style.padding
+    let width = if assigned.fit_width { std.u64.saturating_sub(available, 2 * inset) }
+        else { style.content_width(available) }
+    let button = doc.nodes[index].tag == "button" || doc.nodes[index].tag == "audio"
+    let center = 0u64
+    let outer = width + 2 * style.padding
+    if button {
+        let label = if flow.next < doc.nodes.len() && doc.nodes[flow.next].parent == index {
+            button_width(doc.nodes[flow.next].text, fonts, style)
+        } else { 0u64 }
+        if style.width == 0 && !assigned.fit_width { outer = std.num.max(12u64, label) + 2 * style.padding }
+        outer = std.num.min(outer, flow.control_width(x, available, style.margin))
+        width = outer - std.num.min(outer, 2 * style.padding)
+        center = (width - std.num.min(width, label)) / 2
+    }
+    let canvas = !flow.measuring && style.background != 0 && flow.items.is_empty() && paints_canvas(doc, index)
+    let background = style.background != 0 && !canvas && x < flow.width && y < flow.scroll + flow.height
+    let slot = flow.items.len()
+    if canvas {
+        flow.items.push(.Rect {
+            x: 0, y: flow.scroll, width: flow.width, height: flow.height, color: style.background,
+        })
+    } else if background {
+        flow.items.push(.Rect {
+            x, y, width: outer, height: 0, color: style.background,
+        })
+    }
+    let line_height = text_height(fonts, style)
+    let line = Line {
+        left: left + inset + center, top: y + style.padding,
+        width: width - center * 2, height: line_height, rtl: style.rtl, align: style.text_align,
+    }
+    if style.container is .Some(_) && !button {
+        line.top += flow.container(doc, styles, fonts, index, line.left, line.top, width, depth + 1, link)?
+    }
+    let previous_margin = 0u64
+    let anchor = 0u64
+    while flow.next < doc.nodes.len() {
+        let node = doc.nodes[flow.next]
+        if node.parent == index {
+            anchor = 0
+        } else if anchor == 0 || node.parent != anchor {
+            break
+        }
+        if styles[flow.next].hidden() {
+            flow.next = after_subtree(doc, flow.next)
+            continue
+        }
+        if node.tag == "a" && inline_anchor(doc, styles, flow.next) {
+            anchor = flow.next
+            flow.next += 1
+        } else if node.tag == "#text" {
+            let target = if anchor != 0 && !doc.nodes[anchor].href.is_empty() { anchor.to_u32() } else { link }
+            if !button || width > 0 {
+                flow.text(mut line, fonts, node.text, styles, target)
+            }
+            flow.next = flow.next + 1
+            previous_margin = 0
+        } else if node.tag == "br" {
+            line.advance(mut flow.items)
+            flow.next = flow.next + 1
+            previous_margin = 0
+        } else {
+            line.finish(mut flow.items)
+            let child = styles[flow.next]
+            if !fonts.is_empty() {
+                line.top = line.top - std.num.min(previous_margin, child.margin_top)
+            }
+            let consumed = flow.block(doc, styles, fonts, line.left, line.top, width, depth + 1, link, Allocation {})?
+            line.top = line.top + consumed
+            previous_margin = child.margin_bottom
+        }
+    }
+    line.finish(mut flow.items)
+    let natural = line.top - y - style.padding
+    let edges = style.margin_top + style.margin_bottom + 2 * style.padding
+    let minimum = std.u64.saturating_sub(assigned.minimum, edges)
+    let height = if style.height > 0 { style.height } else { std.num.max(minimum, natural) }
+    if button {
+        height = std.num.max(line_height, std.num.max(height, natural))
+        let box = ControlBox { node: index, x, y, width: outer, height: height + 2 * style.padding }
+        if flow.control(box) { flow.controls.push(box) }
+    }
+    if background {
+        let outer_height = height + 2 * style.padding
+        if y + outer_height <= flow.scroll && flow.items.len() == slot + 1 {
+            flow.items.truncate(slot)
+        } else {
+            flow.items[slot] = .Rect {
+                x, y, width: outer, height: outer_height, color: style.background,
+            }
+        }
+    }
+    let consumed = height + edges
+    if !flow.reuse && !flow.blocks.is_empty() {
+        // A fixed-height ancestor can leave descendants visible beyond its box.
+        // Always visit canvas roots, whose background follows the viewport.
+        if height < natural { flow.overflows += 1 }
+        if index != 0 && flow.overflows == overflows && consumed <= 0xffffffff && !paints_canvas(doc, index) {
+            flow.blocks[index] = BlockExtent { end: flow.next.to_u32(), height: consumed.to_u32() }
+        }
+    }
+    consumed
+}
+
+pub fn layout_page(doc: Document, styles: [Style], fonts: Fonts, width: u64, height: u64, scroll: u64)
+        -> Layout fails { RenderError } {
+    let flow = Flow { width, height, scroll }
+    flow.render(doc, styles, fonts)?
+}
+
+pub fn layout_editable(doc: Document, styles: [Style], fonts: Fonts, width: u64, height: u64,
+                       scroll: u64, field: u64, caret: u64) -> Layout fails { RenderError } {
+    let flow = Flow { width, height, scroll, edit_node: field, edit_caret: caret }
+    flow.blocks = Vec.filled(doc.nodes.len(), BlockExtent {})
+    flow.render(doc, styles, fonts)?
+}
+
+priv fn Flow.render(move flow: Flow, doc: Document, styles: [Style], fonts: Fonts)
+        -> Layout fails { RenderError } {
+    if !valid_size(flow.width, flow.height) || flow.scroll > 0xffffffff { fail .InvalidSize }
+    if doc.nodes.is_empty() || doc.nodes.len() != styles.len() { fail .InvalidHtml }
+    let width = flow.width
+    let content_height = flow.block(doc, styles, fonts, 0, 0, width, 0, 0, Allocation {})?
+    if flow.next != doc.nodes.len() { fail .InvalidHtml }
+    Layout { items: flow.items, content_height, links: flow.links, controls: flow.controls,
+             blocks: flow.blocks, width }
+}
+
+/// Reuse block geometry and all keyboard targets for this editable layout.
+/// Rebuild with layout_editable after any document, style or font change
+/// affecting geometry. Input values and the viewport may change independently.
+pub fn Layout.scroll_to(mut page: Layout, doc: Document, styles: [Style], fonts: Fonts,
+                        height: u64, scroll: u64, field: u64, caret: u64) fails { RenderError } {
+    if !valid_size(page.width, height) || scroll > 0xffffffff { fail .InvalidSize }
+    if page.blocks.is_empty() || doc.nodes.len() != page.blocks.len()
+            || doc.nodes.len() != styles.len() { fail .InvalidHtml }
+    let flow = Flow {
+        width: page.width, height, scroll, edit_node: field, edit_caret: caret, reuse: true,
+        blocks: std.mem.take(mut page.blocks), items: std.mem.take(mut page.items),
+        controls: std.mem.take(mut page.controls), links: std.mem.take(mut page.links),
+    }
+    flow.items.clear()
+    flow.controls.clear()
+    page = flow.render(doc, styles, fonts)?
+}
+
+pub fn layout(doc: Document, styles: [Style], width: u64, height: u64)
+        -> Layout fails { RenderError } {
+    layout_page(doc, styles, Fonts.new(), width, height, 0)?
+}

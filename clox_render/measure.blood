@@ -1,0 +1,62 @@
+namespace clox_render.measure
+
+priv const EDITS: u64 = 100
+
+// Compare a field and its status line on a long page, excluding script,
+// painting and presentation. Alternate the order after one warm-up pair.
+priv fn compare() -> u8 needs { std.sys.Stdio, std.sys.Fs }
+        fails { std.sys.IoError, clox_engine.RenderError } {
+    let source = "<p id='status'>Nadia is next in line.</p><input id='name' value='Nadia'>"
+    source.push("<p>At sunrise the river turned silver.</p>".repeat(1000))
+    let doc = clox_engine.parse_local(source)?
+    let status = clox_engine.element_by_id(doc, "status") ?? fail .InvalidHtml
+    let field = clox_engine.element_by_id(doc, "name") ?? fail .InvalidHtml
+    let styles = clox_engine.compute_page_styles(doc)?
+    let fonts = clox_engine.Fonts.new()
+    clox_local.load_fonts(mut fonts, doc, styles)?
+    let caret = doc.nodes[field].text.len()
+    let page = clox_engine.layout_editable(doc, styles, fonts, 960, 636, 0, field, caret)?
+    let initial_count = page.items.len()
+    std.sys.Stdio.write_out("trial,method,edits,ns,allocated_bytes\n")?
+    for trial in 0..=21 {
+        for pass in 0..2 {
+            let full = (trial + pass) % 2 == 0
+            let method = if full { "full" } else { "incremental" }
+            let start = std.perf.now_ns()
+            let before = std.perf.heap_bytes()
+            for edit in 0..EDITS {
+                let extra = if edit % 2 == 0 { 1u64 } else { 0u64 }
+                doc.nodes[status + 1].text = if extra == 1 { "Nadia! is next in line." } else { "Nadia is next in line." }
+                doc.nodes[field].text = if extra == 1 { "Nadia!" } else { "Nadia" }
+                let end = doc.nodes[field].text.len()
+                if full {
+                    page = clox_engine.layout_editable(doc, styles, fonts, 960, 636, 0, field, end)?
+                } else {
+                    if !clox_engine.refresh_text(mut page, doc, styles, fonts, status) {
+                        std.sys.Stdio.eprintln("Unexpected reflow on trial $trial, edit $edit")
+                        return 1
+                    }
+                    clox_engine.refresh_input(mut page, doc, styles, fonts, field, end)
+                }
+                if page.input_items(field).len != end || page.items.len() != initial_count + 2 * extra {
+                    std.sys.Stdio.eprintln("Draw count mismatch on $method trial $trial, edit $edit")
+                    return 1
+                }
+            }
+            let bytes = std.perf.heap_bytes() - before
+            let ns = std.perf.now_ns() - start
+            let reference = clox_engine.layout_editable(doc, styles, fonts, 960, 636, 0, field, caret)?
+            if page.items != reference.items || page.content_height != reference.content_height
+                    || page.controls != reference.controls || page.links != reference.links {
+                std.sys.Stdio.eprintln("Layout mismatch on $method trial $trial")
+                return 1
+            }
+            if trial > 0 { std.sys.Stdio.write_out("$trial,$method,$EDITS,$ns,$bytes\n")? }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    compare() ?? 1
+}

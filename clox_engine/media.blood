@@ -1,0 +1,185 @@
+namespace clox_engine
+
+// Keep decoded content sparse and bound all frames and audio in a document
+// together. RGBA and PCM are the only data accepted by the window process.
+pub const MAX_MEDIA_BYTES: u64 = 4 * 1024 * 1024
+
+pub struct Media {
+    pub node: u64,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub rate: u32 = 0,
+    pub channels: u16 = 0,
+    pub bits: u16 = 0,
+    pub delays: Vec<u32> = [],
+    pub frame: u64 = 0,
+    pub playing: bool = false,
+    pub next_ms: u64 = 0,
+    pub bytes: Vec<u8>,
+}
+
+pub fn Media.valid(item: Media, tag: str) -> bool {
+    if item.bytes.is_empty() || item.bytes.len() > MAX_MEDIA_BYTES { return false }
+    if tag == "audio" {
+        return item.width == 0 && item.height == 0 && item.delays.is_empty()
+            && item.rate >= 8000 && item.rate <= 96000 && (item.channels == 1 || item.channels == 2)
+            && (item.bits == 8 || item.bits == 16)
+            && item.bytes.len() % (item.channels * item.bits / 8).to_u64() == 0
+    }
+    if tag != "img" && tag != "video" { return false }
+    if item.rate != 0 || item.width == 0 || item.height == 0 || item.width > 16384
+            || item.height > 16384 || item.delays.len() > 120 { return false }
+    for delay in item.delays {
+        if delay < 20 || delay > 60000 { return false }
+    }
+    let frames = std.num.max(1u64, item.delays.len())
+    item.frame < frames && item.bytes.len() == item.width * item.height * 4 * frames
+}
+
+pub fn Document.media_for(doc: Document, node: u64) -> Option<u64> {
+    for i in 0..doc.media.len() {
+        if doc.media[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Document.remap_media(mut doc: Document, changes: Changes) {
+    for i in 0..doc.media.len() { doc.media[i].node = changes.remap(doc.media[i].node) }
+    doc.media.retain { item => item.node != 0 && item.node < doc.nodes.len() }
+}
+
+priv fn wave(data: [u8], node: u64) -> Option<Media> {
+    if data.len() < 12 || !std.bytes.eq(data[..4], "RIFF") || !std.bytes.eq(data[8..12], "WAVE") {
+        return .None
+    }
+    let end = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    if end > data.len() { return .None }
+    let at = 12u64
+    let item = Media { node, bytes: [] }
+    while at + 8 <= end {
+        let length = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let start = at + 8
+        if length > end - start { return .None }
+        if std.bytes.eq(data[at..at + 4], "fmt ") {
+            if length < 16 || std.bytes.load_u16_le(data, start) != 1 { return .None }
+            item.channels = std.bytes.load_u16_le(data, start + 2)
+            item.rate = std.bytes.load_u32_le(data, start + 4)
+            item.bits = std.bytes.load_u16_le(data, start + 14)
+        } else if std.bytes.eq(data[at..at + 4], "data") {
+            item.bytes = Vec.filled(length, 0u8)
+            item.bytes.copy_from_slice(0, data, start, length)
+            if item.valid("audio") { return .Some(move item) }
+            return .None
+        }
+        at = start + length + length % 2
+    }
+    .None
+}
+
+priv fn gif(data: [u8], node: u64, caps: image.Caps) -> Option<Media> {
+    let reader = image.gif_open(data, caps) ?? return .None
+    let item = Media { node, bytes: [] }
+    while item.delays.len() < 120 {
+        let next = image.gif_next(data, mut reader) ?? return .None
+        let .Some(frame) = next else { break }
+        let pixels = reader.frame()
+        if pixels.pixels.len() + item.bytes.len() > caps.max_pixels * 4 { break }
+        item.width = pixels.w.to_u64()
+        item.height = pixels.h.to_u64()
+        item.bytes.append_copy(pixels.pixels)
+        item.delays.push(std.num.max(20u32, std.num.min(60000u32, frame.delay_ms)))
+    }
+    if item.delays.len() < 2 { item.delays.clear() }
+    .Some(move item)
+}
+
+// A single MJPEG stream in a RIFF AVI container. Walk chunk boundaries so
+// arbitrary bytes inside a JPEG can never be mistaken for the next frame.
+priv fn motion_jpeg(data: [u8], node: u64, caps: image.Caps) -> Option<Media> {
+    if data.len() < 12 || !std.bytes.eq(data[..4], "RIFF") || !std.bytes.eq(data[8..12], "AVI ") {
+        return .None
+    }
+    let end = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    if end > data.len() { return .None }
+    let item = Media { node, bytes: [] }
+    let delay = 0u32
+    let at = 12u64
+    while at + 12 <= end {
+        let length = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let start = at + 8
+        if length > end - start { return .None }
+        let limit = start + length
+        if length >= 4 && std.bytes.eq(data[at..at + 4], "LIST") {
+            if length >= 68 && std.bytes.eq(data[start..start + 8], "hdrlavih") {
+                let period = std.bytes.load_u32_le(data, start + 12)
+                if std.bytes.load_u32_le(data, start + 36) != 1 { return .None }
+                delay = std.num.min(60000u32, std.num.max(20u32, period / 1000))
+            } else if delay != 0 && std.bytes.eq(data[start..start + 4], "movi") {
+                let cursor = start + 4
+                while cursor + 8 <= limit {
+                    let size = std.bytes.load_u32_le(data, cursor + 4).to_u64()
+                    let body = cursor + 8
+                    if size > limit - body { return .None }
+                    if std.bytes.eq(data[cursor..cursor + 4], "00dc") && size > 0 {
+                        if item.delays.len() >= 120 || size < 2 || data[body] != 255 || data[body + 1] != 216 {
+                            return .None
+                        }
+                        let budget = caps.max_pixels - item.bytes.len() / 4
+                        if budget == 0 { return .None }
+                        let picture = image.decode(data[body..body + size],
+                            image.Caps { max_pixels: budget, max_chunks: 4096 }) ?? return .None
+                        if item.delays.is_empty() {
+                            item.width = picture.w.to_u64()
+                            item.height = picture.h.to_u64()
+                        }
+                        if picture.w.to_u64() != item.width || picture.h.to_u64() != item.height { return .None }
+                        item.bytes.append_move(move picture.pixels)
+                        item.delays.push(delay)
+                    }
+                    cursor = body + size + size % 2
+                }
+                if item.delays.len() >= 2 { return .Some(move item) }
+                return .None
+            }
+        }
+        at = limit + length % 2
+    }
+    .None
+}
+
+priv fn decode_media(uri: str, tag: str, node: u64, remaining: u64) -> Option<Media> {
+    let comma = uri.find(",") ?? return .None
+    if comma > 100 || remaining < 4 { return .None }
+    let prefix = std.text.ascii_lower_str(uri[..comma].trim())
+    if !prefix.ends_with(";base64") { return .None }
+    let data = std.enc.base64_decode_vec(uri[comma + 1..], .Standard) ?? return .None
+    if tag == "audio" {
+        if !prefix.starts_with("data:audio/") || data.len() > remaining { return .None }
+        return wave(data, node)
+    }
+    let caps = image.Caps { max_pixels: remaining / 4, max_chunks: 4096 }
+    if tag == "video" && prefix.starts_with("data:video/") { return motion_jpeg(data, node, caps) }
+    if !prefix.starts_with("data:image/") { return .None }
+    if std.bytes.starts_with(data, "GIF8") { return gif(data, node, caps) }
+    let decoded = image.decode(data, caps) ?? return .None
+    .Some(Media { node, width: decoded.w.to_u64(), height: decoded.h.to_u64(), bytes: move decoded.pixels })
+}
+
+fn add_media(mut items: Vec<Media>, node: u64, tag: str, uri: str) {
+    if items.len() >= 64 || uri.is_empty() { return }
+    let remaining = MAX_MEDIA_BYTES
+    for item in items { remaining -= item.bytes.len() }
+    let .Some(decoded) = decode_media(uri, tag, node, remaining) else { return }
+    if decoded.valid(tag) && decoded.bytes.len() <= remaining { items.push(move decoded) }
+}
+
+fn Node.media_element(node: Node) -> bool {
+    node.tag == "img" || node.tag == "audio" || node.tag == "video"
+}
+
+fn Node.dimension(mut node: Node, name: str, value: str) {
+    let size = std.num.parse_u64(value) ?? return
+    if size > 0 && size <= 16384 {
+        node.inline_style = "${name}:${size}px;${node.inline_style}"
+    }
+}

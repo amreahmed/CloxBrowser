@@ -1,0 +1,162 @@
+namespace clox_desktop
+
+test "the booking form validates, creates a styled ticket and resets inputs for another submission" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(960, 720)
+        b.open("fixtures/booking.html", .NewTab)?
+        let enter = Event.Key { key: 13, ctrl: false, shift: false, alt: false }
+        let space = Event.Key { key: 32, ctrl: false, shift: false, alt: false }
+        let down = Event.Key { key: 0x40000051, ctrl: false, shift: false, alt: false }
+        assert b.layout.controls.len() == 5
+        b.move_focus(false)?
+        assert b.handle(enter)? && b.notice.contains("required")
+        let name = b.tabs[0].field()
+        assert b.handle(.Text { value: "Léa" })?
+        b.move_focus(false)?
+        assert b.handle(down)?
+        b.move_focus(false)?
+        assert b.handle(.Text { value: "Board" })?
+        assert b.handle(enter)?
+        assert b.handle(.Text { value: "early" })?
+        assert b.tabs[0].page.doc.nodes[b.tabs[0].field()].text == "Board\nearly"
+        b.move_focus(false)?
+        assert b.handle(space)?
+        let bike = b.tabs[0].focused_link
+        assert b.tabs[0].page.doc.checked(bike)
+        b.move_focus(false)?
+        assert b.handle(enter)? && b.notice.is_empty()
+        assert b.tabs[0].page.doc.nodes[name].text.is_empty() && !b.tabs[0].page.doc.checked(bike)
+        let ticket = clox_engine.element_by_id(b.tabs[0].page.doc, "tickets") ?? 0
+        assert b.tabs[0].page.doc.nodes[ticket + 2].text == "12:00 · Léa · EGP 15   Board\nearly"
+        assert b.tabs[0].page.styles[ticket + 1].background == 0xd9eadcff
+        assert b.tabs[0].pending is .None && b.tabs[0].history.len() == 1
+        assert b.handle(enter)? && b.tabs[0].field() == name
+        assert b.handle(.Text { value: "Nadia" })? && b.handle(enter)?
+        assert b.tabs[0].page.doc.nodes[ticket + 4].text.contains("Nadia · EGP 10")
+    }
+}
+
+test "keyboard cancellation, focus, change and pointer dispatch respect listener order" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(460, 350)
+        let doc = clox_engine.parse_local(r#"<form id="f"><input id="n"><input type="checkbox" id="c"></form>
+          <script>
+            document.title = "start";
+            document.querySelector('#n').addEventListener("focus", () => {document.title = document.title + "F";});
+            document.querySelector('#n').addEventListener("keydown", e => {
+              if (e.key === "x") { e.preventDefault(); }
+            });
+            document.querySelector('#f').addEventListener("change", () => {document.title = document.title + "C";});
+            document.querySelector('#n').addEventListener("blur", () => {document.title = document.title + "B";});
+            document.querySelector('#c').addEventListener("mousedown", () => {document.title = document.title + "D";});
+            document.querySelector('#c').addEventListener("mouseup", () => {document.title = document.title + "U";});
+            document.querySelector('#c').addEventListener("click", e => {
+              if (e.target.checked) { document.title = document.title + "X"; }
+              e.preventDefault();
+            });
+          </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.handle(.Key { key: 'x', ctrl: false, shift: false, alt: false })?
+        assert !b.handle(.Text { value: "x" })?
+        assert b.handle(.Text { value: "y" })?
+        assert b.tabs[0].page.doc.nodes[2].text == "y"
+        let box = b.layout.controls[1]
+        let x = box.x + 2
+        let y = box.y + TOOLBAR_BOTTOM + 2
+        assert b.handle(.Down { x, y })?
+        assert b.handle(.Up { x, y })?
+        assert b.tabs[0].page.title == "startFDCBUX"
+        assert !b.tabs[0].page.doc.checked(box.node)
+    }
+}
+
+test "multiline caret and incremental repaints match a full frame at every display scale" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 420)
+        let doc = clox_engine.parse_local(r#"<body style="background:#fed"><textarea></textarea>
+            <p>Other lines of text.</p><input value="untouched"></body>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        for scale in [1.0f32, 1.25f32, 1.5f32, 2.0f32] {
+            b.density = scale
+            assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+            b.surface = .Some(b.frame()?)
+            for text in ["One\n\n", "Léa", "\nFour"] {
+                assert b.process(.Text { value: text.clone() }, 42)?
+                let patch = b.next_frame()?
+                let full = b.frame()?
+                assert patch.clip_top > 0 && patch.clip_bottom < patch.height
+                assert patch.pixels == full.pixels
+                b.surface = .Some(move patch)
+            }
+            let box = b.layout.controls[0]
+            let row = box.y + TOOLBAR_BOTTOM + 10
+            assert b.handle(.Down { x: box.x + 9, y: row })?
+            let _ = b.handle(.Up { x: box.x + 9, y: row })?
+            assert (b.tabs[0].selection.focus & 0xffffffff) == 4
+        }
+    }
+}
+
+test "textarea navigation preserves UTF-8 offsets across empty and scrolled rows" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(400, 360)
+        let doc = clox_engine.parse_local("<textarea>First\n\nLéa\nLast</textarea>")?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        let up = Event.Key { key: 0x40000052, ctrl: false, shift: false, alt: false }
+        assert b.handle(.Key { key: 0x4000004a, ctrl: false, shift: false, alt: false })?
+        assert (b.tabs[0].selection.focus & 0xffffffff) == 12
+        assert b.handle(up)? && (b.tabs[0].selection.focus & 0xffffffff) == 7
+        assert b.handle(.Key { key: 0x4000004d, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].selected() == "Léa"
+        assert b.handle(up)? && (b.tabs[0].selection.focus & 0xffffffff) == 6
+        assert b.handle(.Key { key: 0x40000051, ctrl: false, shift: false, alt: false })?
+        assert (b.tabs[0].selection.focus & 0xffffffff) == 7
+    }
+}
+
+test "plain text clicks bubble to an ancestor without navigating" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(400, 360)
+        let doc = clox_engine.parse_local(r#"<section><p id="label">Tap here</p></section>
+            <script>document.querySelector('section').addEventListener('click', e => {
+                document.title = e.target.id;
+            });</script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        for item in b.layout.items {
+            let .Letter(letter) = item else { continue }
+            let x = letter.x
+            let y = TOOLBAR_BOTTOM + letter.y
+            assert b.handle(.Down { x, y })?
+            assert b.handle(.Up { x, y })?
+            break
+        }
+        assert b.tabs[0].page.title == "label" && b.tabs[0].history.len() == 1
+        assert b.notice.is_empty()
+    }
+}
+
+test "removing a focused element during input drops its selection and keeps the next control usable" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 380)
+        let doc = clox_engine.parse_local(r#"<input id="gone"><input type="checkbox"><script>
+            document.querySelector('#gone').addEventListener("input", () => {
+                document.querySelector('#gone').remove();
+            });
+        </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.handle(.Text { value: "test" })?
+        assert b.tabs[0].focused_link == 0 && b.layout.controls.len() == 1
+        b.move_focus(false)?
+        assert b.handle(.Key { key: 32, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[0].page.doc.checked(1)
+    }
+}

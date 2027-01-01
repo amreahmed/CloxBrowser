@@ -1,0 +1,155 @@
+namespace clox_desktop
+
+priv fn check_fresh_layout(b: Browser) fails { clox_engine.RenderError } {
+    let tab = b.tabs[b.active]
+    let fresh = clox_engine.layout_editable(tab.page.doc, tab.page.styles, b.fonts,
+        b.width, b.view_height(), b.scroll(), tab.field(), tab.selection.focus & 0xffffffff)?
+    assert b.layout.content_height == fresh.content_height && b.layout.items == fresh.items
+    assert b.layout.controls == fresh.controls && b.layout.links == fresh.links
+}
+
+test "worker fixture receives queued results on load and after a button click" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(600, 480)
+        b.open("fixtures/worker.html", .NewTab)?
+        for i in 0..3 { let _ = b.process(.Poll, i)? }
+        assert b.tabs[0].page.title == "24 seats available" && b.deadline() is .None
+        let button = b.layout.controls[0]
+        let x = button.x + 2
+        let y = button.y + TOOLBAR_BOTTOM + 2
+        let _ = b.handle(.Down { x, y })?
+        let _ = b.handle(.Up { x, y })?
+        assert b.tabs[0].page.title == "24 seats available"
+        for i in 3..5 { let _ = b.process(.Poll, i)? }
+        assert b.tabs[0].page.title == "22 seats available" && b.deadline() is .None
+        check_fresh_layout(b)?
+    }
+}
+
+test "timers preserve anonymous field selection across insertions and move the caret on replacement" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 320)
+        let doc = clox_engine.parse_local(r#"<p></p><div></div><input value="Léa"><script>
+          setTimeout(() => {
+            document.querySelector('div').textContent = 'Gate 2';
+            document.querySelector('p').textContent = 'Boarding';
+          }, 10);
+          setTimeout(() => {document.querySelector('input').value = 'سلمى'}, 20);
+          document.querySelector('input').addEventListener('input', () => {
+            document.title = document.querySelector('input').value;
+          });
+        </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.now_ms = 500
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.tabs[0].field() == 3 && b.tabs[0].selected() == "Léa"
+        assert b.deadline() == .Some(510) && !b.process(.Poll, 509)?
+        assert b.process(.Poll, 510)?
+        assert b.tabs[0].field() == 5 && b.tabs[0].selected() == "Léa"
+        check_fresh_layout(b)?
+        assert b.process(.Poll, 520)? && b.tabs[0].selected().is_empty()
+        assert b.process(.Text { value: "!" }, 521)?
+        assert b.tabs[0].page.title == "سلمى!" && b.deadline() is .None
+        check_fresh_layout(b)?
+    }
+}
+
+test "typing updates the field and status together and wraps long messages" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 640)
+        b.open("fixtures/manifest.html", .NewTab)?
+        b.move_focus(false)?
+        let height = b.layout.content_height
+        for value in ["Mira", "Nadia", "سلمى", "Passenger ".repeat(14), "Léa"] {
+            assert b.process(.Key { key: 'a', ctrl: true, shift: false, alt: false }, 20)?
+            assert b.process(.Text { value: value.clone() }, 21)?
+            if value.len() > 100 { assert b.layout.content_height > height }
+            check_fresh_layout(b)?
+        }
+        assert b.layout.content_height == height
+    }
+}
+
+test "loading a fallback during field or address input refreshes other text" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        for address in [false, true] {
+            let b = Browser.new(480, 360)
+            // Noto Sans Arabic can also supply U+204F on a Latin page.
+            let doc = clox_engine.parse_local("<p>Before ⁏ After</p><input>")?
+            let page = make_page("local.html", move doc, mut b.fonts)?
+            b.commit(0, move page, .NewTab)?
+            if address {
+                assert b.process(.Key { key: 'l', ctrl: true, shift: false, alt: false }, 1)?
+            } else {
+                b.move_focus(false)?
+            }
+            assert b.process(.Text { value: "سلمى" }, 2)?
+            check_fresh_layout(b)?
+        }
+    }
+}
+
+test "background timers sleep and overdue intervals run once on return before tab closure" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 320)
+        let doc = clox_engine.parse_local(r#"<title>Open</title><script>
+            let n = 0;
+            setInterval(() => {n = n + 1; document.title = n}, 20);
+        </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.open("fixtures/first-light.html", .NewTab)?
+        assert b.deadline() is .None && !b.process(.Poll, 999)?
+        assert b.tabs[0].page.title == "Open"
+        assert b.process(.Key { key: 9, ctrl: true, shift: false, alt: false }, 1000)?
+        assert b.tabs[0].page.title == "1" && b.deadline() == .Some(1020)
+        assert !b.process(.Poll, 1019)?
+        assert b.process(.Key { key: 'w', ctrl: true, shift: false, alt: false }, 1020)?
+        assert b.tabs.len() == 1 && b.deadline() is .None
+        assert !b.process(.Key { key: 'w', ctrl: true, shift: false, alt: false }, 1030)?
+        assert b.closed
+    }
+}
+
+test "pending navigation permits timer updates without disturbing a new address draft" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 320)
+        let doc = clox_engine.parse_local(r#"<p>Before</p><script>
+          setInterval(() => {document.querySelector('p').textContent = 'After'}, 20);
+        </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        let url = "https://example.org/"
+        b.open(url, .Navigate)?
+        assert b.process(.Key { key: 'l', ctrl: true, shift: false, alt: false }, 10)?
+        assert b.process(.Text { value: "draft" }, 12)?
+        assert b.process(.Poll, 20)? && b.tabs[0].page.doc.nodes[2].text == "After"
+        assert b.address.editing && b.address.value == "draft" && b.owner(b.request_id) == .Some(0)
+        check_fresh_layout(b)?
+        assert !b.process(.Poll, 40)?
+        b.receive(b.request_id, reader_page(url.clone(), "<p>Loaded</p><script>setInterval(() => {}, 20)</script>"))?
+        assert b.deadline() is .None && !b.process(.Poll, 80)?
+        assert b.address.value == "draft" && b.tabs[0].page.path == url
+    }
+}
+
+test "one task per poll skips redundant paints and clamps a selection on shortened text" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(260, 200)
+        let doc = clox_engine.parse_local(r#"<title>Old</title><p>Original text</p><script>
+          let n = 0;
+          setTimeout(() => {n = 12}, 10);
+          setTimeout(() => {document.title = 'Old'; document.querySelector('p').textContent = 'Original text'}, 10);
+          setTimeout(() => {document.title = n; document.querySelector('p').textContent = 'é'}, 10);
+        </script>"#)?
+        let page = make_page("local.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.tabs[0].selection = clox_engine.Selection { anchor: (2u64 << 32) | 1, focus: (2u64 << 32) | 13 }
+        assert !b.process(.Poll, 10)? && !b.process(.Poll, 10)?
+        assert b.tabs[0].page.title == "Old" && b.deadline() == .Some(10)
+        assert b.process(.Poll, 10)? && b.deadline() is .None
+        assert b.tabs[0].page.title == "12" && b.tabs[0].selected() == "é"
+        check_fresh_layout(b)?
+    }
+}

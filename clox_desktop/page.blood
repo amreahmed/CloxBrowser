@@ -1,0 +1,115 @@
+namespace clox_desktop
+
+pub struct Page {
+    path: str,
+    title: str,
+    doc: clox_engine.Document,
+    styles: Vec<clox_engine.Style>,
+    opened_ms: u64 = 0,
+    active_web: bool = false,
+    renderer: u64 = 0,
+    events: Vec<clox_engine.DomEvent> = [],
+    deadline: Option<u64> = .None,
+}
+
+fn Page.disconnect(mut page: Page) needs { Sandbox } {
+    if page.renderer != 0 {
+        stop_renderer(page.renderer)
+        page.renderer = 0
+        page.deadline = .None
+        page.events = []
+    }
+}
+
+fn Page.listens(page: Page, node: u64, event: clox_engine.DomEvent) -> bool {
+    if !page.active_web { return clox_engine.listens(page.doc, node, event) }
+    page.renderer != 0 && (event == .Submit || page.events.contains(event))
+}
+
+@derive(Copy, Show)
+pub enum NavigationError { LocalHtmlOnly, ReadFailed, InvalidUtf8 }
+
+fn local_path(input: str, base: str) -> str fails { NavigationError } {
+    local_path_in(std.path.host_flavor(), input, base)?
+}
+
+fn local_path_in(flavor: std.path.PathFlavor, input: str, base: str) -> str fails { NavigationError } {
+    let value = input.trim_view()
+    let path = value.to_owned()
+    if value.starts_with("file:///") {
+        let bytes = std.enc.percent_decode_bytes(value[7..]) ?? fail .LocalHtmlOnly
+        path = bytes.into_str() ?? fail .InvalidUtf8
+        // file:///C:/path has a URI slash before the drive, unlike /path.
+        if flavor is .Windows && std.path.parse_win_prefix(path[1..]).kind is .DriveAbs {
+            path = path[1..].clone()
+        }
+    }
+    if path.is_empty() || path.starts_with("//") || path.contains("\0") {
+        fail .LocalHtmlOnly
+    }
+    if flavor is .Windows {
+        // Only a drive letter may contain a colon. Keep device namespaces,
+        // UNC shares and per-drive working directories out of local navigation.
+        match std.path.parse_win_prefix(path).kind {
+            .DriveAbs => if path[2..].contains(":") { fail .LocalHtmlOnly },
+            .Relative | .Rooted => if path.contains(":") { fail .LocalHtmlOnly },
+            _ => fail .LocalHtmlOnly,
+        }
+    } else if path.contains(":") {
+        fail .LocalHtmlOnly
+    }
+    let directory = std.path.parent_in(flavor, base) ?? ""
+    std.path.normalize_in(flavor, std.path.join_in(flavor, directory, path))
+}
+
+// SDL returns the executable's directory, including the final separator.
+// Support both an unpacked release and a binary in the source tree's build/.
+fn Browser.locate_home(mut b: Browser, base: str) needs { std.sys.Fs } {
+    if base.is_empty() { return }
+    let flavor = std.path.host_flavor()
+    let directory = std.path.trim_dir_in(flavor, base)
+    for root in [directory, std.path.parent_in(flavor, directory) ?? ""] {
+        if root.is_empty() { continue }
+        let page = std.path.join_in(flavor, root, "fixtures/index.html")
+        if std.sys.Fs.exists(page) ?? false {
+            b.home = std.path.normalize_in(flavor, page)
+            return
+        }
+    }
+}
+
+fn html_path(input: str) -> str fails { NavigationError } {
+    let path = local_path(input, "")?
+    let ext = std.path.extension_in(std.path.host_flavor(), path) ?? ""
+    if !std.text.eq_ignore_ascii_case(ext, "html") && !std.text.eq_ignore_ascii_case(ext, "htm") {
+        fail .LocalHtmlOnly
+    }
+    path
+}
+
+fn read_page(input: str, mut fonts: clox_engine.Fonts) -> Page needs { std.sys.Fs }
+        fails { NavigationError, clox_engine.RenderError } {
+    let path = html_path(input)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, clox_engine.MAX_INPUT_BYTES) ?? fail .ReadFailed
+    let source = bytes.into_str() ?? fail .InvalidUtf8
+    let doc = clox_engine.parse_local(source)?
+    make_page(move path, move doc, mut fonts)?
+}
+
+fn make_page(move path: str, move doc: clox_engine.Document, mut fonts: clox_engine.Fonts)
+        -> Page needs { std.sys.Fs } fails { clox_engine.RenderError } {
+    let styles = clox_engine.compute_page_styles(doc)?
+    clox_local.load_fonts(mut fonts, doc, styles)?
+    let title = page_title(path, doc)
+    Page { path, title, doc: move doc, styles: move styles }
+}
+
+fn page_title(path: str, doc: clox_engine.Document) -> str {
+    if !doc.title.is_empty() {
+        doc.title.clone()
+    } else if is_web(path) {
+        path.clone()
+    } else {
+        std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    }
+}

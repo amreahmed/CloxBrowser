@@ -1,0 +1,341 @@
+namespace clox_desktop
+
+priv fn Browser.tab_click(mut b: Browser, x: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if x < TAB_START { return }
+    let s = b.strip()
+    let offset = x - TAB_START
+    let slot = offset / s.slot
+    if slot >= s.count {
+        if offset < s.slot * s.count + 40 { b.new_tab()? }
+        return
+    }
+    let index = slot + s.start
+    if offset % s.slot >= s.slot - 32 {
+        b.close_tab(index)?
+    } else {
+        b.activate(index)?
+    }
+}
+
+priv fn Browser.down(mut b: Browser, x: u64, y: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if b.chrome == .MemoryPanel {
+        b.saver_click(x, y)?
+        return
+    }
+    if b.saver_button() && y >= TAB_ROW && y < TOOLBAR_BOTTOM && x >= b.width - 44 {
+        b.open_saver()
+        return
+    }
+    let on_notice = !b.notice.is_empty() && y >= TOOLBAR_BOTTOM && y < TOOLBAR_BOTTOM + 32
+    b.notice = ""
+    b.tabs[b.active].load_error = ""
+    // Messages cover page content. Never follow an obscured link through them.
+    if on_notice { return }
+    if b.tabs[b.active].pending is .Some(_) && b.height >= TOOLBAR_BOTTOM + 64 && y >= b.height - 32 {
+        return
+    }
+    if y >= TAB_ROW && y < TOOLBAR_BOTTOM {
+        b.leave_control()?
+        b.blur_page()
+    }
+    if y >= TAB_ROW && y < TOOLBAR_BOTTOM && x >= FIELD_LEFT {
+        b.chrome = .None
+        if b.address.editing {
+            let at = b.address_hit(x)
+            b.address.place(at, false)
+        } else {
+            b.address.select_all()
+        }
+        return
+    }
+    b.unfocus()
+    if y < TAB_ROW {
+        b.tab_click(x)?
+    } else if y < TOOLBAR_BOTTOM {
+        if x < 42 { b.travel(-1)? }
+        else if x < 78 { b.travel(1)? }
+        else { b.travel(0)? }
+    } else {
+        let node = b.control_at(x, y)
+        if node != 0 {
+            b.press_control(node, x, y)?
+            return
+        }
+        b.leave_control()?
+        b.blur_page()
+        let hit = b.hit(x, y)
+        b.dragging = hit.position != 0 || hit.target != 0
+        b.pressed_link = hit.target
+        b.press_x = x
+        b.press_y = y
+        b.tabs[b.active].selection = clox_engine.Selection { anchor: hit.position, focus: hit.position }
+        if b.dispatch_event(hit.target, .Mousedown)? { b.pressed_link = 0 }
+    }
+}
+
+priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool) -> bool
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if !b.dragging { return false }
+    if b.tabs[b.active].focused_link != 0 { return b.drag_control(x, y, released)? }
+    let hit = b.hit(x, y)
+    let current = b.tabs[b.active].selection
+    let moved = x + 3 < b.press_x || x > b.press_x + 3 || y + 3 < b.press_y || y > b.press_y + 3
+    if moved { b.pressed_link = 0 }
+    let changed = hit.position != current.focus && b.pressed_link == 0
+    if changed {
+        b.tabs[b.active].selection.focus = hit.position
+    }
+    if !released { return changed }
+    b.dragging = false
+    if hit.target == 0 || b.pressed_link != hit.target || y < TOOLBAR_BOTTOM { return changed }
+    let _ = b.dispatch_event(hit.target, .Mouseup)?
+    if b.pressed_link != 0 && !b.dispatch_event(b.pressed_link, .Click)? && hit.link != 0 && b.pressed_link != 0 {
+        // An image receives the click. Its enclosing anchor owns navigation
+        // and may have moved or disappeared during the listener.
+        let doc = b.tabs[b.active].page.doc
+        let target = b.pressed_link
+        while target != 0 && doc.nodes[target].tag != "a" { target = doc.nodes[target].parent }
+        if target != 0 && !doc.nodes[target].href.is_empty() { b.follow(target)? }
+    }
+    true
+}
+
+fn Browser.follow(mut b: Browser, link: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let page = b.tabs[b.active].page
+    let href = page.doc.nodes[link].href
+    // A network document can only navigate through the web URL resolver.
+    let path = if is_web(page.path) {
+        clox_net.resolve(page.path, href) catch {
+            error => {
+                b.notice = fetch_message(error)
+                return
+            },
+        }
+    } else if is_web(href) {
+        href.clone()
+    } else {
+        let .Ok(local) = try local_path(href, page.path) else {
+            b.notice = "Unsupported link address."
+            return
+        }
+        local
+    }
+    let initiator = if is_web(page.path) { page.path.clone() } else { "" }
+    b.open(path, .Navigate)?
+    if b.tabs[b.active].pending is .Some(_) {
+        let request = b.tabs[b.active].pending.take() ?? return
+        request.initiator = move initiator
+        b.tabs[b.active].pending = .Some(move request)
+    }
+}
+
+// A new fallback face may cover missing glyphs elsewhere on the page.
+fn Browser.ensure_text_font(mut b: Browser, value: str) needs { std.sys.Fs } fails { clox_engine.RenderError } {
+    let files = b.fonts.file_count()
+    clox_local.ensure_arabic(mut b.fonts, value)
+    if files != b.fonts.file_count() { b.reflow()? }
+}
+
+priv fn Browser.type_text(mut b: Browser, value: str) -> bool
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if value.is_empty() { return false }
+    if !b.address.editing {
+        if b.chrome != .None { return false }
+        if b.tabs[b.active].field() == 0 { return false }
+        return b.edit_field(.Replace(value))?
+    }
+    if !b.address.accepts(value, 8192) {
+        b.notice = "Enter a single URL or file path up to 8,192 bytes."
+        return true
+    }
+    b.tabs[b.active].load_error = ""
+    b.notice = ""
+    b.ensure_text_font(value)?
+    b.address.insert(value)
+    true
+}
+
+priv fn Browser.shortcut(mut b: Browser, key: u32, shift: bool) -> bool
+        needs { Sandbox, std.sys.Fs, Sdl } fails { clox_engine.RenderError } {
+    if b.chrome != .None && !b.address.editing && !(key == 'a' && shift) &&
+            (key == 'a' || key == 'c' || key == 'x' || key == 'v') { return false }
+    match key {
+        'l' => {
+            b.chrome = .None
+            b.notice = ""
+            b.tabs[b.active].load_error = ""
+            b.leave_control()?
+            b.blur_page()
+            b.address.select_all()
+        },
+        't' => b.new_tab()?,
+        'w' => b.close_tab(b.active)?,
+        'r' => b.travel(0)?,
+        's' if shift => b.sleep_background(),
+        'm' if shift => b.toggle_protection(),
+        'a' if shift => b.cycle_threshold(),
+        127 if shift => b.clear_site_data(),
+        9 => {
+            let count = b.tabs.len()
+            let offset = if shift { count - 1 } else { 1u64 }
+            b.activate((b.active + offset) % count)?
+        },
+        'a' if !b.address.editing && b.tabs[b.active].field() == 0 => {
+            b.leave_control()?
+            b.blur_page()
+            let end = b.tabs[b.active].page.doc.nodes.len() << 32
+            b.tabs[b.active].selection = clox_engine.Selection { focus: end }
+        },
+        'c' | 'x' => {
+            let field = b.tabs[b.active].field()
+            if !b.address.editing && field != 0 && b.tabs[b.active].page.doc.control_kind(field) == .Password {
+                return true
+            }
+            let value = if b.address.editing { b.address.selected() } else { b.tabs[b.active].selected() }
+            if value.is_empty() { return false }
+            if !set_clipboard(value) {
+                b.notice = "Could not copy to the clipboard."
+            } else if key == 'x' && b.address.editing {
+                b.address.insert("")
+            } else if key == 'x' && b.tabs[b.active].field() != 0 {
+                return b.edit_field(.Replace(""))?
+            }
+        },
+        'v' if b.address.editing || b.tabs[b.active].field() != 0 => return b.type_text(get_clipboard())?,
+        _ => return false,
+    }
+    true
+}
+
+priv fn Browser.key(mut b: Browser, key: u32, ctrl: bool, shift: bool, alt: bool) -> bool
+        needs { Sandbox, std.sys.Fs, Sdl } fails { clox_engine.RenderError } {
+    if b.chrome == .MemoryPanel {
+        if !ctrl && !alt {
+            b.saver_key(key, shift)?
+            return true
+        }
+        b.focus_chrome(.None)
+    }
+    if key == 0x4000003f && !ctrl && !alt { // F6
+        b.cycle_region(shift)?
+        return true
+    }
+    if ctrl && b.shortcut(key, shift)? { return true }
+    if alt && (key == 0x40000050 || key == 0x4000004f) {
+        b.travel(if key == 0x40000050 { -1 } else { 1 })?
+        return true
+    }
+    if b.chrome == .None && !b.address.editing && !ctrl && !alt && b.page_key(key, shift)? { return true }
+    if key == 27 {
+        if b.chrome != .None {
+            b.focus_chrome(.None)
+            b.sync_focus(true)?
+            return true
+        }
+        b.tabs[b.active].pending = .None
+        b.tabs[b.active].load_error = ""
+        b.unfocus()
+        b.leave_control()?
+        b.blur_page()
+        return true
+    }
+    if b.chrome != .None && (!b.address.editing || key == 9) {
+        if alt || ctrl { return false }
+        return b.chrome_key(key, shift)?
+    }
+    if key == 9 && !alt && !ctrl {
+        b.move_focus(shift)?
+        return true
+    }
+    let enter = key == 13 || key == 0x40000058
+    if b.address.editing {
+        if enter {
+            let path = b.address.value.clone()
+            b.open(path, .Navigate)?
+            return true
+        }
+        return b.address.key(key, Modifiers { ctrl, shift })
+    }
+    let link = b.tabs[b.active].focused_link
+    if b.tabs[b.active].field() != 0 {
+        if enter && !ctrl && !alt {
+            if b.tabs[b.active].page.doc.nodes[link].tag == "textarea" {
+                return b.edit_field(.Replace("\n"))?
+            }
+            return b.submit_form()?
+        }
+        return b.edit_field(.Key(key, Modifiers { ctrl, shift }))?
+    }
+    if link != 0 && b.tabs[b.active].page.doc.nodes[link].tag != "a" {
+        let select = b.tabs[b.active].page.doc.nodes[link].tag == "select"
+        let arrow = select && (key == 0x40000051 || key == 0x40000052)
+        if (enter || key == 32 || arrow) && !ctrl && !alt {
+            b.dragging = false
+            b.notice = ""
+            b.activate_control(key == 0x40000052)?
+            return true
+        }
+        if enter { return false }
+    }
+    if enter && link != 0 && !ctrl && !alt {
+        if !b.dispatch_event(link, .Click)? && b.tabs[b.active].focused_link != 0 {
+            b.follow(b.tabs[b.active].focused_link)?
+        }
+        return true
+    }
+    let page = b.view_height().to_i64()
+    let delta = match key {
+        0x40000052 => -40i64, // up
+        0x40000051 => 40i64, // down
+        0x4000004b => -page,
+        0x4000004e => page,
+        32 => if shift { -page } else { page },
+        0x4000004a => -b.scroll().to_i64(),
+        0x4000004d => b.last_scroll().to_i64(),
+        _ => return false,
+    }
+    b.scroll_by(delta)?
+}
+
+// Return true when the application needs to present a new frame.
+fn Browser.handle(mut b: Browser, event: Event) -> bool needs { Sandbox, std.sys.Fs, Sdl }
+        fails { clox_engine.RenderError } {
+    match event {
+        .Quit => b.closed = true,
+        .Poll | .Ready(_) => return false,
+        .Resize { width, height } => {
+            b.width = width
+            b.height = height
+            if (b.chrome == .Memory || b.chrome == .MemoryPanel) && !b.saver_button() {
+                b.focus_chrome(.None)
+            }
+            b.reflow()?
+            b.sync_focus(true)?
+        },
+        .Redraw => {},
+        .Wheel { delta } => {
+            if b.chrome != .MemoryPanel { return b.scroll_by(delta)? }
+            b.move_saver(delta < 0)
+        },
+        .Down { x, y } => {
+            b.cancel_text = false
+            b.down(x, y)?
+        },
+        .Motion { x, y } => return b.drag(x, y, false)?,
+        .Up { x, y } => return b.drag(x, y, true)?,
+        .Text { value } => {
+            if b.cancel_text {
+                b.cancel_text = false
+                return false
+            }
+            return b.type_text(value)?
+        },
+        .Key { key, ctrl, shift, alt } => {
+            b.cancel_text = false
+            let listened = b.chrome == .None && !b.address.editing && b.tabs[b.active].focused_link != 0 &&
+                    b.tabs[b.active].page.listens(b.tabs[b.active].focused_link, .Keydown)
+            return b.key(key, ctrl, shift, alt)? || listened
+        },
+    }
+    !b.closed
+}

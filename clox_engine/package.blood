@@ -1,0 +1,10 @@
+Package {
+    name: "clox_engine"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "clox_core", caps: [] }
+        Dep { name: "text.font", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

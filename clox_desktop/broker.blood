@@ -1,0 +1,199 @@
+namespace clox_desktop
+
+const RENDERER_ERROR: str = "Page process stopped. Press Ctrl+R to reload."
+
+priv fn asset(session: clox_net.Session, url: str, item: clox_engine.Resource) -> str needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let kind: clox_net.Kind = if item.media { .Media } else if item.script { .Script } else { .Style }
+    let body = clox_net.resource(session, url, item.href, kind) ?? return ""
+    // An empty slot signals a failed load. A valid empty script is a no-op.
+    if item.script && body.is_empty() { return " " }
+    body
+}
+
+// A maximum of two concurrent transfers. Join in document order even when
+// the second response arrives first. A blocked request keeps its empty slot.
+priv fn assets(session: clox_net.Session, url: str, requests: Vec<clox_engine.Resource>) -> Vec<str> needs {
+        std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+        std.sys.Dns, tls.Tls } {
+    let bodies: Vec<str> = []
+    let i = 0u64
+    while i + 1 < requests.len() {
+        scope {
+            let job = fork { asset(session, url, requests[i]) }
+            let second = asset(session, url, requests[i + 1])
+            bodies.push(std.tasks.Task.join_ok(move job))
+            bodies.push(move second)
+        }
+        i += 2
+    }
+    if i < requests.len() { bodies.push(asset(session, url, requests[i])) }
+    bodies
+}
+
+priv fn receive_update(renderer: u64) -> Option<Update> needs { Sandbox } {
+    let frame = read_frame(renderer) ?? return .None
+    let update = std.json.decode<Update>(frame) ?? return .None
+    if !update.valid() { return .None }
+    .Some(move update)
+}
+
+fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, local: Store, tab: Store)
+        -> WebResult needs { Sandbox, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
+    let reply = clox_net.navigate(mut cookies, request.url, request.post, request.initiator, request.form) catch {
+        error => return .Failed(fetch_message(error)),
+    }
+    if renderer == 0 {
+        if std.path.host_flavor() is .Windows { return reader_page(move reply.url, reply.source) }
+        return .Failed(RENDERER_ERROR)
+    }
+    let secure = reply.url.starts_with("https://")
+    let mode = if reply.passive { "reader" } else { std.json.encode(RenderMode { secure, policy: reply.policy }) }
+    if !send_frame(renderer, mode) || !send_frame(renderer, reply.source) { return .Failed(RENDERER_ERROR) }
+    let raw = read_frame(renderer) ?? return .Failed(RENDERER_ERROR)
+    if raw.len() > 524288 { return .Failed(RENDERER_ERROR) }
+    let resources = std.json.decode<Vec<clox_engine.Resource>>(raw) ?? return .Failed(RENDERER_ERROR)
+    if resources.len() > 8 || (reply.passive && !resources.is_empty()) { return .Failed(RENDERER_ERROR) }
+    for item in resources {
+        if !item.permitted(reply.policy) { return .Failed(RENDERER_ERROR) }
+    }
+    let origin = clox_net.origin(reply.url) ?? return .Failed(fetch_message(.InvalidUrl))
+    let before = if reply.passive { clox_engine.WebStorage {} } else { storage_for(local, tab, origin) }
+    let bodies = assets(cookies, reply.url, resources)
+    let input = RenderInput { bodies: move bodies, storage: before.clone() }
+    if !send_frame(renderer, std.json.encode(input)) { return .Failed(RENDERER_ERROR) }
+    let .Some(update) = receive_update(renderer) else { return .Failed(RENDERER_ERROR) }
+    let .Some(view_data) = update.view_data else { return .Failed(RENDERER_ERROR) }
+    if update.failed || (reply.passive && !update.reader) || (!secure && view_data.has_password()) {
+        return .Failed(RENDERER_ERROR)
+    }
+    if update.reader && !has_text(view_data.nodes) { return .Failed(EMPTY_READER) }
+    .Rendered { url: move reply.url, renderer, before, update }
+}
+
+fn Browser.renderer_failed(mut b: Browser) needs { Sandbox } {
+    let index = b.active
+    b.tabs[index].page.disconnect()
+    b.tabs[index].load_error = RENDERER_ERROR
+    b.notice = RENDERER_ERROR
+    b.patch_frame = false
+}
+
+fn form_destination(base: str, submission: clox_engine.Submission) -> str fails { clox_net.FetchError } {
+    if submission.data.len() > clox_net.MAX_FORM_BYTES { fail .FormTooLarge }
+    let url = if submission.action.is_empty() { base.clone() } else { clox_net.resolve(base, submission.action)? }
+    if !clox_net.same_origin(base, url) { fail .Blocked }
+    if submission.password && !(submission.post && base.starts_with("https://")) { fail .Blocked }
+    if submission.post { return url }
+    let end = url.find("#") ?? url.len()
+    let query = url[..end].find("?") ?? end
+    let path = url[..query].clone()
+    path.push("?")
+    path.push(submission.data)
+    path.push(url[end..])
+    clox_net.resolve(base, path)?
+}
+
+priv fn Browser.submit_web(mut b: Browser, move submission: clox_engine.Submission) {
+    let index = b.active
+    let base = b.tabs[index].page.path.clone()
+    let url = form_destination(base, submission) catch {
+        error => {
+            b.notice = fetch_message(error)
+            return
+        },
+    }
+    let post: Option<str> = if submission.post { .Some(move submission.data) } else { .None }
+    b.unfocus()
+    b.request_id += 1
+    b.tabs[index].pending = .Some(Pending {
+        id: b.request_id, url, destination: .Navigate, post: move post, initiator: move base, form: true,
+    })
+}
+
+fn Page.send_task(page: Page, task: clox_engine.ScriptTask, elapsed: u64, focused: u64,
+                  storage: clox_engine.WebStorage) -> Option<Update> needs { Sandbox } {
+    let message = RenderTask { elapsed, storage: storage.clone() }
+    match task {
+        .Timer => {},
+        .Event { node, event } => {
+            message.node = node
+            message.event = .Some(event)
+            if event == .Submit { message.submitter = focused }
+        },
+        .Key { node, key } => {
+            message.node = node
+            message.event = .Some(.Keydown)
+            message.key = key.to_owned()
+        },
+    }
+    for field in page.doc.fields {
+        message.fields.push(FieldEdit {
+            node: field.node, text: page.doc.nodes[field.node].text.clone(), checked: field.checked,
+        })
+    }
+    if !send_frame(page.renderer, std.json.encode(message)) { return .None }
+    let update = receive_update(page.renderer) ?? return .None
+    if update.reader { return .None }
+    if update.view_data is .Some(snapshot) {
+        if !update.changes.valid_for(page.doc.nodes, snapshot.nodes) { return .None }
+        if !page.path.starts_with("https://") && snapshot.has_password() { return .None }
+    }
+    .Some(move update)
+}
+
+fn Browser.apply_remote(mut b: Browser, task: clox_engine.ScriptTask, elapsed: u64, edited: u64)
+        -> TaskResult needs { std.sys.Fs, Sandbox } fails { clox_engine.RenderError } {
+    let index = b.active
+    let origin = clox_net.origin(b.tabs[index].page.path) ?? fail .InvalidHtml
+    let protected = false
+    if task is .Event { event: .Submit, .. } {
+        for field in b.tabs[index].page.doc.fields {
+            if field.kind == .Password { protected = true }
+        }
+    }
+    let before = storage_for(b.storage, b.tabs[index].session, origin)
+    let response = b.tabs[index].page.send_task(task, elapsed, b.tabs[index].focused_link, before)
+    if edited != 0 { b.refresh_field(edited, b.tabs[index].selection.focus & 0xffffffff) }
+    let .Some(update) = move response else {
+        b.renderer_failed()
+        return TaskResult { changed: true, prevented: true }
+    }
+    b.tabs[index].page.events = move update.events
+    b.tabs[index].page.deadline = update.deadline
+    if update.failed {
+        b.notice = "This page's script could not complete the action."
+        return TaskResult { changed: true, prevented: true }
+    }
+    b.publish_storage(index, origin, before, update.storage)
+    let changed = edited != 0 || !b.notice.is_empty()
+    if update.view_data.take() is .Some(snapshot) {
+        let styles = std.mem.take(mut snapshot.styles)
+        if !snapshot.media.is_empty() { b.renderer_failed(); return TaskResult { changed: true, prevented: true } }
+        let doc = snapshot.document()?
+        clox_local.load_fonts(mut b.fonts, doc, styles)?
+        doc.media = std.mem.take(mut b.tabs[index].page.doc.media)
+        doc.remap_media(update.changes)
+        b.tabs[index].page.title = page_title(b.tabs[index].page.path, doc)
+        b.tabs[index].page.doc = move doc
+        b.tabs[index].page.styles = move styles
+        b.remap_targets(update.changes)
+        b.reflow()?
+        changed = true
+    }
+    if task is .Event { event: .Submit, .. } && !update.changes.prevented {
+        if update.form_too_large {
+            b.notice = fetch_message(.FormTooLarge)
+        } else if move update.submission is .Some(data) {
+            data.password = protected || data.password
+            b.submit_web(move data)
+        } else { b.notice = "This form cannot be submitted safely." }
+        changed = true
+    }
+    let page = b.tabs[index].page
+    if page.deadline is .None && page.events.is_empty() && page.doc.fields.is_empty() {
+        b.tabs[index].page.disconnect()
+    }
+    TaskResult { changed, prevented: update.changes.prevented }
+}

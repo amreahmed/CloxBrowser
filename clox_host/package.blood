@@ -1,0 +1,7 @@
+Package {
+    name: "clox_host"
+    version: "0.1.0"
+    entry: "clox_host.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "clox_core", caps: [] }]
+}

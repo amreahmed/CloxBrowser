@@ -1,0 +1,147 @@
+namespace clox_desktop
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Bucket {
+    origin: str,
+    items: Vec<clox_engine.StorageItem>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Store {
+    sites: Vec<Bucket> = [],
+}
+
+fn Store.items(store: Store, origin: str) -> Vec<clox_engine.StorageItem> {
+    for site in store.sites {
+        if site.origin == origin { return site.items.clone() }
+    }
+    []
+}
+
+fn Store.set(mut store: Store, origin: str, items: Vec<clox_engine.StorageItem>) -> bool {
+    if origin.is_empty() || !clox_engine.valid_items(items) { return false }
+    for i in 0..store.sites.len() {
+        if store.sites[i].origin != origin { continue }
+        if items.is_empty() {
+            let _ = store.sites.try_remove(i)
+        } else {
+            store.sites[i].items = items.clone()
+        }
+        return true
+    }
+    if items.is_empty() { return true }
+    if store.sites.len() >= 32 { return false }
+    store.sites.push(Bucket { origin: origin.clone(), items: items.clone() })
+    true
+}
+
+fn storage_for(local: Store, tab: Store, origin: str) -> clox_engine.WebStorage {
+    clox_engine.WebStorage { local: local.items(origin), session: tab.items(origin) }
+}
+
+// The profile is selected by the browser, never by a renderer-supplied path.
+// The lock is held for the window lifetime. Another process gets isolated
+// volatile data instead of racing an outstanding profile update.
+fn profile_root() -> str needs { std.sys.Env } {
+    if std.path.host_flavor() is .Windows {
+        let dir = std.sys.Env.var("LOCALAPPDATA") ?? return ""
+        if std.path.parse_win_prefix(dir).kind is .DriveAbs { return dir }
+        return ""
+    }
+    let root = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if root.is_empty() {
+        let user = std.sys.Env.var("HOME") ?? return ""
+        root = std.path.join(user, ".local/share")
+    }
+    if !root.starts_with("/") { return "" }
+    root
+}
+
+fn Browser.attach_profile(mut b: Browser, root: str) -> std.os.Fd needs { std.sys.Fs }
+        fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let dir = std.path.join(root, "clox-browser")
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448)? }
+    let fd = std.sys.Fs.open(std.path.join(dir, "storage.lock"), .ReadWriteCreateNoFollow)?
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        error => {
+            std.sys.Fs.close(move fd)?
+            fail error
+        },
+    }
+    let path = std.path.join(dir, "storage.json")
+    if std.sys.Fs.exists(path) ?? true {
+        let data = read_store(path)
+        let .Some(store) = move data else {
+            std.sys.Fs.close(move fd)?
+            fail std.sys.IoError { kind: .Invalid, path }
+        }
+        b.storage = move store
+    }
+    let sites = read_awake_sites(std.path.join(dir, "awake.json"))
+    if sites is .Some(origins) {
+        b.awake_sites = move origins
+    } else {
+        b.saver.site_rules_valid = false
+    }
+    b.profile = move path
+    fd
+}
+
+fn Browser.profile_file(b: Browser, name: str) -> Option<str> {
+    if b.private_mode || b.profile.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let directory = std.path.parent_in(flavor, b.profile) ?? return .None
+    .Some(std.path.join_in(flavor, directory, name))
+}
+
+fn read_store(path: str) -> Option<Store> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4_194_304) ?? return .None
+    let json = bytes.into_str() ?? return .None
+    let store = std.json.decode<Store>(json) ?? return .None
+    if store.sites.len() > 32 { return .None }
+    let origins: Set<str> = Set.new()
+    for site in store.sites {
+        let origin = clox_net.origin(site.origin) ?? return .None
+        if origin != site.origin || !origins.insert(origin) || !clox_engine.valid_items(site.items) {
+            return .None
+        }
+    }
+    .Some(move store)
+}
+
+priv fn Browser.save_storage(b: Browser) -> bool needs { std.sys.Fs } {
+    if b.profile.is_empty() { return true }
+    let json = std.json.encode(b.storage)
+    json.len() <= 4_194_304 && (try std.sys.write_text(b.profile, json)) is .Ok(_)
+}
+
+fn Browser.publish_storage(mut b: Browser, index: u64, origin: str,
+                           before: clox_engine.WebStorage, after: clox_engine.WebStorage)
+        needs { std.sys.Fs } {
+    if before == after { return }
+    // A callback in a second tab can run while a page is loading. Never
+    // replace a newer value with the stale snapshot from a background load.
+    if before.local != after.local {
+        if b.storage.items(origin) != before.local || !b.storage.set(origin, after.local) || !b.save_storage() {
+            b.notice = "Could not save this site's storage."
+        }
+    }
+    if before.session != after.session && (b.tabs[index].session.items(origin) != before.session ||
+            !b.tabs[index].session.set(origin, after.session)) {
+        b.notice = "Could not save this tab's session data."
+    }
+}
+
+fn Browser.clear_site_data(mut b: Browser) needs { std.sys.Fs } {
+    b.cookies = clox_net.Session {}
+    b.storage = Store {}
+    for i in 0..b.tabs.len() {
+        b.tabs[i].session = Store {}
+        b.tabs[i].pending = .None
+    }
+    b.notice = if b.save_storage() { "Cookies and website storage cleared." }
+               else { "Cleared in memory. Could not clear saved storage." }
+}

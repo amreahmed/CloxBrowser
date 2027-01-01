@@ -1,0 +1,463 @@
+namespace clox_engine
+
+/// Pixel coverage and bearing relative to the line's top and pen position.
+pub struct Mask {
+    pub left: i64 = 0,
+    pub top: i64 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub alpha: Vec<u8> = [],
+}
+
+priv struct FontFile {
+    family: Family,
+    name: str,
+    generic: bool,
+    bold: bool,
+    store: text.font.Store,
+    id: text.font.FaceId,
+    metrics: text.font.Face.Metrics,
+    ascii: [u16; 128],
+    glyphs: [text.font.GlyphId; 128],
+    pairs: AsciiPairs,
+}
+
+// Most horizontal kern tables have only a handful of printable ASCII
+// left-hand glyphs. Store a row only for these, shared across all CSS sizes.
+priv struct AsciiPairs {
+    rows: [u16; 128] = [0u16; 128],
+    values: Vec<i16> = [],
+    direct: bool = false,
+}
+
+priv fn ascii_pairs(font: text.font.Face, glyphs: [text.font.GlyphId; 128]) -> AsciiPairs {
+    let tag = text.font.Tag.from_u32(0x6b65726e) // 'kern'
+    let .Some(data) = font.table_bytes(tag) else { return AsciiPairs {} }
+    // A single horizontal format-zero subtable. Delegate other formats and
+    // overlapping subtables to the package's validated lookup on demand.
+    if data.len < 18 || std.bytes.load_u32_be(data, 0) != 1 ||
+            std.bytes.load_u16_be(data, 4) != 0 || std.bytes.load_u16_be(data, 8) != 1 {
+        return AsciiPairs { direct: true }
+    }
+    let count = std.bytes.load_u16_be(data, 10).to_u64()
+    if 18 + count * 6 > data.len { return AsciiPairs { direct: true } }
+    let ascii = [0u8; 256]
+    for code in 32..127 {
+        let glyph = glyphs[code].to_u32().to_u64()
+        if glyph >= 256 { return AsciiPairs { direct: true } }
+        if glyph > 0 { ascii[glyph] = code.to_u8() }
+    }
+    let pairs = AsciiPairs {}
+    for i in 0..count {
+        let at = 18 + 6 * i
+        let l = std.bytes.load_u16_be(data, at).to_u64()
+        let r = std.bytes.load_u16_be(data, at + 2).to_u64()
+        if l >= 256 || r >= 256 || ascii[l] == 0 || ascii[r] == 0 { continue }
+        let left = ascii[l].to_u64()
+        let right = ascii[r].to_u64()
+        let units = font.kern_advance(glyphs[left], glyphs[right])
+        if units == 0 { continue }
+        if pairs.rows[left] == 0 {
+            pairs.rows[left] = (pairs.values.len() + 1).to_u16()
+            for _ in 0..128 { pairs.values.push(0) }
+        }
+        pairs.values[pairs.rows[left].to_u64() - 1 + right] = units
+    }
+    pairs
+}
+
+@derive(Copy, Eq, Hash)
+priv struct StackKey {
+    stack: u64,
+    bold: bool,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MaskKey {
+    face: Typeface,
+    code: u32,
+}
+
+priv const MAX_MASK_BYTES: u64 = 2 * 1024 * 1024
+priv const MAX_MASKS: u64 = 2048
+priv const MAX_FACE_SIZE: u16 = 512
+
+pub struct Fonts {
+    priv files: Vec<FontFile>,
+    priv stacks: Map<StackKey, u64>,
+    priv named_bytes: u64 = 0,
+    priv masks: Map<MaskKey, Mask>,
+    priv empty: Mask = Mask {},
+    priv mask_bytes: u64,
+    priv scratch: text.font.Scratch,
+}
+
+pub fn Fonts.new() -> Fonts {
+    Fonts { files: [], stacks: Map.new(), masks: Map.new(), mask_bytes: 0, scratch: text.font.Scratch.new() }
+}
+
+pub fn Fonts.is_empty(fonts: Fonts) -> bool {
+    fonts.files.is_empty()
+}
+
+pub fn Fonts.file_count(fonts: Fonts) -> u64 {
+    fonts.files.len()
+}
+
+pub fn Fonts.family_name(fonts: Fonts, face: Typeface) -> view str from { fonts } {
+    if fonts.is_empty() { return "" }
+    fonts.files[fonts.primary(face)].name
+}
+
+pub fn Fonts.has(fonts: Fonts, family: Family, bold: bool) -> bool {
+    for file in fonts.files {
+        if file.generic && file.family == family && file.bold == bold { return true }
+    }
+    false
+}
+
+pub fn Fonts.insert(mut fonts: Fonts, family: Family, bold: bool, move data: Vec<u8>) -> bool {
+    if fonts.has(family, bold) { return false }
+    fonts.insert_named("", family, bold, move data)
+}
+
+/// Empty names are reserved for the host's default serif, sans and mono faces.
+/// Verify the family recorded in the font, even when the filename matches.
+pub fn Fonts.insert_named(mut fonts: Fonts, expected: str, family: Family, bold: bool,
+                          move data: Vec<u8>) -> bool {
+    let generic = expected.is_empty()
+    let bytes = data.len()
+    if !generic && (fonts.files.len() >= 24 || fonts.named_bytes + bytes > 24 * 1024 * 1024) { return false }
+    let store = text.font.Store.new()
+    let .Ok(id) = try store.insert(move data) else { return false }
+    let .Some(font) = store.face(id) else { return false }
+    if font.outline_format() != .TrueType { return false }
+    let name = font.family_name() ?? ""
+    if !generic {
+        if !std.text.eq_ignore_ascii_case(name, expected) { return false }
+        let weight = std.text.ascii_lower_str(font.subfamily_name() ?? "")
+        if weight.contains("italic") || weight.contains("oblique") || weight.contains("bold") != bold {
+            return false
+        }
+        fonts.named_bytes += bytes
+    }
+    let metrics = font.metrics()
+    // Cache design units, so measuring familiar text needs no glyph parsing at any size.
+    let ascii = [0u16; 128]
+    let glyphs = [text.font.GlyphId.NOTDEF; 128]
+    for code in 0..128 {
+        if font.glyph_id(code.to_u32()) is .Some(glyph) {
+            ascii[code] = font.advance_width(glyph)
+            glyphs[code] = glyph
+        }
+    }
+    let pairs = ascii_pairs(font, glyphs)
+    fonts.files.push(FontFile { family, name, generic, bold, store: move store, id, metrics, ascii, glyphs, pairs })
+    // Cached fallback masks may now have an exact match.
+    fonts.masks.clear()
+    fonts.mask_bytes = 0
+    true
+}
+
+pub fn Fonts.resolved(fonts: Fonts, face: Typeface) -> bool {
+    fonts.stacks.contains(StackKey { stack: face.stack, bold: face.bold })
+}
+
+/// Bind a CSS stack to a shared font file once. An empty name selects a
+/// generic family from the end of the author's fallback list.
+pub fn Fonts.bind(mut fonts: Fonts, face: Typeface, name: str, family: Family, bold: bool) -> bool {
+    for i in 0..fonts.files.len() {
+        let file = fonts.files[i]
+        if file.bold != bold { continue }
+        if name.is_empty() {
+            if !file.generic || file.family != family { continue }
+        } else if !std.text.eq_ignore_ascii_case(file.name, name) {
+            continue
+        }
+        if fonts.stacks.len() >= 4096 { return false }
+        fonts.stacks.insert(StackKey { stack: face.stack, bold: face.bold }, i)
+        return true
+    }
+    false
+}
+
+priv fn Fonts.primary(fonts: Fonts, face: Typeface) -> u64 {
+    if face.stack != 0 {
+        let key = StackKey { stack: face.stack, bold: face.bold }
+        if fonts.stacks.get_view(key) is .Some(index) { return index }
+    }
+    let best = 0u64
+    let best_score = 0u64
+    for i in 0..fonts.files.len() {
+        let file = fonts.files[i]
+        if !file.generic { continue }
+        if file.family == face.family && file.bold == face.bold { return i }
+        // Prefer a matching family, then another proportional face of the requested weight.
+        let score = if file.family == face.family { 4u64 } else if file.family != .Mono { 2u64 } else { 0u64 }
+        if file.bold == face.bold { score += 1 }
+        if score > best_score {
+            best_score = score
+            best = i
+        }
+    }
+    best
+}
+
+priv fn FontFile.lookup(file: FontFile, code: u32) -> Option<text.font.GlyphId> {
+    if code < 128 {
+        let glyph = file.glyphs[code.to_u64()]
+        if glyph != text.font.GlyphId.NOTDEF { return .Some(glyph) }
+        return .None
+    }
+    let .Some(font) = file.store.face(file.id) else { return .None }
+    font.glyph_id(code)
+}
+
+pub fn Fonts.covers(fonts: Fonts, face: Typeface, code: u32) -> bool {
+    !fonts.is_empty() && fonts.files[fonts.primary(face)].lookup(code) is .Some(_)
+}
+
+pub fn Fonts.has_glyph(fonts: Fonts, code: u32) -> bool {
+    for file in fonts.files {
+        if file.lookup(code) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Signed adjustment in 1/64 px. Never kern between unrelated font files.
+pub fn Fonts.kerning(fonts: Fonts, face: Typeface, left: u32, right: u32) -> i64 {
+    if fonts.is_empty() || face.size > MAX_FACE_SIZE { return 0 }
+    let file = fonts.files[fonts.primary(face)]
+    file.kerning(face, left, right)
+}
+
+priv fn FontFile.kerning(file: FontFile, face: Typeface, left: u32, right: u32) -> i64 {
+    let units = 0i64
+    if !file.pairs.direct && left < 128 && right < 128 {
+        let row = file.pairs.rows[left.to_u64()]
+        if row == 0 { return 0 }
+        units = file.pairs.values[row.to_u64() - 1 + right.to_u64()].to_i64()
+    } else {
+        units = file.kern_units(left, right)
+    }
+    if units == 0 { return 0 }
+    let em = file.metrics.units_per_em.to_i64()
+    let advance = (units.abs() * face.size.to_i64() * 64 + em / 2) / em
+    if units < 0 { -advance } else { advance }
+}
+
+priv fn FontFile.kern_units(file: FontFile, left: u32, right: u32) -> i64 {
+    let .Some(l) = file.lookup(left) else { return 0 }
+    let .Some(r) = file.lookup(right) else { return 0 }
+    let .Some(font) = file.store.face(file.id) else { return 0 }
+    font.kern_advance(l, r).to_i64()
+}
+
+fn Fonts.ascii_advance(fonts: Fonts, face: Typeface, code: u8, next: u8) -> u64 {
+    let file = fonts.files[fonts.primary(face)]
+    let units = file.ascii[code.to_u64()].to_u64()
+    if units == 0 { return fonts.advance(face, code.to_u32()) }
+    let em = file.metrics.units_per_em.to_u64()
+    let width = (units * face.size.to_u64() * 64 + em / 2) / em
+    if next == 0 || face.family == .Mono { return width }
+    let kern = file.kerning(face, code.to_u32(), next.to_u32())
+    std.num.max(0i64, width.to_i64() + kern).to_u64()
+}
+
+priv fn Fonts.lookup(fonts: Fonts, primary: u64, code: u32) -> (u64, text.font.GlyphId) {
+    if fonts.files[primary].lookup(code) is .Some(glyph) { return (primary, glyph) }
+    for i in 0..fonts.files.len() {
+        if i != primary {
+            if fonts.files[i].lookup(code) is .Some(glyph) { return (i, glyph) }
+        }
+    }
+    (primary, text.font.GlyphId.NOTDEF)
+}
+
+/// Fixed-point advances keep rounding error below 1/128 pixel per character.
+pub fn Fonts.advance(fonts: Fonts, face: Typeface, code: u32) -> u64 {
+    if fonts.is_empty() || face.size > MAX_FACE_SIZE { return 0 }
+    let primary = fonts.primary(face)
+    let slot = primary
+    let units = 0u16
+    if code < 128 { units = fonts.files[primary].ascii[code.to_u64()] }
+    if units == 0 {
+        let (index, glyph) = fonts.lookup(primary, code)
+        slot = index
+        let file = fonts.files[slot]
+        let .Some(font) = file.store.face(file.id) else { return 0 }
+        units = font.advance_width(glyph)
+    }
+    let em = fonts.files[slot].metrics.units_per_em.to_u64()
+    (units.to_u64() * face.size.to_u64() * 64 + em / 2) / em
+}
+
+pub fn Fonts.line_height(fonts: Fonts, face: Typeface) -> u64 {
+    if fonts.is_empty() || face.size > MAX_FACE_SIZE { return face.size.to_u64() }
+    let m = fonts.files[fonts.primary(face)].metrics
+    let height = m.ascent - m.descent + m.line_gap
+    let em = m.units_per_em.to_u64()
+    if height <= 0 { return face.size.to_u64() }
+    let size = face.size.to_u64()
+    std.num.max(size, (height.to_u64() * size + em / 2) / em)
+}
+
+pub fn Fonts.mask(mut fonts: Fonts, face: Typeface, code: u32) -> view Mask from { fonts } {
+    if fonts.is_empty() || face.size == 0 || face.size > MAX_FACE_SIZE { return fonts.empty }
+    let key = MaskKey { face, code }
+    if fonts.masks.get_view(key) is .Some(mask) { return mask }
+    let slot = fonts.primary(face)
+    let (index, glyph) = fonts.lookup(slot, code)
+    let file = fonts.files[index]
+    let .Some(font) = file.store.face(file.id) else { return fonts.empty }
+    // Use the primary face's baseline even when a fallback supplies this glyph.
+    let m = fonts.files[slot].metrics
+    let middle = (m.ascent + m.descent).to_f32() * face.size.to_f32() / m.units_per_em.to_f32()
+    let baseline = std.f32.round((fonts.line_height(face).to_f32() + middle) * 0.5)
+    let mask = rasterize(font, glyph, face.size.to_u64(), baseline, mut fonts.scratch) ?? Mask {}
+    if fonts.masks.len() >= MAX_MASKS || fonts.mask_bytes + mask.alpha.len() > MAX_MASK_BYTES {
+        fonts.masks.clear()
+        fonts.mask_bytes = 0
+    }
+    fonts.mask_bytes += mask.alpha.len()
+    fonts.masks.insert(key, move mask)
+    if fonts.masks.get_view(key) is .Some(found) { return found }
+    fonts.empty
+}
+
+@derive(Copy)
+priv struct Pen {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+priv struct Outline {
+    scale: f32,
+    left: f32,
+    top: f32,
+    width: u64,
+    height: u64,
+    deltas: Vec<f32>,
+    start: Pen = Pen {},
+    pen: Pen = Pen {},
+}
+
+priv fn Outline.point(out: Outline, x: f32, y: f32) -> Pen {
+    Pen {
+        x: std.f32.clamp(x * out.scale - out.left, 0.0, out.width.to_f32()),
+        y: std.f32.clamp(-y * out.scale - out.top, 0.0, out.height.to_f32()),
+    }
+}
+
+/// A directed edge contributes signed area to the right of the edge. Record
+/// differences between neighboring columns, then integrate once per scanline.
+priv fn Outline.row(mut out: Outline, y: u64, x0: f32, x1: f32, dy: f32) {
+    let left = std.f32.min(x0, x1)
+    let right = std.f32.max(x0, x1)
+    let start = std.f32.floor(left).to_u64()
+    let end = std.f32.floor(right).to_u64()
+    let offset = y * (out.width + 2)
+    for col in start..=end {
+        let x = col.to_f32()
+        let lo = std.f32.max(x, left)
+        let hi = std.f32.min(x + 1.0, right)
+        let weight = if start == end { dy } else { dy * (hi - lo) / (right - left) }
+        let fraction = (lo + hi) * 0.5 - x
+        out.deltas[offset + col] += weight * (1.0 - fraction)
+        out.deltas[offset + col + 1] += weight * fraction
+    }
+}
+
+priv fn Outline.line(mut out: Outline, p: Pen) {
+    let previous = out.pen
+    out.pen = p
+    if p.y == previous.y { return }
+    let up = previous.y > p.y
+    let top = if up { p } else { previous }
+    let bottom = if up { previous } else { p }
+    let slope = (bottom.x - top.x) / (bottom.y - top.y)
+    let left = top.x
+    for y in std.f32.floor(top.y).to_u64()..std.f32.ceil(bottom.y).to_u64() {
+        let y0 = std.f32.max(top.y, y.to_f32())
+        let y1 = std.f32.min(bottom.y, y.to_f32() + 1.0)
+        let right = if y1 == bottom.y {
+            bottom.x
+        } else {
+            std.f32.clamp(top.x + (y1 - top.y) * slope, 0.0, out.width.to_f32())
+        }
+        out.row(y, left, right, if up { y0 - y1 } else { y1 - y0 })
+        left = right
+    }
+}
+
+priv fn midpoint(a: Pen, b: Pen) -> Pen {
+    Pen { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+}
+
+/// Subdivide until the midpoint of the curve deviates from the chord by at
+/// most 1/16 pixel on each axis. All control points lie in the bounded mask.
+priv fn Outline.quad(mut out: Outline, control: Pen, end: Pen) {
+    let middle = midpoint(out.pen, end)
+    if std.f32.abs(control.x - middle.x) <= 0.125 && std.f32.abs(control.y - middle.y) <= 0.125 {
+        out.line(end)
+        return
+    }
+    let a = midpoint(out.pen, control)
+    let b = midpoint(control, end)
+    out.quad(a, midpoint(a, b))
+    out.quad(b, end)
+}
+
+impl text.font.OutlineSink for Outline {
+    fn move_to(mut out: Outline, x: f32, y: f32) {
+        out.start = out.point(x, y)
+        out.pen = out.start
+    }
+
+    fn line_to(mut out: Outline, x: f32, y: f32) {
+        out.line(out.point(x, y))
+    }
+
+    fn quad_to(mut out: Outline, cx: f32, cy: f32, x: f32, y: f32) {
+        out.quad(out.point(cx, cy), out.point(x, y))
+    }
+
+    // TrueType glyf outlines contain only line and quadratic segments.
+    fn cubic_to(mut _out: Outline, _ax: f32, _ay: f32, _bx: f32, _by: f32, _x: f32, _y: f32) {}
+
+    fn close(mut out: Outline) {
+        out.line(out.start)
+    }
+}
+
+priv fn rasterize(font: text.font.Face, glyph: text.font.GlyphId, size: u64, baseline: f32,
+                  mut scratch: text.font.Scratch) -> Mask fails { text.font.Error } {
+    let .Some(bounds) = font.glyph_bounds(glyph)? else { return Mask {} }
+    let scale = size.to_f32() / font.metrics().units_per_em.to_f32()
+    let left = std.f32.floor(bounds.x_min.to_f32() * scale)
+    let top = std.f32.floor(-bounds.y_max.to_f32() * scale)
+    let width = (std.f32.ceil(bounds.x_max.to_f32() * scale) - left).to_u64()
+    let height = (std.f32.ceil(-bounds.y_min.to_f32() * scale) - top).to_u64()
+    if width == 0 || height == 0 || width > 1024 || height > 1024 { return Mask {} }
+    let out = Outline {
+        scale, left, top, width, height, deltas: Vec.filled((width + 2) * height, 0.0f32),
+    }
+    font.outline_into(glyph, mut scratch, mut out)?
+    let alpha = coverage(out)
+    Mask { left: left.to_i64(), top: (baseline + top).to_i64(), width, height, alpha }
+}
+
+priv fn coverage(out: Outline) -> Vec<u8> {
+    let width = out.width
+    let height = out.height
+    let alpha = Vec.with_capacity<u8>(width * height)
+    for row in 0..height {
+        let area = 0.0f32
+        for col in 0..width {
+            area += out.deltas[row * (width + 2) + col]
+            let coverage = std.f32.min(1.0, std.f32.abs(area))
+            alpha.push((coverage * 255.0 + 0.5).to_u8())
+        }
+    }
+    alpha
+}

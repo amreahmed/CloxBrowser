@@ -1,0 +1,155 @@
+namespace clox_render
+
+test "installed TrueType family names follow authored order and reuse loaded faces" {
+    provide { std.sys.Host } {
+        let family = if std.path.host_flavor() is .Windows { "Segoe UI" } else { "Liberation Mono" }
+        let source = "<style>div { font-family: 'Missing, Inc', '$family', serif }</style><div>Exact</div>"
+        let doc = clox_engine.parse(source)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        assert fonts.family_name(styles[2].face) == family
+        let files = fonts.file_count()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        assert fonts.file_count() == files
+    }
+}
+
+test "kerning affects line breaks and partial ligature selections keep source positions" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse("<div style='font-size:48px;font-family:sans-serif'>AV<br>fi</div>")?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let face = styles[1].face
+        let kern = fonts.kerning(face, 'A', 'V')
+        assert kern < 0
+        let both = fonts.advance(face, 'A') + fonts.advance(face, 'V')
+        let width = (both - kern.abs().to_u64() + 63) / 64
+        let page = clox_engine.layout_page(doc, styles, fonts, width, 160, 0)?
+        assert page.items.len() == 3
+        let .Letter(v) = page.items[1] else { assert false; return }
+        assert v.y == 0 && v.x == (fonts.advance(face, 'A') - kern.abs().to_u64() + 32) / 64
+        let .Letter(fi) = page.items[2] else { assert false; return }
+        assert fi.code == 0xfb01 && fi.offset == 0 && fi.end_offset() == 2
+        let middle = fi.caret_x(1)
+        assert fi.hit_offset(middle) == 1
+        let selection = clox_engine.Selection { anchor: fi.position() + 1, focus: fi.position() + 2 }
+        for scale in [1.0f32, 1.25f32, 1.5f32, 2.0f32] {
+            let canvas = clox_engine.Canvas.scaled(width, 160, scale)?
+            canvas.page(page.items, mut fonts, 0, 0, selection)?
+            let row = canvas.pixel(fi.y) * canvas.width
+            assert std.bytes.load_u32_be(canvas.pixels, row * 4) == 0xffffffff
+            assert std.bytes.load_u32_be(canvas.pixels, (row + canvas.pixel(middle)) * 4) == 0x3459caff
+        }
+    }
+}
+
+test "Arabic joins across a word while Latin and numeric runs stay left to right" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.read_web("<html dir=rtl><body><div>سلام · ABC 123</div></body></html>")?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_page(doc, styles, fonts, 320, 80, 0)?
+        assert page.items.len() == 13
+        let expected = [65u32, 66, 67, 32, 49, 50, 51, 32, 0xb7, 32, 0xfee1, 0xfefc, 0xfeb3]
+        for i in 0..page.items.len() {
+            let .Letter(letter) = page.items[i] else { assert false; return }
+            assert letter.code == expected[i]
+            if i < 7 { assert !letter.rtl }
+            if i >= 8 { assert letter.rtl && letter.width > 0 }
+            if i == 11 {
+                assert letter.offset == 2 && letter.end_offset() == 6
+                assert letter.hit_offset(letter.x) == 6
+                assert letter.hit_offset(letter.caret_x(4)) == 4
+                assert letter.hit_offset(letter.x + letter.width.to_u64()) == 2
+            }
+            if i == 12 { assert letter.x + letter.width.to_u64() == 320 - styles[1].margin }
+        }
+    }
+}
+
+test "system text uses proportional advances and accumulates fractional widths" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse("<div style='font-family:sans-serif'>WiiiiiiiiW</div>")?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        assert fonts.has(.Sans, false)
+        let face = clox_engine.Typeface { family: .Sans, size: 16 }
+        let narrow = fonts.advance(face, 'i')
+        let wide = fonts.advance(face, 'W')
+        assert narrow > 0 && wide > narrow
+        let page = clox_engine.layout_page(doc, styles, fonts, 128, 48, 0)?
+        assert page.items.len() == 10
+        let letters = 0u64
+        for item in page.items {
+            if item is .Letter(letter) {
+                assert letter.face == face && letter.y == 0
+                if letters > 0 {
+                    assert letter.x == (wide + (letters - 1) * narrow + 32) / 64
+                }
+                letters += 1
+            }
+        }
+        assert letters == 10
+    }
+}
+
+test "normal text has grayscale edges and doubling CSS size quadruples ink coverage" {
+    provide { std.sys.Host } {
+        // Compare coverage rather than a pixel snapshot across different system faces.
+        let normal = 0u64
+        for size in [16u64, 32u64] {
+            let source = "<div style='font-family:sans-serif;font-size:${size}px'>Wave</div>"
+            let frame = render(source, 128, 64)?
+            let shades = [false; 256]
+            let grays = 0u64
+            let ink = 0u64
+            for i in 0..128 * 64 {
+                let at = 4 * i
+                let gray = frame.pixels[at]
+                assert frame.pixels[at + 1] == gray && frame.pixels[at + 2] == gray
+                assert frame.pixels[at + 3] == 255
+                ink += 255 - gray.to_u64()
+                if gray > 0 && gray < 255 && !shades[gray.to_u64()] {
+                    shades[gray.to_u64()] = true
+                    grays += 1
+                }
+            }
+            assert grays >= 8
+            if size == 16 {
+                normal = ink
+            } else {
+                assert ink > 3 * normal && ink < 5 * normal
+            }
+        }
+    }
+}
+
+test "scrolling clips two partial lines and the background below the toolbar" {
+    provide { std.sys.Host } {
+        let source = "<div style='font-family:sans-serif;background:#fc8'>A<br>B<br>C<br>D</div>"
+        let doc = clox_engine.parse(source)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let line = fonts.line_height(clox_engine.Typeface { family: .Sans })
+        let scroll = line + line / 2
+        let full = render(source, 64, 4 * line)?
+        let page = clox_engine.layout_page(doc, styles, fonts, 64, line, scroll)?
+        assert page.content_height == 4 * line && page.content_height == full.metrics.content_height
+        assert page.items.len() == 3
+        let toolbar = 7u64
+        let canvas = clox_engine.Canvas.new(64, toolbar + line)?
+        canvas.rect(0, 0, 64, toolbar, 0x123456ff)?
+        canvas.page(page.items, mut fonts, toolbar, scroll, clox_engine.Selection {})?
+        for i in 0..64 * toolbar {
+            assert std.bytes.load_u32_be(canvas.pixels, i * 4) == 0x123456ff
+        }
+        for i in 0..64 * line * 4 {
+            assert canvas.pixels[toolbar * 64 * 4 + i] == full.pixels[scroll * 64 * 4 + i]
+        }
+    }
+}

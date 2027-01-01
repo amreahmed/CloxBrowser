@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ferry (17)</title>
+  <style>
+    body { margin: 0; background: #f6f4ec; color: #142c36; font-size: 19px }
+    header { padding: 28px; background: #142c36; color: #beefb3 }
+    .series { font-family: sans-serif; font-size: 14px }
+    h1 { margin: 0; font-size: 40px; color: #faf9ed }
+    #horizon { height: 5px; background: #f66a44 }
+    main { padding: 28px }
+    #count { margin: 0; color: #185854; font-size: 34px }
+    #status { margin: 0; color: #384e55 }
+    #label { margin: 0; font-family: sans-serif; font-size: 15px; font-weight: bold }
+    #gap { height: 24px }
+    input { width: 300px; padding: 11px; font-size: 18px }
+    button { width: 182px; padding: 11px; background: #185854 }
+    #reset { background: #d9eadc; color: #185854 }
+    footer { padding: 22px; background: #d9eadc; font-family: sans-serif; font-size: 15px }
+    a { color: #185854 }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="series">CLOX / FIELD NOTES</div>
+    <h1>Ferry manifest</h1>
+  </header>
+  <div id="horizon"></div>
+  <main>
+    <h2 id="count">17 passengers aboard</h2>
+    <p id="status">Nadia is next in line.</p>
+    <div id="gap"></div>
+    <p id="label">Passenger name</p>
+    <input type="text" id="name" value="Nadia" aria-labelledby="label">
+    <button id="board" type="button">Board passenger</button>
+    <button id="reset" type="button">Reset</button>
+  </main>
+  <footer><a href="crossing.html">Read Evening crossing</a></footer>
+  <script>
+    let count = 17;
+    document.getElementById("name").addEventListener("input", () => {
+      document.getElementById("status").textContent = document.getElementById("name").value + " is next in line.";
+    });
+    document.getElementById("board").addEventListener("click", () => {
+      count = count + 1;
+      document.getElementById("count").textContent = count + " passengers aboard";
+      document.getElementById("status").textContent = document.getElementById("name").value + " boarded.";
+      document.title = "Ferry (" + count + ")";
+    });
+    document.getElementById("reset").addEventListener("click", () => {
+      count = 17;
+      document.getElementById("name").value = "Nadia";
+      document.getElementById("count").textContent = "17 passengers aboard";
+      document.getElementById("status").textContent = "Nadia is next in line.";
+      document.title = "Ferry (17)";
+    });
+  </script>
+</body>
+</html>

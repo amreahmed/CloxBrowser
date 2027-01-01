@@ -1,0 +1,263 @@
+namespace clox_engine
+
+test "local script elements share bindings and apply in order after parsing" {
+    let doc = parse_local(r#"<script>const n = 2 + 3 // done</SCRIPT>
+<script TYPE='text/javascript'>document.getElementById('msg').textContent = n + ' new'</script>
+<p id=msg></p><p id=empty></p>
+<script type='application/javascript'>
+    document.title = document.getElementById('msg').textContent;
+    document.getElementById('empty').textContent = 'temporary';
+    document.getElementById('empty').textContent = '';
+</script>"#)?
+    assert doc.title == "5 new"
+    assert doc.nodes.len() == 4 && doc.nodes[2].text == doc.title
+    assert !layout(doc, compute_page_styles(doc)?, 320, 200)?.items.is_empty()
+}
+
+test "only the local page parser evaluates scripts" {
+    let html = r#"<title>Original</title><p id=p>static</p><script>
+    document.title='new'; document.getElementById('p').textContent='dynamic'</script>"#
+    let local = parse_local(html)?
+    let web = read_web(html)?
+    assert local.title == "new" && local.nodes[2].text == "dynamic"
+    assert web.title == "Original" && web.nodes[3].text == "static"
+    assert (try parse(html)) is .Err(.UnsupportedHtml)
+}
+
+test "local scripts reject external sources, modules and incomplete code" {
+    for html in [
+        "<script src='a.js'></script>", "<script type='text/javascript' src=x></script>",
+        "<script type=module></script>", "<script>alert('x')</script>",
+        "<script>/*</script><script>*/ document.title = 'oops'</script>",
+    ] {
+        assert (try parse_local(html)) is .Err(.UnsupportedScript)
+    }
+    assert (try parse_local("<script>document.title='oops'")) is .Err(.InvalidHtml)
+}
+
+test "inline scripts share document source and statement limits" {
+    let block = "<script>"
+    block.push(" ".repeat(8193))
+    block.push("</script>")
+    assert (try parse_local(block.repeat(2))) is .Err(.Limit)
+    assert (try parse_local("<script>document.title=0;</script>".repeat(257))) is .Err(.Limit)
+}
+
+test "local script adds integers and concatenates strings from left to right" {
+    let doc = parse("<title>Plan</title><h1 id=heading>Draft</h1>")?
+    run_script(mut doc, r#"
+        // Reuse a binding and read the previous title.
+        const unit = " pages";
+        let n = 3 + -1;
+        n = n + 10;
+        document.title = document.title + ': ' + n + unit;
+        document.getElementById("heading").textContent = 2 + 3 + ' / ' + 4 + 1;
+    "#)?
+    assert doc.title == "Plan: 12 pages"
+    assert doc.nodes[2].text == "5 / 41"
+    assert doc.nodes.len() == 3
+}
+
+test "DOM text writes are plain text and subsequent statements see them" {
+    let doc = parse("<p id=p>café</p><p id=p>other</p>")?
+    run_script(mut doc, r#"
+        const value = document /* test */ . getElementById ('p') . textContent;
+        document.getElementById("p").textContent = value + ' \"a\" <br>\t\n 🌐';
+        document.title = document.getElementById('p').textContent
+    "#)?
+    assert doc.nodes.len() == 5 && doc.nodes[4].text == "other"
+    assert doc.nodes[2].text == "café \"a\" <br>\t\n 🌐"
+    assert doc.title == doc.nodes[2].text
+}
+
+test "empty target insertion preserves document order and parent indices" {
+    let doc = parse("<main><p id=a></p><div><h1 id=b></h1><p id=c>old</p></div></main>")?
+    run_script(mut doc, r#"
+        document.getElementById('a').textContent = 6;
+        document.getElementById('b').textContent = 3;
+        document.getElementById('c').textContent = document.getElementById('a').textContent + 5;
+        document.getElementById('a').textContent = 'new';
+    "#)?
+    assert doc.nodes.len() == 9
+    assert doc.nodes[3].parent == 2 && doc.nodes[3].text == "new"
+    assert doc.nodes[4].parent == 1
+    assert doc.nodes[5].parent == 4 && doc.nodes[6].parent == 5 && doc.nodes[6].text == "3"
+    assert doc.nodes[7].parent == 4 && doc.nodes[8].parent == 7 && doc.nodes[8].text == "65"
+    assert layout(doc, compute_styles(doc)?, 320, 200)?.items.len() == 6
+}
+
+test "unsupported scripts fail without partial DOM mutations" {
+    let doc = parse("<title>Original</title><div id=d><p id=p>Original</p></div>")?
+    for invalid in [
+        "const a=1; a=2;", "let a=1; const a=2;", "let 1x = 2", "a += 1", "let s=unknown;",
+        "let document=1;", "const true=0;", "let switch='no';",
+        "document.title = 2.5.2;", "document.title = 012;", "document.title = 'unterminated",
+        "document.title = 'line\nbreak';", "document.title='bad\\q';", "/* unclosed",
+        "document.title = 'ok' trailing;", "fetch('https://example.org')",
+        "document.getElementById('p').innerHTML = 'a'", "document.getElementById('d').appendChild(document.getElementById('d'));",
+        "document.getElementById('absent').textContent='x';", "document.title=1 + ;",
+    ] {
+        let program = "document.title='change'; document.getElementById('p').textContent='change';"
+        program.push(invalid)
+        assert (try run_script(mut doc, program)) is .Err(.UnsupportedScript)
+        assert doc.title == "Original" && doc.nodes[3].text == "Original"
+    }
+}
+
+test "script work and insertion limits protect a full DOM" {
+    let html = "<title>Safe</title><p id=a></p>"
+    html.push("<br>".repeat(32766))
+    let doc = parse(html)?
+    let program = "document.title='edit'; document.getElementById('a').textContent='X';"
+    assert (try run_script(mut doc, program)) is .Err(.Limit)
+    let reads = "document.title=document.getElementById('a').textContent;".repeat(33)
+    assert (try run_script(mut doc, reads)) is .Err(.Limit)
+    assert doc.nodes.len() == 32768 && doc.title == "Safe"
+}
+
+test "script source, work, numeric range and string expansion are bounded" {
+    let doc = parse("<title>Safe</title>")?
+    let terms = "document.title="
+    terms.push("1+".repeat(128))
+    terms.push("1;")
+    let doubling = "let t='A';"
+    doubling.push("t=t+t;".repeat(20))
+    let bindings = ""
+    for i in 0..65 { bindings.push("let a$i = 0;") }
+    for invalid in [
+        " ".repeat(16385), "document.title=0;".repeat(257), "let x = 9007199254740991 + 1;",
+        "let x = -9007199254740992;", "let x=999999999999999999999999999;", terms, doubling, bindings,
+        "while (true) {}", "for (;;) {}", "let x = 9007199254740991 * 9007199254740991",
+    ] {
+        assert (try run_script(mut doc, invalid)) is .Err(.Limit)
+        assert doc.title == "Safe"
+    }
+}
+
+test "local clicks keep globals and remap listeners after text insertions" {
+    let doc = parse_local(r#"<p id=a></p><p id=b></p><button id=go>Add</button>
+    <script>
+      let n = 0;
+      document.getElementById('go').addEventListener('click', () => {
+        let step = 1;
+        n = n + step;
+        document.getElementById('b').textContent = n
+      });
+      document.getElementById('a').textContent = 'ready';
+    </script>
+    <script>
+      document.getElementById('go').addEventListener('click', () => {
+        const step = document.getElementById('b').textContent;
+        /* } */ document.title = prefix + step + '}';
+      });
+      const prefix = 'Count {';
+    </script>"#)?
+    assert doc.title == "" && doc.nodes[2].text == "ready"
+    assert listens(doc, 4, .Click) && !listens(doc, 4, .Input)
+    assert !dispatch(mut doc, 4, .Input)?
+    assert dispatch(mut doc, 4, .Click)?
+    assert doc.title == "Count {1}" && doc.nodes[4].text == "1"
+    assert element_by_id(doc, "go") == .Some(5)
+    assert listens(doc, 5, .Click) && !listens(doc, 4, .Click)
+    assert !dispatch(mut doc, 4, .Click)?
+    assert dispatch(mut doc, 5, .Click)?
+    assert doc.title == "Count {2}" && doc.nodes[4].text == "2"
+}
+
+test "input events see current and staged values and keep fields childless" {
+    let html = r#"<input id=x value="café"><input id=y value="old"><script>
+      document.title = document.getElementById('x').value;
+      document.getElementById('x').addEventListener('input', () => {
+        document.getElementById('y').value = document.getElementById('x').value;
+        document.getElementById('x').value = '';
+        document.title = document.getElementById('x').value + document.getElementById('y').value;
+      })
+    </script>"#
+    let doc = parse_local(html)?
+    assert doc.title == "café"
+    doc.nodes[1].text = "🌐"
+    assert dispatch(mut doc, 1, .Input)?
+    assert doc.nodes.len() == 3 && doc.nodes[1].text == ""
+    assert doc.title == "🌐" && doc.nodes[2].text == "🌐"
+    assert !dispatch(mut doc, 2, .Input)?
+    let remote = read_web(html)?
+    assert !listens(remote, 1, .Input)
+    assert !dispatch(mut remote, 1, .Input)? && remote.title == ""
+}
+
+test "later listener failure rolls back DOM and bindings and allows retry" {
+    let doc = parse_local(r#"<title>Safe</title><input id=x><p id=out></p><script>
+      let count = 0;
+      document.getElementById('x').addEventListener('input', () => {
+        count = count + 1;
+        document.title = count;
+        document.getElementById('out').textContent = count
+      });
+      document.getElementById('x').addEventListener('input', () => {
+        document.getElementById('x').value = document.getElementById('x').value + '!';
+      })
+    </script>"#)?
+    doc.nodes[1].text = "a".repeat(MAX_FIELD_BYTES)
+    assert (try dispatch(mut doc, 1, .Input)) is .Err(.Limit)
+    assert doc.title == "Safe" && doc.nodes.len() == 3
+    assert doc.nodes[1].text.len() == MAX_FIELD_BYTES
+    doc.nodes[1].text = "x"
+    assert dispatch(mut doc, 1, .Input)?
+    assert doc.title == "1" && doc.nodes[3].text == "1" && doc.nodes[1].text == "x!"
+}
+
+test "local listener grammar limits targets, syntax, nesting and count" {
+    for code in [
+        "document.getElementById('x').textContent = 'x'",
+        "document.getElementById('b').value = 'x'",
+        "document.getElementById('b').addEventListener('unknown', () => {})",
+        "document.getElementById('x').addEventListener('click', (a,b) => {})",
+        "document.getElementById('b').addEventListener('click', () => {alert(1)})",
+        "document.getElementById('b').addEventListener('click', () => {",
+        "document.getElementById('b').addEventListener('click', () => {document.getElementById('x').addEventListener('input', () => {})})",
+    ] {
+        let html = "<button id=b>Run</button><input id=x><script>$code</script>"
+        assert (try parse_local(html)) is .Err(.UnsupportedScript)
+    }
+    let listeners = "document.getElementById('b').addEventListener('click', () => {});".repeat(65)
+    assert (try parse_local("<button id=b>Run</button><script>$listeners</script>")) is .Err(.Limit)
+    let line = r#"<input id=x><script>document.getElementById('x').value='a\nb'</script>"#
+    assert (try parse_local(line)) is .Err(.UnsupportedHtml)
+}
+
+test "global changes without DOM writes persist and growth is bounded across clicks" {
+    let doc = parse_local(r#"<button id=g>Grow</button><button id=r>Read</button><button id=c>Copy</button><script>
+      let word = 'x';
+      let copy = '';
+      document.getElementById('g').addEventListener('click', () => {word = word + word});
+      document.getElementById('r').addEventListener('click', () => {document.title = word});
+      document.getElementById('c').addEventListener('click', () => {copy = word});
+    </script>"#)?
+    for i in 0..18 { assert !dispatch(mut doc, 1, .Click)? }
+    assert (try dispatch(mut doc, 1, .Click)) is .Err(.Limit)
+    assert (try dispatch(mut doc, 5, .Click)) is .Err(.Limit)
+    assert dispatch(mut doc, 3, .Click)?
+    assert doc.title.len() == 262144
+}
+
+test "retained DOM text has a cumulative limit across separate events" {
+    let html = r#"<button id=a>Save</button><button id=b>Copy</button>
+    <p id=out></p><script>
+      document.getElementById('a').addEventListener('click', () => {
+        document.title = document.getElementById('src').textContent
+      });
+      document.getElementById('b').addEventListener('click', () => {
+        document.getElementById('out').textContent = document.title
+      })
+    </script><p id=src>"#
+    html.push("x".repeat(262144))
+    html.push("</p><p>")
+    html.push("y".repeat(750000))
+    html.push("</p>")
+    let doc = parse_local(html)?
+    let size = doc.nodes.len()
+    assert dispatch(mut doc, 1, .Click)?
+    assert (try dispatch(mut doc, 3, .Click)) is .Err(.Limit)
+    assert doc.nodes.len() == size && doc.title.len() == 262144
+    assert dispatch(mut doc, 1, .Click)?
+}

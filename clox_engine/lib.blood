@@ -1,0 +1,92 @@
+namespace clox_engine
+
+@derive(Copy, Show)
+pub enum RenderError {
+    ScriptSyntax,
+    Limit, UnsupportedHtml, UnsupportedCss, UnsupportedScript, InvalidHtml, InvalidCss, InvalidSize, MissingFont,
+}
+
+@derive(Copy, Eq, Hash, std.Json)
+pub enum Family { Serif, Sans, Mono }
+
+@derive(Copy, Eq, Hash, std.Json)
+pub struct Typeface {
+    pub family: Family = .Serif,
+    pub bold: bool = false,
+    pub size: u16 = 16,
+    // Zero for a generic face. Other keys identify a CSS family list.
+    pub stack: u64 = 0,
+}
+
+/// Coordinates are CSS pixels. Colors are 0xRRGGBBAA.
+@derive(Copy, Eq)
+pub enum Draw {
+    Image { x: u64, y: u64, width: u64, height: u64, index: u64, link: u32 },
+    Rect { x: u64, y: u64, width: u64, height: u64, color: u32 },
+    Glyph { x: u64, y: u64, code: u32, scale: u64, color: u32 },
+    Letter(Letter),
+}
+
+/// Document-space coordinates and a UTF-8 source position survive reflow.
+@derive(Copy, Eq)
+pub struct Letter {
+    pub x: u64,
+    pub y: u64,
+    pub width: u32,
+    pub height: u32,
+    pub face: Typeface,
+    pub code: u32,
+    pub color: u32,
+    pub node: u32,
+    pub offset: u32,
+    // Preorder ID of the enclosing anchor, or zero for unlinked text.
+    pub link: u32 = 0,
+    pub field: bool = false,
+    pub rtl: bool = false,
+    // One painted glyph may cover two or three UTF-8 source characters.
+    pub bytes: u8 = 1,
+    pub parts: u8 = 1,
+}
+
+pub fn Letter.position(letter: Letter) -> u64 {
+    (letter.node.to_u64() << 32) | letter.offset.to_u64()
+}
+
+pub fn Letter.end_offset(letter: Letter) -> u32 {
+    letter.offset + letter.bytes.to_u32()
+}
+
+// Both the Latin ligatures and Arabic lam-alef pairs have equal-length
+// source scalars. Divide their advance at the same stops for hit and paint.
+pub fn Letter.hit_offset(letter: Letter, x: u64) -> u32 {
+    let width = letter.width.to_u64()
+    if width == 0 { return letter.offset }
+    let dx = std.num.clamp(x, letter.x, letter.x + width) - letter.x
+    let along = if letter.rtl { width - dx } else { dx }
+    let parts = letter.parts.to_u64()
+    let stop = (along * parts + width / 2) / width
+    letter.offset + (stop * letter.bytes.to_u64() / parts).to_u32()
+}
+
+pub fn Letter.caret_x(letter: Letter, offset: u32) -> u64 {
+    let bytes = letter.bytes.to_u64()
+    if bytes == 0 { return letter.x }
+    let delta = std.num.clamp(offset, letter.offset, letter.end_offset()) - letter.offset
+    let width = letter.width.to_u64()
+    let advance = (delta.to_u64() * width + bytes / 2) / bytes
+    letter.x + (if letter.rtl { width - advance } else { advance })
+}
+
+@derive(Copy)
+pub struct Selection {
+    pub anchor: u64 = 0,
+    pub focus: u64 = 0,
+}
+
+pub fn Selection.contains(s: Selection, position: u64) -> bool {
+    position >= std.num.min(s.anchor, s.focus) && position < std.num.max(s.anchor, s.focus)
+}
+
+pub fn valid_size(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= 4096 && height <= 4096
+}

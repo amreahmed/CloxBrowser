@@ -1,0 +1,189 @@
+namespace clox_engine
+
+fn ControlBox.control_value(box: ControlBox, mut items: Vec<Draw>, doc: Document, style: Style,
+                                 fonts: Fonts, caret: u64) {
+    let kind = doc.control_kind(box.node)
+    if kind == .Checkbox || kind == .Radio {
+        if doc.checked(box.node) && box.width >= 12 && box.height >= 12 {
+            let mid = box.x + box.width / 2
+            let top = box.y + box.height / 2 - 5
+            for row in 0..10 {
+                let cut = if kind == .Radio { std.num.min(3u64, std.num.min(row, 9 - row)) } else { 3u64 }
+                items.push(.Rect { x: mid - 2 - cut, y: top + row, width: 4 + 2 * cut,
+                                    height: 1, color: 0x344fcaff })
+            }
+        }
+        return
+    }
+    if box.width <= 2 * style.padding { return }
+    if doc.nodes[box.node].auto_dir {
+        let resolved = Style { rtl: automatic_direction(doc, box.node), ..style.clone() }
+        box.render_value(mut items, doc, resolved, fonts, caret, kind)
+        return
+    }
+    box.render_value(mut items, doc, style, fonts, caret, kind)
+}
+
+priv fn ControlBox.render_value(box: ControlBox, mut items: Vec<Draw>, doc: Document, style: Style,
+                                fonts: Fonts, caret: u64, kind: ControlKind) {
+    if kind == .Password {
+        box.password(mut items, doc.nodes[box.node].text, style, fonts, caret)
+    } else if kind == .Textarea {
+        box.multiline(mut items, doc.nodes[box.node].text, style, fonts, caret)
+    } else if kind == .Select && box.width > 2 * style.padding + 16 {
+        let caption = ControlBox { width: box.width - 16, ..box }
+        caption.value(mut items, doc.caption(box.node), style, fonts, 0)
+        let x = box.x + box.width - style.padding - 12
+        for row in 0..5 {
+            items.push(.Rect { x: x + row, y: box.y + box.height / 2 - 2 + row,
+                               width: 9 - row * 2, height: 1, color: style.color })
+        }
+    } else {
+        box.value(mut items, doc.caption(box.node), style, fonts, caret)
+    }
+}
+
+// One identical glyph per scalar. Preserve the original byte ranges for
+// editing, even when the value scrolls beyond the width of the field.
+priv fn ControlBox.password(box: ControlBox, mut items: Vec<Draw>, text: str, style: Style,
+                            fonts: Fonts, caret: u64) {
+    let width = box.width - 2 * style.padding
+    let line = Line { left: box.x + style.padding, width, top: box.y + style.padding,
+                      height: text_height(fonts, style), rtl: style.rtl, align: style.text_align }
+    let code = 0x2022u32
+    let advance = std.num.max(1u64, advance_width(fonts, style, code))
+    let count = width * 64 / advance
+    let at = text.floor_char_boundary(std.num.min(caret, text.len()))
+    for _ in 0..count {
+        if at == 0 { break }
+        at = text.floor_char_boundary(at - 1)
+    }
+    for _ in 0..count {
+        if at == text.len() { break }
+        let bytes = std.text.decode_char(text, at).len
+        let glyph = Cluster { code, bytes: bytes.to_u8() }
+        let x = line.left + (line.used + 32) / 64
+        line.used += advance
+        draw_letter(mut items, mut line, x, fonts, style, glyph, box.node, at, 0, true)
+        at += bytes
+    }
+    line.arrange(mut items)
+}
+
+// Keep only byte offsets while locating the caret row. Shape the visible
+// slice into display commands, preserving empty rows and original offsets.
+priv fn field_rows(fonts: Fonts, style: Style, text: str, width: u64) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let used = 0u64
+    let at = 0u64
+    while at < text.len() {
+        if text.byte(at) == 10 {
+            at += 1
+            starts.push(at)
+            used = 0
+            continue
+        }
+        let offset = at
+        let (_, advance) = next_cluster(fonts, style, text, mut at)
+        if used > 0 && used + advance > width * 64 {
+            starts.push(offset)
+            used = 0
+        }
+        used += advance
+    }
+    starts
+}
+
+priv fn caret_row(starts: [u64], offset: u64) -> u64 {
+    let i = 0u64
+    while i + 1 < starts.len && starts[i + 1] <= offset { i += 1 }
+    i
+}
+
+@derive(Copy, Eq)
+pub enum RowMove { Start, End, Up, Down }
+
+// Reuse the wrap decisions from paint, including rows above the visible
+// slice. Keep the pen distance in font units when moving between rows.
+pub fn ControlBox.move_caret(box: ControlBox, fonts: Fonts, style: Style, text: str,
+                             caret: u64, direction: RowMove) -> u64 {
+    let width = std.u64.saturating_sub(box.width, style.padding * 2)
+    let starts = field_rows(fonts, style, text, width)
+    let row = caret_row(starts, caret)
+    if direction == .Start { return starts[row] }
+    if direction == .Up && row == 0 { return 0 }
+    if direction == .Down && row + 1 == starts.len() { return text.len() }
+    let target = match direction { .Up => row - 1, .Down => row + 1, _ => row }
+    let end = if target + 1 == starts.len() { text.len() }
+        else { text.floor_char_boundary(starts[target + 1] - 1) }
+    if direction == .End { return end }
+    let x = 0u64
+    let at = starts[row]
+    while at < caret {
+        let (_, advance) = next_cluster(fonts, style, text, mut at)
+        x += advance
+    }
+    at = starts[target]
+    while at < end {
+        let before = at
+        let (_, advance) = next_cluster(fonts, style, text, mut at)
+        if x * 2 < advance { return before }
+        if x <= advance { break }
+        x -= advance
+    }
+    std.num.min(at, end)
+}
+
+priv fn ControlBox.multiline(box: ControlBox, mut items: Vec<Draw>, text: str, style: Style,
+                             fonts: Fonts, caret: u64) {
+    let width = box.width - style.padding * 2
+    let height = text_height(fonts, style)
+    let visible = (box.height - 2 * style.padding) / height
+    let starts = field_rows(fonts, style, text, width)
+    let first = std.u64.saturating_sub(caret_row(starts, caret) + 1, visible)
+    let line = Line { left: box.x + style.padding, width, height, top: box.y + style.padding, rtl: style.rtl, align: style.text_align }
+    for i in first..std.num.min(starts.len(), first + visible) {
+        let at = starts[i]
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { text.len() }
+        if at == end || text.byte(at) == 10 {
+            draw_letter(mut items, mut line, line.left, fonts, style, Cluster { code: 32, bytes: 0 },
+                        box.node, at, 0, true)
+        }
+        while at < end && text.byte(at) != 10 {
+            let offset = at
+            let (glyph, advance) = next_cluster(fonts, style, text, mut at)
+            let x = line.left + (line.used + 32) / 64
+            line.used += advance
+            draw_letter(mut items, mut line, x, fonts, style, glyph, box.node, offset, 0, true)
+        }
+        line.advance(mut items)
+    }
+}
+
+pub fn field_caret(items: [Draw], offset: u32, fallback_x: u64, fallback_y: u64) -> (u64, u64) {
+    let pos = (fallback_x, fallback_y)
+    for item in items {
+        let .Letter(letter) = item else { continue }
+        if offset < letter.offset || offset > letter.end_offset() { continue }
+        pos = (letter.caret_x(offset), letter.y)
+        if offset == letter.offset { break }
+    }
+    pos
+}
+
+pub fn field_hit(items: [Draw], x: u64, y: u64, fallback: u64) -> u64 {
+    let offset = fallback
+    let row = 0u64
+    let found = false
+    for item in items {
+        let .Letter(letter) = item else { continue }
+        if found && row != letter.y && y < letter.y { break }
+        if !found || row != letter.y {
+            row = letter.y
+            found = true
+        }
+        offset = letter.hit_offset(x).to_u64()
+        if y < row + letter.height.to_u64() && x < letter.x + letter.width.to_u64() { break }
+    }
+    offset
+}

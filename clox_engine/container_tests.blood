@@ -1,0 +1,134 @@
+namespace clox_engine
+
+test "grid mixes fixed and fractional tracks and stretches shorter cells per row" {
+    let doc = parse(r#"<style>
+        main { display:grid; grid-template-columns: 20px 1fr 2fr; gap: 4px 2px; padding: 1px }
+        div { background: red }
+        </style>
+        <main><div>A</div><div>ABCDEF</div><div>C</div><div>D</div></main>"#)?
+    let styles = compute_styles(doc)?
+    let page = layout(doc, styles, 116, 120)?
+    assert page.content_height == 30
+    assert page.items[0] == Draw.Rect { x: 1, y: 1, width: 20, height: 16, color: 0xff0000ff }
+    assert page.items[2] == Draw.Rect { x: 23, y: 1, width: 30, height: 16, color: 0xff0000ff }
+    assert page.items[9] == Draw.Rect { x: 55, y: 1, width: 60, height: 16, color: 0xff0000ff }
+    assert page.items[11] == Draw.Rect { x: 1, y: 21, width: 20, height: 8, color: 0xff0000ff }
+}
+
+test "flex rows grow and shrink content widths after reserving gaps padding and margins" {
+    let doc = parse(r#"<style>
+        main { display:flex; gap: 2px }
+        div { flex:1; padding:2px; margin:1px; background:blue }
+        .large { flex:2 1 0px }
+        </style>
+        <main><div>A</div><div class="large">B</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 104, 40)?
+    assert page.content_height == 14
+    assert page.items[0] == Draw.Rect { x: 1, y: 1, width: 34, height: 12, color: 0x0000ffff }
+    assert page.items[2] == Draw.Rect { x: 39, y: 1, width: 64, height: 12, color: 0x0000ffff }
+
+    let small = parse(r#"<main style="display:flex;gap:2px">
+        <div style="width:50px;background:red">A</div><div style="width:30px;flex:none">B</div>
+        </main>"#)?
+    let narrow = layout(small, compute_styles(small)?, 52, 40)?
+    assert narrow.items[0] == Draw.Rect { x: 0, y: 0, width: 20, height: 8, color: 0xff0000ff }
+    assert narrow.items[2] == Draw.Glyph { x: 22, y: 0, code: 'B', scale: 1, color: 255 }
+}
+
+test "wrapping and reversed flex items respect main and cross alignment without changing source order" {
+    let doc = parse(r#"<style>
+        main { display:flex; flex-direction:row-reverse; flex-wrap:wrap;
+               justify-content:space-between; align-items:center; gap:3px 6px }
+        div { width:20px }
+        </style>
+        <main><div>A</div><div style="height:20px">B</div><div>C</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 60, 40)?
+    assert page.content_height == 31
+    assert page.items[0] == Draw.Glyph { x: 40, y: 6, code: 'A', scale: 1, color: 255 }
+    assert page.items[1] == Draw.Glyph { x: 0, y: 0, code: 'B', scale: 1, color: 255 }
+    assert page.items[2] == Draw.Glyph { x: 40, y: 23, code: 'C', scale: 1, color: 255 }
+}
+
+test "grid with nested flex and controls survives scroll clipping and hides excluded subtrees" {
+    let doc = parse_local(r#"<style>
+        main { display:grid; grid-template-columns:repeat(2, 1fr); gap:5px }
+        .hide { display:none }
+        nav { display:flex; flex-direction:column; gap:3px }
+        </style><main>
+        <nav><a href="a">A</a><a href="b">B</a></nav>
+        <div class="hide"><input></div><input value="Hello">
+        <button>Send</button><a href="c">C</a>
+        </main>"#)?
+    let styles = compute_page_styles(doc)?
+    let fonts = Fonts.new()
+    let page = layout_editable(doc, styles, fonts, 125, 80, 0, 0, 0)?
+    assert page.links.len() == 5 && page.controls.len() == 2
+    assert page.controls[0].x == 65 && page.controls[0].width == 60
+    assert page.links[1].top == 11 && page.links[3].top == 47
+    for y in 0..page.content_height {
+        page.scroll_to(doc, styles, fonts, 7, y, 0, 0)?
+        let fresh = layout_editable(doc, styles, fonts, 125, 7, y, 0, 0)?
+        assert page.items == fresh.items && page.controls == fresh.controls && page.links == fresh.links
+    }
+}
+
+test "computed tracks survive filtered web CSS and a dynamic style change" {
+    let source = prepare_web(r#"<style>main { display: grid; grid-template-columns:repeat(2, 1fr); garbage:abc }
+        body { margin:0 }</style>
+        <main id="wrap"><div>A</div><div>B</div></main>
+        <script>document.getElementById('wrap').style.columnGap = '12px';</script>"#)?
+    let doc = finish_web(move source, [], WebStorage {})?
+    let encoded = std.json.encode(web_styles(doc)?)
+    let styles = std.json.decode<Vec<Style>>(encoded)?
+    assert styles[2].valid_flow()
+    let page = layout(doc, styles, 80, 30)?
+    assert page.content_height == 8
+    assert page.items[1] == Draw.Glyph { x: 46, y: 0, code: 'B', scale: 1, color: 255 }
+}
+
+test "automatic direction uses first strong text and inherits text alignment and line height" {
+    let source = r#"<main dir="auto" style="line-height:1.5;text-align:start"><div dir="ltr">A</div>
+        <div>123 س</div><div style="text-align:center;line-height:12px">B</div></main>"#
+    for doc in [parse(source)?, read_web(source)?] {
+        let styles = compute_styles(doc)?
+        let main = if doc.nodes[1].tag == "main" { 1u64 } else { 2u64 }
+        assert styles[main].rtl && !styles[main + 1].rtl
+    }
+    let doc = parse(source)?
+    let page = layout(doc, compute_styles(doc)?, 80, 80)?
+    assert page.content_height == 60
+    assert page.items[1] == Draw.Glyph { x: 50, y: 24, code: '1', scale: 1, color: 255 }
+    assert page.items[5] == Draw.Glyph { x: 37, y: 48, code: 'B', scale: 1, color: 255 }
+}
+
+test "invalid grid tracks and spacing values stay bounded" {
+    assert (try parse_sheet("p {grid-template-columns:repeat(0,1fr)}")) is .Err(.Limit)
+    assert (try parse_sheet("p {grid-template-columns:repeat(65,1fr)}")) is .Err(.Limit)
+    assert (try parse_sheet("p {grid-template-columns:0fr 1fr}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {line-height:0}")) is .Err(.UnsupportedCss)
+    assert (try parse_sheet("p {gap:5px 17000px}")) is .Err(.Limit)
+    let style = Style { container: .Some(Container { display: .Grid, tracks: [.Fraction(0)] }) }
+    assert !style.valid_flow()
+}
+
+test "layout IPC retains container tracks" {
+    let style = Style { container: .Some(Container { display: .Grid, tracks: [.Fraction(1)] }) }
+    let result = std.json.decode<Style>(std.json.encode(style))?
+    let .Some(grid) = result.container else { assert false; return }
+    assert grid.tracks[0] == Track.Fraction(1)
+}
+
+test "an incomplete fixed grid row shares the same aligned columns" {
+    let doc = parse(r#"<main style="display:grid;grid-template-columns:20px 20px;justify-content:center">
+        <div>A</div><div>B</div><div>C</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 80, 30)?
+    assert page.items[0] == Draw.Glyph { x: 20, y: 0, code: 'A', scale: 1, color: 255 }
+    assert page.items[2] == Draw.Glyph { x: 20, y: 8, code: 'C', scale: 1, color: 255 }
+}
+
+test "display none suppresses hidden line breaks and nested controls" {
+    let doc = parse_local(r#"<div>A<br style="display:none"><div style="display:none"><input></div>B</div>"#)?
+    let page = layout(doc, compute_styles(doc)?, 50, 40)?
+    assert page.content_height == 8 && page.controls.is_empty()
+    assert page.items[1] == Draw.Glyph { x: 6, y: 0, code: 'B', scale: 1, color: 255 }
+}

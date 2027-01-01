@@ -1,0 +1,436 @@
+namespace clox_engine
+
+pub const MAX_INPUT_BYTES: u64 = 1048576
+pub const MAX_FIELD_BYTES: u64 = 8192
+
+@derive(std.Json)
+pub struct Node {
+    pub parent: u64,
+    pub tag: str,
+    pub id: str = "",
+    pub classes: str = "",
+    pub inline_style: str = "",
+    pub rtl: Option<bool> = .None,
+    pub auto_dir: bool = false,
+    pub media_controls: bool = false,
+    pub text: str = "",
+    pub href: str = "",
+}
+
+// Keep ARIA names sparse. Ordinary text nodes need no attribute storage.
+@derive(std.Json)
+pub struct Label {
+    pub node: u64,
+    pub name: str = "",
+    pub labelled_by: str = "",
+    pub title: Option<str> = .None,
+}
+
+pub struct Document {
+    policy: clox_core.WebPolicy = clox_core.WebPolicy {},
+    languages: Map<u64, str> = Map.new(),
+    pub nodes: Vec<Node>,
+    pub media: Vec<Media> = [],
+    pub labels: Vec<Label> = [],
+    pub fields: Vec<FormControl> = [],
+    pub css: str,
+    pub title: str = "",
+    pub storage: WebStorage = WebStorage {},
+    web_forms: Vec<WebForm> = [],
+    events: Option<Box<EventState>> = .None,
+}
+
+fn check_field(value: str) fails { RenderError } {
+    if value.len() > MAX_FIELD_BYTES { fail .Limit }
+    if value.contains("\n") || value.contains("\r") { fail .UnsupportedHtml }
+}
+
+priv fn html_entity(name: str) -> u32 fails { RenderError } {
+    match name {
+        "amp" => 38,
+        "lt" => 60,
+        "gt" => 62,
+        "quot" => 34,
+        "apos" => 39,
+        "nbsp" => 160,
+        _ => {
+            if !name.starts_with("#") { fail .UnsupportedHtml }
+            let hex = name.starts_with("#x") || name.starts_with("#X")
+            let start: u64 = if hex { 2 } else { 1 }
+            let radix: u8 = if hex { 16 } else { 10 }
+            let code = std.num.parse_u64_radix(name[start..], radix) ?? 0
+            if code == 0 || code > 0x10ffff { return 0xfffd }
+            code.to_u32()
+        },
+    }
+}
+
+priv fn append_decoded(mut text: str, raw: str) fails { RenderError } {
+    let start: u64 = 0
+    let amp = std.bytes.find_byte(raw, 0, raw.len(), '&')
+    while amp < raw.len() {
+        text.push(raw[start..amp])
+        start = amp + 1
+        let digits = if raw.matches_at(start, "#") { start + 1 } else { start }
+        let end = raw.skip_bytes(digits, std.text.is_ascii_alnum)
+        if end > digits && raw.matches_at(end, ";") {
+            text.push_scalar(html_entity(raw[start..end])?)
+            start = end + 1
+        } else {
+            text.push("&")
+        }
+        amp = std.bytes.find_byte(raw, start, raw.len(), '&')
+    }
+    text.push(raw[start..])
+}
+
+priv fn decode_html(move raw: str) -> str fails { RenderError } {
+    if !raw.contains("&") { return raw }
+    let text = std.text.with_capacity(raw.len())
+    append_decoded(mut text, raw)?
+    text
+}
+
+priv fn html_name(source: str, mut at: u64) -> str fails { RenderError } {
+    let start = at
+    at = source.skip_bytes(at) { b => std.text.is_ascii_alnum(b) || b == '-' || b == ':' || b == '_' }
+    if at == start { fail .InvalidHtml }
+    std.text.ascii_lower_str(source[start..at].clone())
+}
+
+priv fn attribute_value(source: str, mut at: u64) -> view str fails { RenderError } {
+    at = source.skip_bytes(at, std.text.is_ascii_space)
+    if !source.matches_at(at, "=") { return "" }
+    at = source.skip_bytes(at + 1, std.text.is_ascii_space)
+    if at == source.len() { fail .InvalidHtml }
+    let quote = source.byte(at)
+    if quote == '"' || quote == '\'' {
+        let start = at + 1
+        let end = std.bytes.find_byte(source, start, source.len(), quote)
+        if end == source.len() { fail .InvalidHtml }
+        at = end + 1
+        return source[start..end]
+    }
+    let start = at
+    at = source.skip_bytes(at) { b => !std.text.is_ascii_space(b) && b != '>' }
+    if at == start { fail .InvalidHtml }
+    source[start..at]
+}
+
+priv fn direction(value: str) -> Option<bool> {
+    if std.text.eq_ignore_ascii_case(value, "rtl") { return .Some(true) }
+    if std.text.eq_ignore_ascii_case(value, "ltr") { return .Some(false) }
+    .None
+}
+
+priv fn read_attributes(source: str, mut at: u64, mut node: Node, mut label: Label, mut language: str,
+                        mut field: FormControl) fails { RenderError } {
+    while at < source.len() {
+        at = source.skip_bytes(at, std.text.is_ascii_space)
+        if source.matches_at(at, "/>") {
+            at = at + 2
+            return
+        }
+        if source.matches_at(at, ">") {
+            at = at + 1
+            return
+        }
+        let name = html_name(source, mut at)?
+        if name.starts_with("on") || name == "hidden" { fail .UnsupportedHtml }
+        let value = attribute_value(source, mut at)?
+        match name {
+            "id" => node.id = decode_html(value.to_owned())?,
+            "title" => label.title = .Some(decode_html(value.to_owned())?),
+            "aria-label" => label.name = decode_html(value.trim())?,
+            "aria-labelledby" => label.labelled_by = decode_html(value.trim())?,
+            "class" => node.classes = decode_html(value.to_owned())?,
+            "style" => node.inline_style.push(decode_html(value.to_owned())?),
+            "src" if node.media_element() => node.href = value.trim(),
+            "width" | "height" if node.media_element() => node.dimension(name, value),
+            "alt" if node.tag == "img" => node.text = decode_html(value.to_owned())?,
+            "controls" if node.tag == "audio" || node.tag == "video" => {
+                node.media_controls = true
+                node.text = "Play / pause"
+            },
+            "dir" => {
+                node.rtl = direction(value)
+                node.auto_dir = std.text.eq_ignore_ascii_case(value, "auto")
+            },
+            "lang" => language = decode_html(value.to_owned())?,
+            "href" if node.tag == "a" => node.href = decode_html(value.trim())?,
+            "name" if node.is_value() => field.name = decode_html(value.to_owned())?,
+            "required" if node.is_value() => field.required = true,
+            "checked" if node.tag == "input" => field.checked = true,
+            "multiple" if node.tag == "select" => fail .UnsupportedHtml,
+            "value" if node.tag == "input" => {
+                node.text = decode_html(value.to_owned())?
+                field.has_value = true
+                check_field(node.text)?
+            },
+            "type" if node.tag == "input" => {
+                field.kind = match std.text.ascii_lower_str(value.to_owned()) {
+                    "text" => .Text,
+                    "checkbox" => .Checkbox,
+                    "radio" => .Radio,
+                    _ => fail .UnsupportedHtml,
+                }
+            },
+            "type" if node.tag == "button" => {
+                if std.text.eq_ignore_ascii_case(value, "button") { field.kind = .Button }
+                else if !std.text.eq_ignore_ascii_case(value, "submit") || field.kind != .Submit {
+                    fail .UnsupportedHtml
+                }
+            },
+            "disabled" | "readonly" if node.is_value() || node.tag == "button" => fail .UnsupportedHtml,
+            _ => {},
+        }
+    }
+    fail .InvalidHtml
+}
+
+// Raw text ends at its matching close tag, even when its text contains '<'.
+priv fn head_text(source: str, mut at: u64, tag: str) -> view str {
+    let start = at
+    while at < source.len() {
+        let end = std.bytes.find(source, at, source.len(), "</")
+        if end == source.len() { break }
+        let name = end + 2
+        at = source.skip_bytes(name, std.text.is_ascii_alnum)
+        if std.text.eq_ignore_ascii_case(source[name..at], tag) {
+            at = source.skip_bytes(at, std.text.is_ascii_space)
+            if source.matches_at(at, ">") {
+                at = at + 1
+                return source[start..end]
+            }
+        }
+    }
+    at = source.len()
+    source[start..]
+}
+
+priv fn supported_tag(tag: str) -> bool {
+    match tag {
+        "html" | "head" | "title" | "meta" | "style" | "body" | "main" | "header" |
+        "footer" | "nav" | "section" | "article" | "aside" | "div" | "p" | "a" | "h1" |
+        "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul" | "ol" | "li" | "br" => true,
+        _ => false,
+    }
+}
+
+// The parent links are also the open-element stack. ID zero always denotes the root.
+priv struct HtmlTree {
+    nodes: Vec<Node>,
+    parent: u64 = 0,
+    depth: u64 = 0,
+}
+
+fn HtmlTree.close(mut tree: HtmlTree, tag: str) {
+    let index = tree.parent
+    let depth = tree.depth
+    while index != 0 {
+        let node = tree.nodes[index]
+        if node.tag == tag {
+            tree.parent = node.parent
+            tree.depth = depth - 1
+            return
+        }
+        if tag == "li" && (node.tag == "ul" || node.tag == "ol") { return }
+        index = node.parent
+        depth = depth - 1
+    }
+}
+
+fn HtmlTree.append(mut tree: HtmlTree, move node: Node) fails { RenderError } {
+    if tree.nodes.len() >= 32768 { fail .Limit }
+    let needs_box = node.tag != "#text" && node.tag != "br"
+    let block = needs_box && !node.is_value()
+    if block {
+        if tree.nodes[tree.parent].tag == "p" && node.tag != "a" { tree.close("p") }
+        if node.tag == "li" { tree.close("li") }
+        if node.tag == "a" { tree.close("a") }
+    }
+    // A void input has no children, but layout still descends into its box.
+    if needs_box && tree.depth >= 128 { fail .Limit }
+    let child = Node { parent: tree.parent, ..node }
+    if block {
+        tree.parent = tree.nodes.len()
+        tree.depth = tree.depth + 1
+    }
+    tree.nodes.push(move child)
+}
+
+/// Strict markup parser for callers that only accept static documents.
+pub fn parse(source: str) -> Document fails { RenderError } {
+    parse_input(source, false)?
+}
+
+/// Local pages run the supported inline script subset after tree construction.
+/// Remote documents use the separate web tokenizer inside the renderer.
+pub fn parse_local(source: str) -> Document fails { RenderError } {
+    parse_input(source, true)?
+}
+
+priv fn inline_script(source: str, mut at: u64) -> view str fails { RenderError } {
+    at = source.skip_bytes(at, std.text.is_ascii_space)
+    if !source.matches_at(at, ">") {
+        let attr = html_name(source, mut at)?
+        if attr != "type" { fail .UnsupportedScript }
+        let value = attribute_value(source, mut at)?.trim_view()
+        if !value.is_empty() && !std.text.eq_ignore_ascii_case(value, "text/javascript")
+                && !std.text.eq_ignore_ascii_case(value, "application/javascript") {
+            fail .UnsupportedScript
+        }
+        at = source.skip_bytes(at, std.text.is_ascii_space)
+        if !source.matches_at(at, ">") { fail .UnsupportedScript }
+    }
+    at += 1
+    let start = at
+    let code = head_text(source, mut at, "script")
+    if start + code.len() == source.len() { fail .InvalidHtml }
+    code
+}
+
+priv fn parse_input(source: str, allow_script: bool) -> Document fails { RenderError } {
+    if source.len() > MAX_INPUT_BYTES { fail .Limit }
+    // A pair of tags commonly contributes one element and one text node.
+    let estimate = std.num.min(32768u64, 1 + std.bytes.count_byte(source, '<'))
+    let tree = HtmlTree { nodes: Vec.with_capacity(estimate) }
+    let labels: Vec<Label> = []
+    let media: Vec<Media> = []
+    let languages: Map<u64, str> = Map.new()
+    tree.nodes.push(Node { parent: 0, tag: "#document" })
+    let css = ""
+    let scripts: Vec<view str> = []
+    let script_bytes = 0u64
+    let fields: Vec<FormControl> = []
+    let title = ""
+    let saw_title = false
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) != '<' {
+            let end = std.bytes.find_byte(source, at, source.len(), '<')
+            let raw = source[at..end]
+            // Ignored comments can split a word or isolate its separating space.
+            // Decode each new fragment directly into the same text node.
+            let last = tree.nodes.len() - 1
+            if last != tree.parent && tree.nodes[last].parent == tree.parent
+                    && tree.nodes[last].tag == "#text" {
+                append_decoded(mut tree.nodes[last].text, raw)?
+            } else if raw.trim_view().is_empty() && follows_anchor(tree) {
+                tree.append(Node { parent: 0, tag: "#text", text: " " })?
+            } else if !raw.trim_view().is_empty() {
+                let text = decode_html(raw.clone())?
+                if !text.trim_view().is_empty() {
+                    tree.append(Node { parent: 0, tag: "#text", text })?
+                }
+            }
+            at = end
+            continue
+        }
+        if source.matches_at(at, "<!--") {
+            let end = std.bytes.find(source, at + 4, source.len(), "-->")
+            if end == source.len() { fail .InvalidHtml }
+            at = end + 3
+            continue
+        }
+        if source.matches_at(at, "<!") {
+            let end = std.bytes.find_byte(source, at + 2, source.len(), '>')
+            if end == source.len() { fail .InvalidHtml }
+            if !std.text.eq_ignore_ascii_case(source[at + 2..end].trim_view(), "doctype html") {
+                fail .UnsupportedHtml
+            }
+            at = end + 1
+            continue
+        }
+        let closing = source.matches_at(at, "</")
+        at = at + (if closing { 2 } else { 1 })
+        let tag = html_name(source, mut at)?
+        if tree.nodes[tree.parent].tag == "button" && (!closing || tag != "button") {
+            fail .UnsupportedHtml
+        }
+        if allow_script && !closing && tag == "script" {
+            let body = inline_script(source, mut at)?
+            script_bytes += body.len()
+            if script_bytes > MAX_SCRIPT_BYTES { fail .Limit }
+            if !body.is_empty() { scripts.push(body) }
+            continue
+        }
+        // Keep controls out of supported_tag, which the web reader also uses.
+        let local = tag == "input" || tag == "button" || tag == "form" || tag == "label"
+                || tag == "textarea" || tag == "select"
+        if allow_script && local {
+            if closing && tag == "input" { fail .InvalidHtml }
+            let ancestor = tree.parent
+            while ancestor != 0 {
+                if tree.nodes[ancestor].tag == "a" { fail .UnsupportedHtml }
+                if !closing && tag == "form" && tree.nodes[ancestor].tag == "form" { fail .UnsupportedHtml }
+                ancestor = tree.nodes[ancestor].parent
+            }
+        } else if !supported_tag(tag) && tag != "img" && tag != "video" && tag != "audio" {
+            fail .UnsupportedHtml
+        }
+        if closing {
+            at = source.skip_bytes(at, std.text.is_ascii_space)
+            if !source.matches_at(at, ">") { fail .InvalidHtml }
+            at = at + 1
+            tree.close(tag)
+            continue
+        }
+        let node = Node { parent: 0, tag }
+        let label = Label { node: tree.nodes.len() }
+        let field = FormControl { node: tree.nodes.len() }
+        if node.tag == "button" {
+            field.kind = if parent_form(tree.nodes, tree.parent) != 0 { .Submit } else { .Button }
+        }
+        let language = ""
+        read_attributes(source, mut at, mut node, mut label, mut language, mut field)?
+        if node.media_element() {
+            let index = tree.nodes.len()
+            let uri = std.mem.take(mut node.href)
+            let alt = std.mem.take(mut node.text)
+            if node.tag != "img" { let _ = head_text(source, mut at, node.tag) }
+            add_media(mut media, index, node.tag, uri)
+            if label.name.is_empty() { label.name = alt.clone() }
+            if !label.name.is_empty() { labels.push(move label) }
+            tree.append(move node)?
+            if !alt.is_empty() { tree.append(Node { parent: 0, tag: "#text", text: alt })? }
+            tree.close(tree.nodes[index].tag.clone())
+            continue
+        }
+        if node.is_value() || field.kind == .Submit {
+            if fields.len() >= 64 { fail .Limit }
+            read_control(source, mut at, mut node, mut field)?
+            fields.push(move field)
+        }
+        if node.tag == "style" || node.tag == "title" {
+            let contents = head_text(source, mut at, node.tag)
+            if node.tag == "style" {
+                if !css.is_empty() { css.push("\n") }
+                css.push(contents)
+            } else if !saw_title {
+                saw_title = true
+                let decoded = decode_html(contents.to_owned())?
+                let offset = 0u64
+                while offset < decoded.len() {
+                    let (start, end) = std.text.next_word(decoded, offset)
+                    if start == decoded.len() { break }
+                    if !title.is_empty() { title.push(" ") }
+                    title.push(decoded[start..end])
+                    offset = end
+                }
+            }
+        } else if node.tag != "head" && node.tag != "meta" {
+            if !language.is_empty() && language.len() <= 128 {
+                languages.insert(tree.nodes.len(), move language)
+            }
+            if !label.name.is_empty() || !label.labelled_by.is_empty() || label.title is .Some(_) {
+                labels.push(move label)
+            }
+            tree.append(move node)?
+        }
+    }
+    let doc = Document { nodes: tree.nodes, labels, fields, css, title, languages, media }
+    doc.normalize_radios()
+    if !scripts.is_empty() { run_scripts(mut doc, scripts)? }
+    doc
+}

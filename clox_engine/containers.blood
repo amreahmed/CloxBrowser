@@ -1,0 +1,246 @@
+namespace clox_engine
+
+// Node IDs are preorder. A child with siblings following it owns precisely
+// the subsequent nodes whose parents are at or above its own index.
+fn after_subtree(doc: Document, index: u64) -> u64 {
+    let end = index + 1
+    while end < doc.nodes.len() && doc.nodes[end].parent >= index { end += 1 }
+    end
+}
+
+@derive(Copy)
+struct Allocation {
+    fit_width: bool = false,
+    minimum: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Cell {
+    node: u64,
+    x: u64 = 0,
+    width: u64 = 0,
+    height: u64 = 0,
+    inset: u64 = 0,
+}
+
+fn Style.hidden(style: Style) -> bool {
+    style.container is .Some(box) && box.display == .Hidden
+}
+
+priv fn intrinsic_width(doc: Document, styles: [Style], fonts: Fonts, index: u64, end: u64) -> u64 {
+    let style = styles[index]
+    if style.width != 0 { return style.width }
+    if doc.nodes[index].media_element() && doc.media_for(index) is .Some(slot) {
+        let item = doc.media[slot]
+        if item.height != 0 {
+            return if style.height == 0 { item.width } else { style.height * item.width / item.height }
+        }
+    }
+    if doc.nodes[index].is_value() {
+        let kind = doc.control_kind(index)
+        if kind == .Checkbox || kind == .Radio { return text_height(fonts, style) }
+        return 240
+    }
+    let width = 0u64
+    let at = index
+    while at < end {
+        if styles[at].hidden() {
+            at = after_subtree(doc, at)
+            continue
+        }
+        if doc.nodes[at].tag == "#text" {
+            width = std.num.max(width, button_width(doc.nodes[at].text, fonts, styles[at]))
+        }
+        at += 1
+    }
+    if doc.nodes[index].tag == "button" { return std.num.max(12u64, width) }
+    width
+}
+
+priv fn justify_offset(justify: Justify, spare: u64, current: u64, count: u64) -> u64 {
+    match justify {
+        .Center => spare / 2,
+        .End => spare,
+        .Between if count > 1 => spare * current / (count - 1),
+        .Around => spare * (2 * current + 1) / (2 * count),
+        .Evenly => spare * (current + 1) / (count + 1),
+        _ => 0,
+    }
+}
+
+// Use the running remainder, so fractional tracks collectively use every
+// available pixel without rounding errors accumulating between columns.
+priv fn grid_widths(box: Container, width: u64) -> Vec<u64> {
+    if box.tracks.is_empty() { return [width] }
+    let fixed = (box.tracks.len() - 1) * box.column_gap.to_u64()
+    let weight = 0u64
+    for track in box.tracks {
+        match track {
+            .Pixels(n) => fixed += n.to_u64(),
+            .Fraction(n) => weight += n.to_u64(),
+        }
+    }
+    let free = std.u64.saturating_sub(width, fixed)
+    let widths: Vec<u64> = []
+    for track in box.tracks {
+        match track {
+            .Pixels(n) => widths.push(n.to_u64()),
+            .Fraction(n) => {
+                let pixels = if weight == 0 { 0u64 } else { free * n.to_u64() / weight }
+                free -= pixels
+                weight -= n.to_u64()
+                widths.push(pixels)
+            },
+        }
+    }
+    widths
+}
+
+priv fn place_row(mut row: Vec<Cell>, box: Container, styles: [Style], tracks: [u64], width: u64, rtl: bool) {
+    let gap = box.column_gap.to_u64()
+    // The last grid row still occupies the full set of columns.
+    let count = std.num.max(row.len(), tracks.len)
+    let used = (count - 1) * gap
+    for i in row.len()..count { used += tracks[i] }
+    let growth = 0u64
+    let reducible = 0u64
+    let flex = box.display == .Flex
+    for cell in row {
+        used += cell.width
+        if flex {
+            let style = styles[cell.node]
+            growth += style.grow.to_u64()
+            if style.shrink { reducible += cell.width - cell.inset }
+        }
+    }
+    let extra = std.u64.saturating_sub(width, used)
+    let cut = std.num.min(reducible, std.u64.saturating_sub(used, width))
+    let spare = if growth == 0 { extra } else { 0u64 }
+    let reverse = rtl != (flex && box.axis == .Reverse)
+    let cursor = 0u64
+    for i in 0..row.len() {
+        let style = styles[row[i].node]
+        if extra != 0 && growth != 0 && style.grow != 0 {
+            let add = extra * style.grow.to_u64() / growth
+            extra -= add
+            growth -= style.grow.to_u64()
+            row[i].width += add
+        } else if cut != 0 && style.shrink {
+            let basis = row[i].width - row[i].inset
+            let shrink = cut * basis / reducible
+            row[i].width -= shrink
+            cut -= shrink
+            reducible -= basis
+        }
+        let position = cursor + justify_offset(box.justify, spare, i, count)
+        row[i].x = if reverse { std.u64.saturating_sub(width, position + row[i].width) } else { position }
+        cursor += row[i].width + gap
+    }
+}
+
+priv fn Flow.cell(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts,
+                  cell: Cell, left: u64, top: u64, depth: u64, link: u32, assigned: Allocation)
+        -> u64 fails { RenderError } {
+    let index = cell.node
+    flow.next = index
+    if doc.nodes[index].tag == "#text" {
+        let style = styles[index]
+        let line = Line { left: left + cell.x, top, width: cell.width,
+                          height: text_height(fonts, style), rtl: style.rtl, align: style.text_align }
+        flow.text(mut line, fonts, doc.nodes[index].text, styles, link)
+        line.finish(mut flow.items)
+        flow.next += 1
+        return line.top - top
+    }
+    flow.block(doc, styles, fonts, left + cell.x, top, cell.width, depth, link, assigned)?
+}
+
+// A height-only pass lets us align boxes before viewport clipping. It does
+// not align subrows recursively, so a nested grid cannot double work per level.
+priv fn Flow.row(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, parent: u64,
+                 mut cells: Vec<Cell>, left: u64, top: u64, width: u64, depth: u64, link: u32,
+                 tracks: [u64], single: bool) -> u64 fails { RenderError } {
+    let style = styles[parent]
+    let .Some(box) = style.container else { fail .InvalidCss }
+    let column = box.display == .Flex && box.axis == .Column
+    let align = if column { Align.Start } else { box.align }
+    if !column { place_row(mut cells, box, styles, tracks, width, style.rtl) }
+    let height = if single { style.height } else { 0u64 }
+    let assigned = Allocation { fit_width: box.display == .Flex && !column }
+    if !flow.measuring && align != .Start && cells.len() > 1 {
+        let probe = Flow { width: flow.width, height: 0, scroll: 0, measuring: true }
+        for i in 0..cells.len() {
+            let h = probe.cell(doc, styles, fonts, cells[i], left, 0, depth, link, assigned)?
+            cells[i].height = h
+            height = std.num.max(height, h)
+        }
+    } else if !flow.measuring && height != 0 && (align == .Center || align == .End) {
+        let probe = Flow { width: flow.width, height: 0, scroll: 0, measuring: true }
+        cells[0].height = probe.cell(doc, styles, fonts, cells[0], left, 0, depth, link, assigned)?
+    }
+    let consumed = 0u64
+    for cell in cells {
+        let spare = std.u64.saturating_sub(height, cell.height)
+        let offset = match align { .Center => spare / 2, .End => spare, _ => 0u64 }
+        if align == .Stretch { assigned.minimum = height }
+        let h = flow.cell(doc, styles, fonts, cell, left, top + offset, depth, link, assigned)?
+        consumed = std.num.max(consumed, h + offset)
+    }
+    consumed
+}
+
+fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, parent: u64,
+                  left: u64, top: u64, width: u64, depth: u64, link: u32) -> u64 fails { RenderError } {
+    let style = styles[parent]
+    let .Some(box) = style.container else { fail .InvalidCss }
+    let grid = box.display == .Grid
+    let tracks = if grid { grid_widths(box, width) } else { [] }
+    let column = !grid && box.axis == .Column
+    let gap = box.column_gap.to_u64()
+    let row: Vec<Cell> = []
+    let at = parent + 1
+    let used = 0u64
+    let y = top
+    let first = true
+    while at < doc.nodes.len() && doc.nodes[at].parent == parent {
+        let index = at
+        at = after_subtree(doc, index)
+        let child = styles[index]
+        if child.hidden() || (doc.nodes[index].tag == "#text" && doc.nodes[index].text.trim_view().is_empty()) {
+            continue
+        }
+        let cell = Cell { node: index, inset: 2 * (child.padding + child.margin) }
+        if !grid {
+            let basis = if !column && child.basis is .Some(n) { n.to_u64() }
+                else if column && child.width == 0 && box.align == .Stretch { std.u64.saturating_sub(width, cell.inset) }
+                else { intrinsic_width(doc, styles, fonts, index, at) }
+            cell.width = basis + cell.inset
+            if column {
+                cell.width = std.num.min(width, cell.width)
+                let free = width - cell.width
+                cell.x = match box.align {
+                    .Center => free / 2,
+                    .End => if style.rtl { 0u64 } else { free },
+                    _ => if style.rtl { free } else { 0u64 },
+                }
+            }
+        }
+        let full = if grid { row.len() == tracks.len() } else { column || (box.wrap && used + gap + cell.width > width) }
+        if !row.is_empty() && full {
+            y += flow.row(doc, styles, fonts, parent, mut row, left, y, width, depth, link, tracks, false)?
+            y += box.row_gap.to_u64()
+            first = false
+            row.clear()
+            used = 0
+        }
+        if grid { cell.width = tracks[row.len()] }
+        if !row.is_empty() { used += gap }
+        used += cell.width
+        row.push(cell)
+    }
+    if !row.is_empty() {
+        y += flow.row(doc, styles, fonts, parent, mut row, left, y, width, depth, link, tracks, first)?
+    }
+    flow.next = at
+    y - top
+}

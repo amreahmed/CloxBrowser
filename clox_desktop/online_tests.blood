@@ -1,0 +1,123 @@
+namespace clox_desktop
+
+test "typed URLs commit only after success, follow links using the final URL and restore history" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(960, 360)
+        b.open("fixtures/ferry.html", .NewTab)?
+        assert b.scroll_by(120)?
+        assert b.handle(.Key { key: 'l', ctrl: true, shift: false, alt: false })?
+        assert b.handle(.Text { value: "HTTPS://EXAMPLE.ORG/start" })?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert !b.address.editing && b.address.value == local_path("fixtures/ferry.html", "")?
+        assert b.tabs[0].history.len() == 1 && b.scroll() == 120
+        let .Some(request) = b.next_request() else { assert false; return }
+        assert request.url == "https://example.org/start"
+        let pending = b.frame()?
+        let at = (b.height - 1) * b.width * 4
+        assert std.bytes.load_u32_be(pending.pixels, at) == 0xeef1ffff
+        let final_url = "https://www.example.org/articles/index.html"
+        let source = "<title>News</title><p>See <a href='next'>more</a>.</p><a href='file:///tmp/a.html'>file</a>"
+        b.receive(request.id, reader_page(final_url.clone(), source))?
+        assert b.next_request() is .None && b.address.value == final_url
+        assert b.tabs[0].page.title == "News" && b.scroll() == 0
+        assert b.tabs[0].history[1].path == final_url && b.layout.links.len() == 1
+        assert b.tabs[0].page.styles[1].margin == 120
+        assert b.handle(.Resize { width: 320, height: 320 })?
+        assert b.tabs[0].page.styles[1].margin == 16
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        let .Some(link) = b.next_request() else { assert false; return }
+        assert link.url == "https://www.example.org/articles/next"
+        b.receive(link.id, .Failed("HTTP 404"))?
+        assert b.notice == "HTTP 404" && b.address.value == final_url
+        b.travel(-1)?
+        assert b.scroll() == 120 && b.address.value == local_path("fixtures/ferry.html", "")?
+        b.travel(1)?
+        let .Some(forward) = b.next_request() else { assert false; return }
+        assert forward.url == final_url
+        b.receive(forward.id, reader_page(final_url.clone(), source))?
+        assert b.tabs[0].history.len() == 2 && b.tabs[0].cursor == 1
+        assert b.address.value == final_url && b.notice.is_empty()
+    }
+}
+
+test "failed, superseded and cancelled requests preserve the page and its forward history" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(560, 320)
+        b.open("fixtures/index.html", .NewTab)?
+        b.open("fixtures/ferry.html", .Navigate)?
+        b.travel(-1)?
+        b.open("https://example.org/a", .Navigate)?
+        let first = b.request_id
+        b.open("https://example.org/b", .Navigate)?
+        let second = b.request_id
+        assert first != second && b.owner(first) is .None
+        b.receive(first, reader_page("https://example.org/a", "<p>late</p>"))?
+        assert b.owner(second) is .Some(0)
+        assert b.handle(.Key { key: 27, ctrl: false, shift: false, alt: false })?
+        b.receive(second, .Failed("late error"))?
+        assert b.next_request() is .None && b.notice.is_empty()
+        b.open("https://example.org/c", .Navigate)?
+        b.receive(b.request_id, reader_page("https://example.org/c", "<script>document.title='x'</script>"))?
+        assert b.notice.contains("no visible text") && b.address.value == local_path("fixtures/index.html", "")?
+        assert b.tabs[0].history.len() == 2 && b.tabs[0].cursor == 0
+        b.travel(1)?
+        assert b.tabs[0].page.title == "The last ferry"
+    }
+}
+
+test "pending replies follow tab ownership across closes and respect active edits" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(720, 480)
+        b.open("https://example.org/one", .NewTab)?
+        let one = b.request_id
+        b.open("https://example.org/two", .NewTab)?
+        let two = b.request_id
+        b.open("fixtures/index.html", .NewTab)?
+        b.close_tab(0)?
+        assert b.active == 1 && b.owner(two) is .Some(0)
+        b.receive(one, .Failed("closed tab"))?
+        b.receive(two, reader_page("https://example.org/two", "<title>Two</title><p>two</p>"))?
+        assert b.active == 1 && b.address.value == local_path("fixtures/index.html", "")? && b.notice.is_empty()
+        b.activate(0)?
+        assert b.tabs[0].page.title == "Two" && b.address.value == "https://example.org/two"
+        b.open("https://example.org/three", .Navigate)?
+        assert b.handle(.Key { key: 'l', ctrl: true, shift: false, alt: false })?
+        assert b.handle(.Text { value: "https://draft" })?
+        b.receive(b.request_id, reader_page("https://example.org/three", "<p>three</p>"))?
+        assert b.address.editing && b.address.value == "https://draft"
+        assert b.handle(.Key { key: 27, ctrl: false, shift: false, alt: false })?
+        assert b.address.value == "https://example.org/three"
+    }
+}
+
+test "local inline scripts update both the tab title and the selectable page" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(640, 480)
+        b.open("fixtures/crossing.html", .NewTab)?
+        assert b.tabs.len() == 1 && b.tabs[0].page.title == "Evening crossing (17)"
+        assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+        let text = b.tabs[0].selected()
+        assert text.contains("17 passengers aboard") && !text.contains("Counting passengers")
+        assert !text.contains("document.title")
+    }
+}
+
+test "replacing a selected address uses the new byte length and rejects multiline input" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 360)
+        b.open("fixtures/index.html", .NewTab)?
+        b.address.select_all()
+        let long_url = "https://example.org/"
+        long_url.push("a".repeat(8192 - long_url.len()))
+        assert b.handle(.Text { value: long_url.clone() })?
+        assert b.notice.is_empty() && b.address.value == long_url
+        assert b.handle(.Text { value: "b" })?
+        assert !b.notice.is_empty() && b.address.value == long_url
+        b.address.select_all()
+        assert b.handle(.Text { value: "https://example.org/\nextra" })?
+        assert !b.notice.is_empty() && b.address.value == long_url
+        assert b.handle(.Text { value: "https://example.org/" })?
+        assert b.notice.is_empty() && b.address.value == "https://example.org/"
+    }
+}

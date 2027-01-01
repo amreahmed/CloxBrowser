@@ -1,0 +1,293 @@
+namespace clox_desktop
+
+test "memory saver releases a background document and restores its title, scroll and history on selection" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(520, 300)
+        b.open("fixtures/ferry.html", .NewTab)?
+        assert b.scroll_by(120)?
+        b.open("fixtures/first-light.html", .Navigate)?
+        b.travel(-1)?
+        b.open("fixtures/index.html", .NewTab)?
+        assert b.handle(.Key { key: 's', ctrl: true, shift: true, alt: false })?
+        assert b.notice == "1 background tab went to sleep."
+        let tab = b.tabs[0]
+        assert tab.memory.sleeping && tab.page.doc.nodes.is_empty() && tab.page.styles.is_empty()
+        assert tab.page.title == "The last ferry" && tab.history.len() == 2 && tab.history[0].scroll == 120
+        assert !b.tabs[1].memory.sleeping
+        let _ = b.frame()?
+        assert b.accessibility()[3].name == "Sleeping: The last ferry"
+        assert b.tabs[0].memory.sleeping
+        assert b.handle(.Key { key: 9, ctrl: true, shift: false, alt: false })?
+        assert b.active == 0 && b.scroll() == 120 && !b.tabs[0].memory.sleeping
+        assert !b.layout.items.is_empty() && b.tabs[0].history.len() == 2
+        b.travel(1)?
+        assert b.tabs[0].page.title == "First light"
+    }
+}
+
+test "memory saver protects blurred input, changed controls, live scripts, media, pending loads and private tabs" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 360)
+        let doc = clox_engine.parse_local("<input value='before'>")?
+        let page = make_page("form.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.handle(.Text { value: "draft" })?
+        b.move_focus(false)?
+        assert !b.tabs[0].edited && b.tabs[0].memory.changed
+        let check = clox_engine.parse_local("<input type='checkbox'>")?
+        let box = make_page("checkbox.html", move check, mut b.fonts)?
+        b.commit(0, move box, .NewTab)?
+        b.move_focus(false)?
+        b.activate_control(false)?
+        b.open("fixtures/manifest.html", .NewTab)?
+        b.open("fixtures/first-light.html", .NewTab)?
+        b.tabs[3].page.doc.nodes[1].tag = "audio"
+        b.open("https://example.org/", .NewTab)?
+        b.open("fixtures/ferry.html", .NewTab)?
+        assert b.handle(.Key { key: 'm', ctrl: true, shift: true, alt: false })?
+        b.open("fixtures/index.html", .NewTab)?
+        b.sleep_background()
+        for tab in b.tabs { assert !tab.memory.sleeping }
+        assert b.tabs[0].page.doc.nodes[1].text == "draft" && b.tabs[1].page.doc.checked(1)
+        assert b.sleep_blocker(2) == "Interactive page" && b.sleep_blocker(3) == "Media"
+        assert b.sleep_blocker(4) == "Loading" && b.sleep_blocker(5) == "Keep awake"
+        b.tabs[5].memory.keep_awake = false
+        b.private_mode = true
+        b.sleep_background()
+        b.cycle_threshold()
+        assert b.saver.minutes == 0 && !b.tabs[5].memory.sleeping
+    }
+}
+
+test "memory saver protects submissions and keeps failed online wakes retryable without losing session data" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(500, 200)
+        let site = "https://example.org"
+        let url = "https://example.org/article"
+        let source = "<title>Article</title><p>Page text</p>".repeat(20)
+        b.open(url, .NewTab)?
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        assert b.scroll_by(75)?
+        let saved: Vec<clox_engine.StorageItem> = [clox_engine.StorageItem { key: "name", value: "old" }]
+        assert b.tabs[0].session.set(site, saved)
+        b.open("fixtures/index.html", .NewTab)?
+        b.tabs[1].pending = .Some(Pending { id: 91, url: url.clone(), destination: .Navigate, post: .Some("x=1") })
+        b.receive(91, reader_page(url.clone(), source))?
+        b.open("fixtures/index.html", .NewTab)?
+        b.sleep_background()
+        assert b.tabs[0].memory.sleeping && b.sleep_blocker(1) == "Form submission"
+        b.activate(0)?
+        let .Some(request) = b.next_request() else { assert false; return }
+        assert request.post is .None && request.url == url
+        b.receive(request.id, .Failed("offline"))?
+        assert b.notice == "offline" && b.tabs[0].memory.sleeping && b.tabs[0].page.title == "Article"
+        assert b.handle(.Resize { width: 480, height: 200 })?
+        let _ = b.frame()?
+        let _ = b.accessibility()
+        assert b.tabs[0].history[0].scroll == 75 && b.tabs[0].history.len() == 1
+        b.travel(0)?
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        assert b.scroll() == 75 && !b.tabs[0].memory.sleeping && b.tabs[0].history.len() == 1
+        assert b.tabs[0].session.items(site) == saved
+    }
+}
+
+test "lazy restore loads only the selected tab out of fifty, then honors close and cancellation" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let paths = Vec.filled(50, "fixtures/first-light.html")
+        paths[0] = "https://example.org/"
+        paths[1] = "fixtures/unavailable.html"
+        let b = Browser.new(480, 360)
+        b.restore_tabs(paths)?
+        assert b.active == 49 && b.tabs.len() == 50 && b.next_request() is .None
+        assert b.tabs[49].page.title == "First light" && !b.tabs[49].memory.sleeping
+        let _ = b.frame()?
+        let _ = b.accessibility()
+        for index in 0..49 { assert b.tabs[index].memory.sleeping }
+        b.close_tab(8)?
+        assert b.active == 48 && b.next_request() is .None
+        b.activate(0)?
+        let request = b.request_id
+        b.activate(0)?
+        assert b.request_id == request
+        assert b.handle(.Key { key: 27, ctrl: false, shift: false, alt: false })?
+        b.receive(request, reader_page("https://example.org/", "<p>Late</p>"))?
+        assert b.tabs[0].memory.sleeping && b.next_request() is .None
+        b.close_tab(0)?
+        assert b.active == 0 && b.tabs[0].memory.sleeping && b.notice.contains("Cannot read")
+        b.close_tab(0)?
+        assert b.active == 0 && !b.tabs[0].memory.sleeping && b.tabs.len() == 47
+    }
+}
+
+test "automatic memory saver preserves the recent pair and throttles actions and rapid reopens" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 320)
+        for _ in 0..5 { b.open("fixtures/first-light.html", .NewTab)? }
+        assert b.wake_at() is .None
+        let cycle = Event.Key { key: 'a', ctrl: true, shift: true, alt: false }
+        assert b.handle(cycle)? && b.saver.minutes == 30
+        assert b.handle(cycle)? && b.saver.minutes == 10 && b.wake_at() == .Some(30_000)
+        assert !b.process(.Poll, 570_000)?
+        assert b.process(.Poll, 600_000)?
+        assert b.tabs[0].memory.sleeping && !b.tabs[1].memory.sleeping
+        assert !b.process(.Poll, 629_999)?
+        assert b.process(.Poll, 630_000)?
+        assert b.tabs[1].memory.sleeping && !b.tabs[2].memory.sleeping && !b.tabs[3].memory.sleeping
+        b.activate(0)?
+        b.activate(2)?
+        b.activate(3)?
+        b.activate(4)?
+        assert !b.process(.Poll, 1_300_000)? && !b.tabs[0].memory.sleeping
+        assert b.process(.Poll, 2_430_000)? && b.tabs[0].memory.sleeping
+        assert b.handle(cycle)? && b.saver.minutes == 60
+        assert b.handle(cycle)? && b.saver.minutes == 0 && b.wake_at() is .None
+    }
+}
+
+test "memory saver panel accepts mouse, keyboard and wheel actions without exposing the page underneath" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 280)
+        b.open("fixtures/ferry.html", .NewTab)?
+        b.open("fixtures/first-light.html", .NewTab)?
+        let leaf = Event.Down { x: 455, y: 61 }
+        let enter = Event.Key { key: 13, ctrl: false, shift: false, alt: false }
+        assert b.handle(leaf)? && b.chrome == .MemoryPanel
+        let _ = b.frame()?
+        let focused = 0u64
+        for item in b.accessibility() {
+            if item.focused {
+                assert item.role == .Button && item.name == "Automatic sleep: Off"
+                focused += 1
+            }
+        }
+        assert focused == 1
+        assert b.handle(.Wheel { delta: 120 })? && b.saver.panel_row == 1 && b.scroll() == 0
+        assert b.handle(.Down { x: 240, y: SAVER_TOP + SAVER_ROW + 4 })?
+        assert b.tabs[0].memory.sleeping && b.chrome == .None
+        b.focus_chrome(.Address)
+        assert b.handle(.Key { key: 9, ctrl: false, shift: false, alt: false })?
+        assert b.chrome == .Memory && b.handle(enter)?
+        assert b.handle(.Key { key: 0x4000004d, ctrl: false, shift: false, alt: false })?
+        assert b.handle(.Key { key: 0x40000052, ctrl: false, shift: false, alt: false })?
+        let _ = b.frame()?
+        assert b.saver_first() > 0 && b.saver_label(b.saver.panel_row) == "Wake · The last ferry"
+        assert b.handle(enter)? && b.active == 0 && !b.tabs[0].memory.sleeping
+        assert b.handle(leaf)? && b.handle(.Resize { width: 210, height: 155 })?
+        assert b.chrome == .None && !b.saver_button()
+        let _ = b.frame()?
+    }
+}
+
+test "memory saver site rules cover the canonical origin only and fail closed" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 400)
+        for url in ["https://example.org/a", "https://example.org/b", "https://example.org:8443/c"] {
+            b.open(url, .NewTab)?
+            b.receive(b.request_id, reader_page(url.clone(), "<p>Station</p>"))?
+        }
+        b.activate(0)?
+        b.open_saver()
+        b.saver_action(3)?
+        assert b.awake_sites.len() == 1 && b.awake_sites[0] == "https://example.org"
+        b.sleep_background()
+        assert !b.tabs[1].memory.sleeping && b.sleep_blocker(1) == "Protected site"
+        assert b.tabs[2].memory.sleeping
+        b.toggle_site()
+        assert b.awake_sites.is_empty() && b.sleep_blocker(1).is_empty()
+        b.saver.site_rules_valid = false
+        b.sleep_background()
+        assert !b.tabs[1].memory.sleeping
+        b.private_mode = true
+        b.toggle_site()
+        assert b.awake_sites.is_empty() && !b.saver_button()
+    }
+}
+
+test "lazy restore reopens a saved tab list with only the selected document resident" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let temp = std.r#test.TempDir.with_prefix("tabs")?
+        let root = temp.path()
+        defer temp.close_quiet()
+        let paths = Vec.filled(50, "fixtures/first-light.html")
+        paths[0] = "https://example.org/news"
+        paths[23] = "fixtures/ferry.html"
+        {
+            let b = Browser.new(520, 360)
+            let lock = b.attach_profile(root)?
+            defer std.sys.Fs.close_quiet(move lock)
+            b.restore_tabs(paths)?
+            b.activate(23)?
+            assert b.scroll_by(120)?
+            b.sleep_background()
+            b.open_saver()
+            assert b.saver_label(4) == "Save tabs for lazy restore"
+            assert b.handle(.Down { x: 300, y: SAVER_TOP + SAVER_ROW * 4 + 2 })?
+            assert b.notice.contains("Saved 50 of 50") && b.tabs[0].memory.sleeping
+        }
+        let restored = Browser.new(520, 360)
+        let lock = restored.attach_profile(root)?
+        defer std.sys.Fs.close_quiet(move lock)
+        restored.restore_saved_tabs()?
+        assert restored.tabs.len() == 50 && restored.active == 23 && restored.scroll() == 120
+        assert restored.tabs[23].page.title == "The last ferry"
+        assert restored.tabs[49].page.title == "First light"
+        assert restored.next_request() is .None
+        for index in 0..50 {
+            assert restored.tabs[index].memory.sleeping == (index != 23)
+            assert restored.tabs[index].page.doc.nodes.is_empty() == (index != 23)
+        }
+        restored.activate(0)?
+        assert restored.next_request() is .Some(_)
+        restored.saver_action(5)?
+        assert restored.notice == "Saved tabs removed." && restored.tabs.len() == 50
+        assert !std.sys.Fs.exists(restored.profile_file("tabs.json") ?? "")?
+    }
+}
+
+test "lazy restore excludes protected pages, rejects damaged lists atomically and isolates private windows" {
+    provide { Sandbox, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("tabs")?
+        let root = temp.path()
+        defer temp.close_quiet()
+        let b = Browser.new(520, 300)
+        b.restore_saved_tabs()?
+        assert b.tabs.is_empty() && b.notice.contains("profile")
+        let lock = b.attach_profile(root)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let file = b.profile_file("tabs.json") ?? ""
+        b.open("fixtures/index.html", .NewTab)?
+        b.toggle_protection()
+        b.open("https://example.org/result?field=secret", .NewTab)?
+        b.receive(b.request_id, reader_page("https://example.org/result?field=secret", "<p>Posted</p>"))?
+        b.tabs[1].history[0].submitted = true
+        b.open("https://example.org/pending", .NewTab)?
+        b.open("fixtures/first-light.html", .NewTab)?
+        let doc = clox_engine.parse_local("<input>")?
+        let page = make_page("form.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.edit_field(.Replace("draft"))?
+        b.save_tabs()
+        let data = std.sys.Fs.read_text(file)?
+        assert b.notice.contains("Saved 1 of 5") && data.contains("First light")
+        assert !data.contains("example.org") && !data.contains("form.html") && !data.contains("draft")
+        let other = Browser.new(520, 300)
+        other.profile = b.profile.clone()
+        other.private_mode = true
+        other.restore_saved_tabs()?
+        assert other.tabs.is_empty()
+        other.open("fixtures/ferry.html", .NewTab)?
+        other.save_tabs()
+        other.forget_tabs()
+        assert std.sys.Fs.read_text(file)? == data
+        let broken = r#"{"active":0,"tabs":[{"path":"https://example.org/","title":"A","scroll":1},{"path":"relative.html","title":"B","scroll":0}]}"#
+        std.sys.write_text(file, broken)?
+        let fresh = Browser.new(520, 300)
+        fresh.profile = b.profile.clone()
+        fresh.restore_saved_tabs()?
+        assert fresh.tabs.is_empty() && fresh.notice.contains("No readable")
+        assert std.sys.Fs.read_text(file)? == broken
+    }
+}

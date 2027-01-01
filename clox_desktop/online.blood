@@ -1,0 +1,156 @@
+namespace clox_desktop
+
+// Each tab has at most one pending navigation. A stable request ID survives tab
+// reordering and makes a reply obsolete as soon as its tab closes or navigates.
+pub struct Pending {
+    id: u64,
+    url: str,
+    destination: Destination,
+    initiator: str = "",
+    form: bool = false,
+    post: Option<str> = .None,
+}
+
+pub enum WebResult {
+    Loaded { url: str, document: clox_engine.Document },
+    Rendered { url: str, renderer: u64, before: clox_engine.WebStorage, update: Update },
+    Failed(str),
+}
+
+fn is_web(value: str) -> bool {
+    let .Ok(colon) = try value.find(":") else { return false }
+    let scheme = value[..colon]
+    std.text.eq_ignore_ascii_case(scheme, "https") || std.text.eq_ignore_ascii_case(scheme, "http")
+}
+
+fn fetch_message(error: clox_net.FetchError) -> str {
+    match error {
+        .InvalidUrl => "Invalid web address. Enter an http:// or https:// URL.",
+        .Blocked => "Clox blocked this destination.",
+        .Network => "Could not reach the site. Check the address or connection.",
+        .Timeout => "The site took too long to respond.",
+        .Tls => "Could not verify the secure connection.",
+        .Redirect => "Could not follow this site's redirects.",
+        .Status(code) => "The site returned HTTP $code.",
+        .TooLarge => "The page exceeds the ${clox_net.MAX_DOCUMENT_BYTES / 1_048_576} MiB limit.",
+        .FormTooLarge => "The form data exceeds the ${clox_net.MAX_FORM_BYTES / 1024} KiB limit.",
+        .UnsupportedType => "Unsupported document type or encoding.",
+        .UnsupportedCharset => "Clox does not support this page's character encoding.",
+        .InvalidUtf8 => "The page contains invalid UTF-8 text.",
+    }
+}
+
+fn read_document(source: str) -> clox_engine.Document fails { clox_engine.RenderError } {
+    let doc = clox_engine.read_web(source)?
+    doc.css = r#"body { margin: 24px; background: #fdfcf9; color: #222e41; font-size: 19px }
+        h1, h2, h3, h4, h5, h6 { font-family: sans-serif; color: #19263b }
+        h1 { font-size: 34px }
+        h2 { font-size: 26px }
+        a { color: #344fc5 }"#
+    doc
+}
+
+const EMPTY_READER: str = "Reader found no visible text. This site may require JavaScript."
+
+fn has_text(nodes: [clox_engine.Node]) -> bool {
+    for node in nodes {
+        if node.tag == "#text" && !node.text.trim_view().is_empty() { return true }
+    }
+    false
+}
+
+fn reader_page(move url: str, source: str) -> WebResult {
+    let doc = read_document(source) catch {
+        error => return .Failed("Could not read the page ($error)."),
+    }
+    if !has_text(doc.nodes) { return .Failed(EMPTY_READER) }
+    .Loaded { url: move url, document: move doc }
+}
+
+fn Browser.request(mut b: Browser, input: str, destination: Destination)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let url = clox_net.resolve("", input) catch {
+        error => {
+            b.notice = fetch_message(error)
+            return
+        },
+    }
+    let target = destination
+    if destination is .NewTab {
+        // Keep a retryable address even when the first request in a new tab fails.
+        let doc = clox_engine.read_web("")?
+        let blank = make_page(url.clone(), move doc, mut b.fonts)?
+        b.commit(b.active, move blank, .NewTab)?
+        target = .History(0)
+    }
+    b.unfocus()
+    b.request_id += 1
+    b.tabs[b.active].pending = .Some(Pending { id: b.request_id, url, destination: target })
+}
+
+fn Browser.next_request(b: Browser) -> Option<Pending> {
+    for offset in 0..b.tabs.len() {
+        let index = (b.active + offset) % b.tabs.len()
+        if b.tabs[index].pending is .Some(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+fn Browser.owner(b: Browser, id: u64) -> Option<u64> {
+    for index in 0..b.tabs.len() {
+        if b.tabs[index].pending is .Some(p) {
+            if p.id == id { return .Some(index) }
+        }
+    }
+    .None
+}
+
+fn Browser.receive(mut b: Browser, id: u64, move result: WebResult) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    let .Some(index) = b.owner(id) else { return }
+    let .Some(p) = b.tabs[index].pending else { return }
+    let destination = p.destination
+    let submitted = p.form || p.post is .Some(_)
+    b.tabs[index].pending = .None
+    match move result {
+        .Failed(message) => {
+            b.tabs[index].load_error = message.clone()
+            if index == b.active { b.notice = message }
+            return
+        },
+        .Loaded { url, document } => {
+            let previous = b.fonts.file_count()
+            let page = make_page(move url, move document, mut b.fonts)?
+            b.commit(index, move page, destination)?
+            // A newly available fallback can change the active page's line breaks.
+            if index != b.active && b.fonts.file_count() != previous { b.reflow()? }
+        },
+        .Rendered { url, renderer, before, update } => {
+            let previous = b.fonts.file_count()
+            let origin = clox_net.origin(url) ?? return
+            let .Some(snapshot) = update.view_data.take() else { return }
+            let styles = std.mem.take(mut snapshot.styles)
+            let .Ok(doc) = try snapshot.document() else {
+                b.tabs[index].load_error = RENDERER_ERROR
+                if index == b.active { b.notice = RENDERER_ERROR }
+                return
+            }
+            clox_local.load_fonts(mut b.fonts, doc, styles)?
+            let title = page_title(url, doc)
+            let keep = !update.events.is_empty() || update.deadline is .Some(_) || !doc.fields.is_empty()
+            let page = Page {
+                path: move url, title, doc: move doc, styles: move styles, active_web: !update.reader,
+                renderer: if keep { renderer } else { 0 }, events: move update.events, deadline: update.deadline,
+            }
+            b.commit(index, move page, destination)?
+            if !update.reader { b.publish_storage(index, origin, before, update.storage) }
+            if index != b.active && b.fonts.file_count() != previous { b.reflow()? }
+        },
+    }
+    if submitted {
+        let cursor = b.tabs[index].cursor
+        b.tabs[index].history[cursor].submitted = true
+    }
+}

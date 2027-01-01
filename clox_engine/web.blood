@@ -1,0 +1,310 @@
+namespace clox_engine
+
+// Top-level web scripts share this budget across inline and external
+// sources. Callbacks, eval and worker payloads retain their own limits.
+const MAX_WEB_SCRIPT_BYTES: u64 = 65_536
+
+// The renderer can describe a request. Only the browser resolves a destination
+// and checks the response type, origin and redirects.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Resource {
+    pub href: str,
+    pub script: bool,
+    pub media: bool = false,
+    pub image: bool = false,
+}
+
+pub fn Resource.permitted(item: Resource, policy: clox_core.WebPolicy) -> bool {
+    if item.media {
+        if item.script { return false }
+        return if item.image { policy.images } else { policy.media }
+    }
+    if item.image { return false }
+    if item.script { policy.scripts } else { policy.styles }
+}
+
+priv struct SourcePart {
+    script: bool,
+    request: Option<u64> = .None,
+    inline: str = "",
+}
+
+pub struct WebSource {
+    pub resources: Vec<Resource> = [],
+    parts: Vec<SourcePart> = [],
+    media_nodes: Vec<u64> = [],
+    missing_script: bool = false,
+    inline_script_bytes: u64 = 0,
+    doc: Document = Document { nodes: [], css: "" },
+}
+
+pub fn WebSource.has_password(prepared: WebSource) -> bool {
+    for field in prepared.doc.fields {
+        if field.kind == .Password { return true }
+    }
+    false
+}
+
+fn WebTag.raw(tag: WebTag, name: str) -> view str from { tag } {
+    for (key, value) in tag.attributes {
+        if key == name { return value }
+    }
+    ""
+}
+
+fn WebTag.has(tag: WebTag, name: str) -> bool {
+    for (key, _) in tag.attributes {
+        if key == name { return true }
+    }
+    false
+}
+
+fn WebTag.value(tag: WebTag, name: str) -> str {
+    let result = ""
+    web_text(mut result, tag.raw(name))
+    result
+}
+
+fn WebTag.keyword(tag: WebTag, name: str) -> str {
+    std.text.ascii_lower_str(tag.value(name).trim())
+}
+
+priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fails { RenderError } {
+    let script = tag.name == "script"
+    let kind = tag.keyword("type")
+    if script {
+        if kind == "module" { page.missing_script = true; return }
+        if !kind.is_empty() && kind != "text/javascript" && kind != "application/javascript" { return }
+    } else {
+        if !kind.is_empty() && kind != "text/css" { return }
+        let media = tag.keyword("media")
+        if !media.is_empty() && media != "all" && media != "screen" { return }
+        if tag.name == "link" && tag.keyword("rel") != "stylesheet" { return }
+    }
+    let external = tag.name == "link" || (script && tag.has("src"))
+    let policy = page.doc.policy
+    let allowed = if script {
+        if external { policy.scripts } else { policy.inline_scripts }
+    } else {
+        if external { policy.styles } else { policy.inline_styles }
+    }
+    if !allowed || tag.has("integrity") || tag.has("disabled") {
+        if script { page.missing_script = true }
+        return
+    }
+    if page.parts.len() >= 256 { fail .Limit }
+    if external {
+        let href = web_href(tag.raw(if script { "src" } else { "href" }))
+        if href.is_empty() || page.resources.len() >= 8 {
+            if script { page.missing_script = true }
+            return
+        }
+        page.parts.push(SourcePart { script, request: .Some(page.resources.len()) })
+        page.resources.push(Resource { script, href: move href })
+    } else if !code.is_empty() {
+        // Keep the source slot, but only copy code we can use. Overrunning
+        // the script budget blocks execution of earlier scripts too.
+        let retain = if script {
+            page.inline_script_bytes += code.len()
+            page.inline_script_bytes <= MAX_WEB_SCRIPT_BYTES
+        } else { code.len() < 65536 }
+        let inline = if retain { code.to_owned() } else { "" }
+        page.parts.push(SourcePart { script, inline: move inline })
+    }
+}
+
+priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, source: str, mut at: u64)
+        fails { RenderError } {
+    let name = tag.name
+    let tree_parent = reader.tree.parent
+    let media = name == "img" || name == "audio" || name == "video"
+    if name == "body" && tag.closing { return }
+    let control = name == "input" || name == "textarea" || name == "select" || name == "button"
+    if void_tag(name) && name != "br" && !control && !media { return }
+    // Keep ordinary inline wrappers transparent for text flow. Retain named
+    // wrappers as DOM nodes so that styles and getElementById can target them.
+    if name != "body" && name != "form" && name != "label" && !control && !media && !supported_tag(name) {
+        let block = match name {
+            "table" | "tr" | "td" | "th" | "pre" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
+            _ => false,
+        }
+        if !block && !tag.closing && !tag.has("id") && !tag.has("class") && !tag.has("style") { return }
+    }
+    if tag.closing {
+        HtmlTree.close(mut reader.tree, name)
+        return
+    }
+    if reader.tree.nodes[tree_parent].tag == "button" { fail .UnsupportedHtml }
+    let id = if name == "body" { 1u64 } else { reader.tree.nodes.len() }
+    let node = Node {
+        parent: 0, tag: name.clone(), href: tag.href.clone(), rtl: tag.rtl, auto_dir: tag.auto_dir,
+        id: tag.value("id"), classes: tag.value("class"), inline_style: tag.value("style"),
+    }
+    let form = parent_form(reader.tree.nodes, tree_parent)
+    if name == "form" {
+        if form != 0 { fail .UnsupportedHtml }
+        if page.doc.web_forms.len() >= 64 { fail .Limit }
+        page.doc.web_forms.push(web_form(tag, id))
+    }
+    let submit_input = false
+    if control {
+        let ancestor = tree_parent
+        while ancestor != 0 {
+            if reader.tree.nodes[ancestor].tag == "a" { fail .UnsupportedHtml }
+            ancestor = reader.tree.nodes[ancestor].parent
+        }
+        if !page.doc.web_control(tag, form, id, source, mut at, mut node)? { return }
+        submit_input = name == "input" && node.tag == "button"
+    }
+    if tag.has("lang") {
+        let language = tag.value("lang")
+        if language.len() <= 128 { page.doc.languages.insert(id, move language) }
+    }
+    if tag.has("title") || tag.has("aria-label") || tag.has("aria-labelledby") || tag.has("alt") {
+        let title: Option<str> = if tag.has("title") { .Some(tag.value("title")) } else { .None }
+        page.doc.labels.push(Label {
+            node: id, title, name: tag.value(if tag.has("aria-label") { "aria-label" } else { "alt" }),
+            labelled_by: tag.value("aria-labelledby"),
+        })
+    }
+    if name == "body" {
+        if node.rtl is .None && !node.auto_dir {
+            node.rtl = reader.tree.nodes[1].rtl
+            node.auto_dir = reader.tree.nodes[1].auto_dir
+        }
+        reader.tree.nodes[1] = move node
+        return
+    }
+    if media {
+        node.dimension("width", tag.raw("width"))
+        node.dimension("height", tag.raw("height"))
+        node.href = tag.value("src").trim()
+        node.media_controls = name != "img" && tag.has("controls")
+        if name != "img" { let _ = head_text(source, mut at, name) }
+        HtmlTree.append(mut reader.tree, move node)?
+        if name == "img" { reader.text(tag.alt)? }
+        else if reader.tree.nodes[id].media_controls { reader.text("Play / pause")? }
+        HtmlTree.close(mut reader.tree, name)
+        return
+    }
+    HtmlTree.append(mut reader.tree, move node)?
+    if submit_input {
+        let value = reader.tree.nodes[id].text
+        let caption = if value.is_empty() { "Submit" } else { value.clone() }
+        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: move caption })?
+        HtmlTree.close(mut reader.tree, "button")
+    }
+}
+
+/// Parse once inside the renderer. No script runs and no request leaves the
+/// renderer until the entire document has been checked for an unsupported policy.
+pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolicy {}) -> WebSource fails { RenderError } {
+    let reader = Reader.new(source)?
+    reader.allow_style = policy.inline_styles
+    let page = WebSource {}
+    page.doc.policy = policy
+    let at = 0u64
+    loop {
+        let .Some(tag) = reader.next_tag(source, mut at, true)? else { break }
+        if tag.name == "meta" && tag.keyword("http-equiv") == "content-security-policy" {
+            fail .UnsupportedHtml
+        }
+        if tag.name == "base" && (tag.has("href") || tag.has("target")) { fail .UnsupportedHtml }
+        match tag.name {
+            "script" | "style" | "title" | "iframe" | "noscript" | "noembed" | "xmp" => {
+                if tag.closing { continue }
+                let start = at
+                let raw = head_text(source, mut at, tag.name)
+                if reader.skip_depth > 0 || tag.hidden || start + raw.len() == source.len() { continue }
+                if tag.name == "title" && reader.title.is_empty() { reader.title = web_title(raw) }
+                if tag.name == "script" || tag.name == "style" { page.include(tag, raw)? }
+            },
+            "link" => {
+                if reader.skip_depth == 0 && !tag.closing { page.include(tag, "")? }
+            },
+            "textarea" if reader.skip_depth > 0 || reader.in_head || tag.hidden => {
+                if !tag.closing { let _ = head_text(source, mut at, tag.name) }
+            },
+            _ => {
+                if !reader.omit(tag, true) { page.element(mut reader, tag, source, mut at)? }
+            },
+        }
+    }
+    page.doc.nodes = move reader.tree.nodes
+    // Preserve script and stylesheet slots when a page has many pictures.
+    for i in 0..page.doc.nodes.len() {
+        if !page.doc.nodes[i].media_element() { continue }
+        let href = std.mem.take(mut page.doc.nodes[i].href)
+        let image = page.doc.nodes[i].tag == "img"
+        if href.starts_with("data:") {
+            if (image && !policy.data_images) || (!image && !policy.data_media) { continue }
+            add_media(mut page.doc.media, i, page.doc.nodes[i].tag, href)
+        } else if !href.is_empty() && href.len() <= 8192 && page.resources.len() < 8 {
+            let request = Resource { href: move href, script: false, media: true, image }
+            if !request.permitted(policy) { continue }
+            page.media_nodes.push(i)
+            page.resources.push(move request)
+        }
+    }
+    page.doc.title = move reader.title
+    page.doc.normalize_radios()
+    page
+}
+
+/// Empty response slots stand for blocked or unavailable resources. Execute
+/// separate script sources, in order, only after all responses have arrived.
+pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebStorage)
+        -> Document fails { RenderError } {
+    if bodies.len() != prepared.resources.len() { fail .InvalidHtml }
+    let doc = move prepared.doc
+    let first = bodies.len() - prepared.media_nodes.len()
+    for i in 0..prepared.media_nodes.len() {
+        let node = prepared.media_nodes[i]
+        add_media(mut doc.media, node, doc.nodes[node].tag, bodies[first + i])
+    }
+    doc.storage = move storage
+    apply_sources(mut doc, prepared.parts, bodies, prepared.missing_script, prepared.inline_script_bytes)
+    doc
+}
+
+priv fn source_text(part: SourcePart, bodies: [str]) -> view str from { part, bodies } {
+    if part.request is .Some(index) { return bodies[index] }
+    part.inline
+}
+
+priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], skipped_script: bool,
+                      inline_script_bytes: u64) {
+    let missing_script = skipped_script
+    let scripts: Vec<view str> = []
+    let external_script = false
+    let bytes = inline_script_bytes
+    for i in 0..parts.len {
+        let code = source_text(parts[i], bodies)
+        if code.is_empty() {
+            if parts[i].script && parts[i].request is .Some(_) { missing_script = true }
+            continue
+        }
+        if parts[i].script {
+            if parts[i].request is .Some(_) {
+                external_script = true
+                bytes += code.len()
+            }
+            if bytes <= MAX_WEB_SCRIPT_BYTES { scripts.push(code) }
+        } else if doc.css.len() + code.len() + 1 <= 65536 {
+            if !doc.css.is_empty() { doc.css.push("\n") }
+            doc.css.push(code)
+        }
+    }
+    // A script expected to cancel submit may have failed to install. In that
+    // case retain the static document but prevent accidental form navigation.
+    if bytes > MAX_WEB_SCRIPT_BYTES {
+        if !missing_script && !external_script && doc.simple_search() {
+            doc.web_forms[0].hidden = []
+            doc.web_forms[0].query_only = true
+            doc.fields[0].required = true
+        } else { doc.web_forms = [] }
+    } else if (!scripts.is_empty() && (try run_scripts(mut doc, scripts)) is .Err(_)) || missing_script {
+        doc.web_forms = []
+    }
+}

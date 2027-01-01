@@ -1,0 +1,421 @@
+namespace clox_engine
+
+// Exact integer arithmetic. Reject a result outside the supported subset
+// before it can become an imprecise number or trap the host.
+fn safe_number(n: i64) -> ScriptValue fails { RenderError } {
+    if n < -9007199254740991 || n > 9007199254740991 { fail .Limit }
+    .Number(n)
+}
+
+// Retain the fast exact-integer representation for array indices and timers.
+fn numeric_result(n: f64) -> ScriptValue {
+    if n.is_nan() { return .NaN }
+    if n >= -9007199254740991.0 && n <= 9007199254740991.0 && n == n.trunc() {
+        return .Number(n.to_i64())
+    }
+    .Decimal(n)
+}
+
+fn ScriptValue.numeric(value: ScriptValue) -> f64 fails { RenderError } {
+    match value {
+        .Decimal(n) => n,
+        .NaN | .Undefined => std.f64.NAN,
+        .Text(text) if !text.trim_view().is_empty() => std.num.parse_f64(text.trim_view()) ?? std.f64.NAN,
+        _ => value.integer()?.to_f64(),
+    }
+}
+
+fn ScriptValue.as_text(move value: ScriptValue) -> str {
+    match move value {
+        .Text(text) => text,
+        .Number(n) => "$n",
+        .Decimal(n) => {
+            if n == std.f64.INFINITY { "Infinity" }
+            else if n == -std.f64.INFINITY { "-Infinity" }
+            else { "$n" }
+        },
+        .ErrorType(name) => name,
+        .NaN => "NaN",
+        .Boolean(b) => if b { "true" } else { "false" },
+        .Null => "null",
+        .Undefined => "undefined",
+        .Element(_) => "[object HTMLElement]",
+        .Elements(_) => "[object NodeList]",
+        .Event => "[object Event]",
+        .Function { body, .. } => body,
+        .Object(_) => "[object Object]",
+    }
+}
+
+fn ScriptValue.nullish(value: ScriptValue) -> bool {
+    value is .Null || value is .Undefined
+}
+
+fn ScriptValue.truthy(value: ScriptValue) -> bool {
+    match value {
+        .Text(text) => !text.is_empty(),
+        .Number(n) => n != 0,
+        .Boolean(b) => b,
+        .Null | .Undefined | .NaN => false,
+        _ => true,
+    }
+}
+
+priv fn ScriptValue.type_name(value: ScriptValue) -> str {
+    match value {
+        .Text(_) => "string",
+        .Number(_) | .Decimal(_) | .NaN => "number",
+        .Boolean(_) => "boolean",
+        .Undefined => "undefined",
+        .Function { .. } => "function",
+        _ => "object",
+    }
+}
+
+fn ScriptValue.integer(value: ScriptValue) -> i64 fails { RenderError } {
+    match value {
+        .Number(n) => n,
+        .Boolean(b) => if b { 1 } else { 0 },
+        .Null => 0,
+        .Text(text) => {
+            let trimmed = text.trim_view()
+            if trimmed.is_empty() { return 0 }
+            let n = std.num.parse_i64(trimmed) ?? fail .UnsupportedScript
+            let _ = safe_number(n)?
+            n
+        },
+        _ => fail .UnsupportedScript,
+    }
+}
+
+priv fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
+    if a.nullish() {
+        if !strict { return b.nullish() }
+        return (a is .Null && b is .Null) || (a is .Undefined && b is .Undefined)
+    }
+    if b.nullish() { return false }
+    if a is .Number(x) && b is .Number(y) { return x == y }
+    if a is .Decimal(x) && b is .Decimal(y) { return x == y }
+    if a is .ErrorType(x) && b is .ErrorType(y) { return x == y }
+    if a is .Boolean(x) && b is .Boolean(y) { return x == y }
+    if a is .Text(x) && b is .Text(y) { return x == y }
+    if a is .Element(x) && b is .Element(y) { return x == y }
+    if a is .Object(x) && b is .Object(y) { return x == y }
+    if a is .Function { id: x, .. } && b is .Function { id: y, .. } { return x == y }
+    if a is .Event && b is .Event { return true }
+    if strict { return false }
+    let .Ok(x) = try a.numeric() else { return false }
+    let .Ok(y) = try b.numeric() else { return false }
+    x == y
+}
+
+fn Script.operate(s: Script, op: str, move left: ScriptValue, move right: ScriptValue) -> ScriptValue fails { RenderError } {
+    if op == "instanceof" {
+        let .ErrorType(name) = right else { fail .UnsupportedScript }
+        if left is .Object(id) { return .Boolean(s.objects[id].exception == name) }
+        return .Boolean(false)
+    }
+    let both_objects = left is .Object(_) && right is .Object(_)
+    if op != "===" && op != "!==" && !(both_objects && (op == "==" || op == "!=")) {
+        left = s.primitive(move left)
+        right = s.primitive(move right)
+    }
+    if op == "+" && (left is .Text(_) || right is .Text(_)) {
+        let text = left.as_text()
+        text.push(right.as_text())
+        return .Text(move text)
+    }
+    if op == "==" || op == "!=" || op == "===" || op == "!==" {
+        let same = equal_values(left, right, op.len() == 3)
+        return .Boolean(if op.byte(0) == '!' { !same } else { same })
+    }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        if left is .NaN || right is .NaN { return .Boolean(false) }
+        let order = if left is .Text(x) && right is .Text(y) {
+            std.text.cmp(x, y)
+        } else {
+            let a = left.numeric()?
+            let b = right.numeric()?
+            return .Boolean(match op {
+                "<" => a < b, ">" => a > b, "<=" => a <= b, _ => a >= b,
+            })
+        }
+        return .Boolean(match op {
+            "<" => order is .Less,
+            ">" => order is .Greater,
+            "<=" => !(order is .Greater),
+            _ => !(order is .Less),
+        })
+    }
+    if left is .NaN || right is .NaN { return .NaN }
+    if left is .Decimal(_) || right is .Decimal(_) || left is .Text(_) || right is .Text(_)
+            || left is .Undefined || right is .Undefined || op == "/" {
+        let x = left.numeric()?
+        let y = right.numeric()?
+        return numeric_result(match op {
+            "+" => x + y, "-" => x - y, "*" => x * y, "/" => x / y,
+            "%" => x % y,
+            _ => fail .UnsupportedScript,
+        })
+    }
+    let a = left.integer()?
+    let b = right.integer()?
+    match op {
+        "+" => safe_number(a + b)?,
+        "-" => safe_number(a - b)?,
+        "*" => safe_number(std.i64.checked_mul(a, b) ?? fail .Limit)?,
+        "%" if b == 0 => .NaN,
+        "%" if b != 0 => .Number(a % b),
+        _ => fail .UnsupportedScript,
+    }
+}
+
+fn Script.enter(mut s: Script) fails { RenderError } {
+    if s.nesting >= 48 { fail .Limit }
+    s.nesting += 1
+}
+
+// Reads of earlier results count against the same task budget as literals.
+fn Script.charge(mut s: Script, value: ScriptValue) fails { RenderError } {
+    let bytes = match value {
+        .Text(text) => text.len(),
+        .Elements(nodes) => nodes.len() * 8,
+        .Function { params, body, self_name, .. } => {
+            let size = body.len() + self_name.len()
+            for param in params { size += param.len() }
+            size
+        },
+        .Object(id) => {
+            if s.objects[id].boxed is .Some(item) && item is .Text(text) { text.len() } else { 17u64 }
+        },
+        _ => 17u64,
+    }
+    if bytes > s.bytes_left { fail .Limit }
+    s.bytes_left -= bytes
+}
+
+priv fn Script.template_literal(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    s.at += 1
+    let text = ""
+    while !s.string_part('`', mut text)? {
+        if s.take('}')? { fail .ScriptSyntax }
+        let item = s.binary(doc, 0)?
+        if !s.take('}')? { fail .ScriptSyntax }
+        if !s.skipping() {
+            let part = s.primitive(move item).as_text()
+            if text.len() + part.len() > s.bytes_left { fail .Limit }
+            text.push(part)
+        }
+    }
+    .Text(move text)
+}
+
+priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    s.skip()?
+    if s.at == s.source.len() { fail .UnsupportedScript }
+    let start = s.at
+    let c = s.source.byte(start)
+    if c == '"' || c == '\'' { return .Text(s.quoted()?) }
+    if c == '`' { return s.template_literal(doc)? }
+    if std.text.is_ascii_digit(c) || c == '.' {
+        s.at = s.source.skip_bytes(start, std.text.is_ascii_digit)
+        if s.at > start + 1 && c == '0' { fail .UnsupportedScript }
+        if s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "e") || s.source.matches_at(s.at, "E") {
+            if s.source.matches_at(s.at, ".") {
+                s.at = s.source.skip_bytes(s.at + 1, std.text.is_ascii_digit)
+            }
+            if s.source.matches_at(s.at, "e") || s.source.matches_at(s.at, "E") {
+                s.at += 1
+                if s.source.matches_at(s.at, "-") || s.source.matches_at(s.at, "+") { s.at += 1 }
+                s.at = s.source.skip_bytes(s.at, std.text.is_ascii_digit)
+            }
+            return numeric_result(std.num.parse_f64(s.source[start..s.at]) ?? fail .UnsupportedScript)
+        }
+        let n = std.num.parse_i64(s.source[start..s.at]) ?? fail .Limit
+        return safe_number(n)?
+    }
+    if c == '[' || c == '{' { return s.literal(doc, c == '[')? }
+    let name = s.name()?
+    if name == "true" || name == "false" { return .Boolean(name == "true") }
+    if name == "null" { return .Null }
+    if name == "undefined" { return .Undefined }
+    if name == "NaN" { return .NaN }
+    if name == "Infinity" { return .Decimal(std.f64.INFINITY) }
+    if name == "ReferenceError" || name == "SyntaxError" || name == "TypeError" || name == "DOMException" {
+        return .ErrorType(move name)
+    }
+    if name == "function" {
+        s.skip()?
+        let function_name = if s.source.matches_at(s.at, "(") { "" } else { s.name()? }
+        return s.function_literal(doc, function_name, false)?
+    }
+    if name == "new" {
+        let constructor = s.name()?
+        if !s.take('(')? { fail .UnsupportedScript }
+        return s.construct(doc, constructor, true)?
+    }
+    if name == "Number" && s.take('.')? {
+        return match s.name()? {
+            "NaN" => .NaN,
+            "MAX_VALUE" => .Decimal(std.f64.MAX),
+            "MIN_VALUE" => .Decimal(std.f64.from_bits(1)),
+            "POSITIVE_INFINITY" => .Decimal(std.f64.INFINITY),
+            "NEGATIVE_INFINITY" => .Decimal(-std.f64.INFINITY),
+            "MAX_SAFE_INTEGER" => .Number(9007199254740991),
+            "MIN_SAFE_INTEGER" => .Number(-9007199254740991),
+            "EPSILON" => .Decimal(std.f64.EPSILON),
+            _ => fail .UnsupportedScript,
+        }
+    }
+    if name == "setTimeout" || name == "setInterval" { return s.schedule(doc, name == "setInterval")? }
+    if name == "localStorage" || name == "sessionStorage" {
+        return s.storage_call(doc, name == "localStorage")?
+    }
+    if name == "navigator" && s.take('.')? {
+        let property = s.name()?
+        if s.skipping() { return .Undefined }
+        if property == "language" { return .Text("en-US") }
+        if property != "languages" { fail .UnsupportedScript }
+        let object = ScriptObject { props: Map.new(), length: .Some(1) }
+        object.props.insert("0", .Text("en-US"))
+        return s.allocate_object(move object)?
+    }
+    if name == "document" || s.starts_dom(name)? { return s.dom_value(doc, name)? }
+    if reserved_name(name) { fail .UnsupportedScript }
+    if s.take('(')? { return s.invoke(doc, name)? }
+    if s.skipping() { return .Undefined }
+    let .Ok(binding) = try s.binding(name) else { return s.raise("ReferenceError", "ReferenceError")? }
+    binding.value.clone()
+}
+
+priv fn Script.prefix(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    s.skip()?
+    if s.take('(')? {
+        let value = s.binary(doc, 0)?
+        if !s.take(')')? { fail .UnsupportedScript }
+        return s.properties(doc, move value)?
+    }
+    if s.take('!')? { return .Boolean(!s.binary(doc, 8)?.truthy()) }
+    if s.take_keyword("void")? {
+        let _ = s.binary(doc, 8)?
+        return .Undefined
+    }
+    if s.take_keyword("typeof")? { return .Text(s.binary(doc, 8)?.type_name()) }
+    if s.source.matches_at(s.at, "++") || s.source.matches_at(s.at, "--") { fail .UnsupportedScript }
+    let negative = s.take('-')?
+    if negative || s.take('+')? {
+        let value = s.binary(doc, 8)?
+        if s.skipping() { return .Undefined }
+        let n = s.primitive(move value).numeric()?
+        return numeric_result(if negative { -n } else { n })
+    }
+    if s.terms >= 128 { fail .Limit }
+    s.terms += 1
+    let value = s.atom(doc)?
+    s.charge(value)?
+    s.properties(doc, move value)?
+}
+
+priv fn Script.infix(s: Script) -> str {
+    if s.at == s.source.len() { return "" }
+    match s.source.byte(s.at) {
+        '+' => "+",
+        '-' => "-",
+        '*' => "*",
+        '/' => "/",
+        '%' => "%",
+        '<' => if s.source.matches_at(s.at, "<=") { "<=" } else { "<" },
+        '>' => if s.source.matches_at(s.at, ">=") { ">=" } else { ">" },
+        '=' if s.source.matches_at(s.at, "===") => "===",
+        '!' if s.source.matches_at(s.at, "!==") => "!==",
+        '=' if s.source.matches_at(s.at, "==") => "==",
+        '!' if s.source.matches_at(s.at, "!=") => "!=",
+        '&' if s.source.matches_at(s.at, "&&") => "&&",
+        '|' if s.source.matches_at(s.at, "||") => "||",
+        '?' if s.source.matches_at(s.at, "??") => "??",
+        _ => "",
+    }
+}
+
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "||" | "??" => 2,
+        "&&" => 3,
+        "==" | "!=" | "===" | "!==" => 4,
+        "<" | ">" | "<=" | ">=" | "instanceof" => 5,
+        "+" | "-" => 6,
+        "*" | "/" | "%" => 7,
+        _ => 0,
+    }
+}
+
+// Parse both branches, evaluating only the selected one. Recursion follows
+// precedence levels or explicit nesting, never the length of a flat chain.
+priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue fails { RenderError } {
+    s.enter()?
+    if minimum == 0 {
+        s.skip()?
+        let start = s.at
+        let end = s.source.skip_bytes(start) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '$' }
+        if end > start && !std.text.is_ascii_digit(s.source.byte(start)) {
+            s.at = end
+            s.skip()?
+            if s.source.matches_at(s.at, "=") && !s.source.matches_at(s.at, "==") && !s.source.matches_at(s.at, "=>") {
+                let name = s.source[start..end].clone()
+                if reserved_name(name) { fail .UnsupportedScript }
+                s.at += 1
+                let value = s.binary(doc, 0)?
+                if !s.skipping() { s.assign_binding(move name, value.clone())? }
+                s.nesting -= 1
+                return value
+            }
+            s.at = start
+        }
+    }
+    let value = s.prefix(doc)?
+    let skip = s.skip_effects
+    let logical = false
+    let coalescing = false
+    loop {
+        s.skip()?
+        let op = if minimum <= 5 && s.take_keyword("instanceof")? { "instanceof" } else { s.infix() }
+        let level = precedence(op)
+        if level == 0 || level < minimum { break }
+        if op != "instanceof" { s.at += op.len() }
+        // Parentheses start a fresh expression where either family is legal.
+        if op == "&&" || op == "||" { logical = true }
+        if op == "??" { coalescing = true }
+        if logical && coalescing { fail .ScriptSyntax }
+        let short = (op == "&&" && !value.truthy()) || (op == "||" && value.truthy())
+                || (op == "??" && !value.nullish())
+        s.skip_effects = skip || short
+        let right = s.binary(doc, if op == "??" { 4u64 } else { level + 1 })?
+        s.skip_effects = skip
+        if short || s.skipping() { continue }
+        if op == "&&" || op == "||" || op == "??" {
+            value = move right
+        } else {
+            value = s.operate(op, move value, move right)?
+        }
+    }
+    if minimum == 0 && s.take('?')? {
+        let condition = value.truthy()
+        s.skip_effects = skip || !condition
+        let yes = s.binary(doc, 0)?
+        if !s.take(':')? { fail .UnsupportedScript }
+        s.skip_effects = skip || condition
+        let no = s.binary(doc, 0)?
+        s.skip_effects = skip
+        value = if condition { move yes } else { move no }
+    }
+    s.nesting -= 1
+    value
+}
+
+fn Script.expression(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    let terms = s.terms
+    s.terms = 0
+    let result = s.binary(doc, 0)?
+    s.terms = terms
+    result
+}

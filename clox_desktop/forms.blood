@@ -1,0 +1,305 @@
+namespace clox_desktop
+
+fn Tab.field(tab: Tab) -> u64 {
+    let node = tab.focused_link
+    if node == 0 || !tab.page.doc.nodes[node].is_value() { return 0 }
+    let kind = tab.page.doc.control_kind(node)
+    if kind == .Text || kind == .Textarea || kind == .Password { node } else { 0 }
+}
+
+// Use the same DOM positions as page text. The field value lives in the
+// document, including while its tab has no layout.
+fn Tab.select_field(mut tab: Tab, anchor: u64, caret: u64) {
+    let start = tab.focused_link << 32
+    tab.selection = clox_engine.Selection { anchor: start | anchor, focus: start | caret }
+}
+
+fn Browser.refresh_field(mut b: Browser, node: u64, caret: u64) {
+    let page = b.tabs[b.active].page
+    clox_engine.refresh_input(mut b.layout, page.doc, page.styles, b.fonts, node, caret)
+}
+
+fn Browser.blur_page(mut b: Browser) {
+    let field = b.tabs[b.active].field()
+    if field != 0 { b.refresh_field(field, 0) }
+    b.tabs[b.active].edited = false
+    b.tabs[b.active].focused_link = 0
+    b.tabs[b.active].selection = clox_engine.Selection {}
+    b.dragging = false
+    b.pressed_link = 0
+}
+
+fn Browser.control_at(b: Browser, x: u64, y: u64) -> u64 {
+    if y < TOOLBAR_BOTTOM || y >= b.height { return 0 }
+    let row = y - TOOLBAR_BOTTOM + b.scroll()
+    // The last painted control is on top when fixed-height boxes overlap.
+    let index = b.layout.controls.len()
+    while index > 0 {
+        index -= 1
+        let box = b.layout.controls[index]
+        if x >= box.x && x < box.x + box.width && row >= box.y && row < box.y + box.height {
+            return box.node
+        }
+    }
+    0
+}
+
+fn Browser.dispatch_event(mut b: Browser, node: u64, event: clox_engine.DomEvent)
+        -> bool needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    // A change event clears the field-level edited flag on blur. Keep this
+    // separate tab-level guard until a successful navigation replaces the DOM.
+    if event == .Input { b.tabs[b.active].memory.modified() }
+    if node == 0 || !b.tabs[b.active].page.listens(node, event) {
+        if node != 0 && event == .Input { b.refresh_field(node, b.tabs[b.active].selection.focus & 0xffffffff) }
+        return false
+    }
+    let result = b.apply_task(.Event { node, event })?
+    result.prevented
+}
+
+// A change handler can rebuild the tree. Read the remapped focus before blur.
+fn Browser.leave_control(mut b: Browser) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if b.tabs[b.active].edited {
+        b.tabs[b.active].edited = false
+        let _ = b.dispatch_event(b.tabs[b.active].focused_link, .Change)?
+    }
+    let _ = b.dispatch_event(b.tabs[b.active].focused_link, .Blur)?
+}
+
+priv fn Browser.field_hit(b: Browser, node: u64, x: u64, y: u64) -> u64 {
+    let row = std.u64.saturating_sub(y, TOOLBAR_BOTTOM) + b.scroll()
+    clox_engine.field_hit(b.layout.input_items(node), x, row, b.tabs[b.active].selection.focus & 0xffffffff)
+}
+
+fn Browser.press_control(mut b: Browser, node: u64, x: u64, y: u64)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    b.pressed_link = node
+    if b.dispatch_event(node, .Mousedown)? || b.pressed_link == 0 { return }
+    let changed = b.tabs[b.active].focused_link != b.pressed_link
+    if changed {
+        b.leave_control()?
+        let target = b.pressed_link
+        b.blur_page()
+        if target == 0 { return }
+        b.tabs[b.active].focused_link = target
+    }
+    b.dragging = true
+    let field = b.tabs[b.active].field()
+    if field != 0 {
+        let caret = b.field_hit(field, x, y)
+        b.tabs[b.active].select_field(caret, caret)
+    }
+    if changed { let _ = b.dispatch_event(b.tabs[b.active].focused_link, .Focus)? }
+}
+
+fn Browser.drag_control(mut b: Browser, x: u64, y: u64, released: bool) -> bool
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let node = b.tabs[b.active].focused_link
+    let changed = false
+    if b.tabs[b.active].field() != 0 {
+        let caret = b.field_hit(node, x, y)
+        let selection = b.tabs[b.active].selection
+        if caret != (selection.focus & 0xffffffff) {
+            b.tabs[b.active].select_field(selection.anchor & 0xffffffff, caret)
+            changed = true
+        }
+    }
+    if !released { return changed }
+    b.dragging = false
+    if b.control_at(x, y) != node { return changed }
+    let _ = b.dispatch_event(node, .Mouseup)?
+    if b.tabs[b.active].focused_link != 0 { b.activate_control(false)? }
+    true
+}
+
+fn Browser.fire(mut b: Browser, event: clox_engine.DomEvent)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let _ = b.dispatch_event(b.tabs[b.active].focused_link, event)?
+    b.sync_focus(true)?
+}
+
+// Keep positions on the same element even if a timer inserts text before
+// an anonymous control, or shortens a UTF-8 value during a selection.
+priv fn remap_position(doc: clox_engine.Document, changes: clox_engine.Changes, position: u64) -> u64 {
+    let node = changes.remap(position >> 32)
+    if node >= doc.nodes.len() { return doc.nodes.len() << 32 }
+    (node << 32) | doc.nodes[node].text.floor_char_boundary(position & 0xffffffff)
+}
+
+fn Browser.remap_targets(mut b: Browser, changes: clox_engine.Changes) {
+    let index = b.active
+    let focused = b.tabs[index].focused_link
+    b.tabs[index].remap_focus(changes)
+    if focused != 0 && b.tabs[index].focused_link == 0 { b.dragging = false }
+    b.pressed_link = changes.remap(b.pressed_link)
+    if b.playback.tab_id == b.tabs[index].memory.id {
+        b.playback.node = changes.remap(b.playback.node)
+    }
+}
+
+priv fn Tab.remap_focus(mut tab: Tab, changes: clox_engine.Changes) {
+    let old = tab.focused_link
+    tab.focused_link = changes.remap(old)
+    if old != 0 && tab.focused_link == 0 {
+        tab.edited = false
+        tab.selection = clox_engine.Selection {}
+        return
+    }
+    let field = tab.field()
+    if field != 0 && changes.nodes.contains(old) {
+        let end = tab.page.doc.nodes[field].text.len()
+        tab.select_field(end, end)
+    } else {
+        tab.selection.anchor = remap_position(tab.page.doc, changes, tab.selection.anchor)
+        tab.selection.focus = remap_position(tab.page.doc, changes, tab.selection.focus)
+    }
+}
+
+// Patch visible blocks of unchanged height and fixed fields in place.
+priv fn Browser.refresh_nodes(mut b: Browser, nodes: [u64], files: u64) -> bool needs { std.sys.Fs } {
+    let tab = b.tabs[b.active]
+    let doc = tab.page.doc
+    for node in nodes {
+        if node >= doc.nodes.len() { return false }
+        if doc.nodes[node].is_value() {
+            clox_local.ensure_arabic(mut b.fonts, doc.caption(node))
+        } else {
+            if node + 1 >= doc.nodes.len() { return false }
+            clox_local.ensure_arabic(mut b.fonts, doc.nodes[node + 1].text)
+        }
+    }
+    if b.fonts.file_count() != files { return false }
+    for node in nodes {
+        if doc.nodes[node].is_value() {
+            let caret = if node == tab.field() { tab.selection.focus & 0xffffffff } else { 0u64 }
+            clox_engine.refresh_input(mut b.layout, doc, tab.page.styles, b.fonts, node, caret)
+        } else if !clox_engine.refresh_text(mut b.layout, doc, tab.page.styles, b.fonts, node) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+struct TaskResult {
+    changed: bool,
+    prevented: bool = false,
+}
+
+fn Browser.apply_task(mut b: Browser, task: clox_engine.ScriptTask) -> TaskResult
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let index = b.active
+    b.tabs[index].memory.modified()
+    let elapsed = std.u64.saturating_sub(b.now_ms, b.tabs[index].page.opened_ms)
+    let edited = match task {
+        .Event { node, event } if event == .Input => node,
+        _ => 0u64,
+    }
+    if b.tabs[index].page.active_web { return b.apply_remote(task, elapsed, edited)? }
+    let changes = clox_engine.run_task(mut b.tabs[index].page.doc, task, elapsed) catch {
+        error => {
+            b.notice = "Local page handler failed ($error)."
+            if edited != 0 { b.refresh_field(edited, b.tabs[index].selection.focus & 0xffffffff) }
+            return TaskResult { changed: true }
+        },
+    }
+    if !changes.restyle && !changes.title && changes.nodes.is_empty() && changes.inserted.is_empty() {
+        if edited != 0 { b.refresh_field(edited, b.tabs[index].selection.focus & 0xffffffff) }
+        return TaskResult { changed: edited != 0, prevented: changes.prevented }
+    }
+    b.remap_targets(changes)
+    let doc = b.tabs[index].page.doc
+    let files = b.fonts.file_count()
+    if changes.title {
+        b.patch_frame = false
+        b.tabs[index].page.title = page_title(b.tabs[index].page.path, doc)
+        clox_local.ensure_arabic(mut b.fonts, doc.title)
+    }
+    if changes.restyle || !changes.inserted.is_empty() {
+        let styles = clox_engine.compute_page_styles(doc)?
+        b.tabs[index].page.styles = move styles
+        clox_local.load_fonts(mut b.fonts, doc, b.tabs[index].page.styles)?
+        b.reflow()?
+    } else {
+        // Include the user's edit once, after remapping the selection. Only
+        // a replacement by the handler itself should move the caret to the end.
+        if edited != 0 && !changes.nodes.contains(edited) { changes.nodes.push(edited) }
+        if !b.refresh_nodes(changes.nodes, files) { b.reflow()? }
+    }
+    TaskResult { changed: true, prevented: changes.prevented }
+}
+
+@derive(Copy)
+enum EditAction {
+    Replace(view str),
+    Key(u32, Modifiers),
+}
+
+priv fn Browser.move_row(b: Browser, node: u64, mut edit: Address, key: u32, extend: bool) -> bool {
+    let direction: clox_engine.RowMove = match key {
+        0x4000004a => .Start, 0x4000004d => .End,
+        0x40000051 => .Down, 0x40000052 => .Up,
+        _ => return false,
+    }
+    for box in b.layout.controls {
+        if box.node != node { continue }
+        let style = b.tabs[b.active].page.styles[node]
+        let offset = box.move_caret(b.fonts, style, edit.value, edit.caret, direction)
+        edit.place(offset, extend)
+        return true
+    }
+    false
+}
+
+// Lend the field's buffer to the address editor. Return it before dispatch
+// so every listener reads the new value and cursor moves need no text copy.
+fn Browser.edit_field(mut b: Browser, action: EditAction) -> bool
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let node = b.tabs[b.active].focused_link
+    let selection = b.tabs[b.active].selection
+    let multiline = b.tabs[b.active].page.doc.nodes[node].tag == "textarea"
+    let edit = Address {
+        value: std.mem.take(mut b.tabs[b.active].page.doc.nodes[node].text), editing: true,
+        anchor: selection.anchor & 0xffffffff, caret: selection.focus & 0xffffffff,
+    }
+    let changed = false
+    let handled = match action {
+        .Replace(value) => {
+            let start = std.num.min(edit.anchor, edit.caret)
+            let end = std.num.max(edit.anchor, edit.caret)
+            if edit.value.len() - (end - start) + value.len() > clox_engine.MAX_FIELD_BYTES ||
+                    (!multiline && (value.contains("\n") || value.contains("\r"))) {
+                b.tabs[b.active].page.doc.nodes[node].text = move edit.value
+                b.notice = if multiline { "Enter up to 8,192 bytes." } else { "Enter a single line up to 8,192 bytes." }
+                return true
+            }
+            changed = edit.value[start..end] != value
+            edit.insert(value)
+            true
+        },
+        .Key(key, modifiers) => {
+            let before = edit.value.len()
+            let moved = multiline && !modifiers.ctrl && b.move_row(node, mut edit, key, modifiers.shift)
+            let used = moved || edit.key(key, modifiers)
+            changed = before != edit.value.len()
+            used
+        },
+    }
+    b.tabs[b.active].page.doc.nodes[node].text = move edit.value
+    if !handled { return false }
+    b.tabs[b.active].select_field(edit.anchor, edit.caret)
+    b.notice = ""
+    b.tabs[b.active].load_error = ""
+    b.dragging = false
+    if changed {
+        b.tabs[b.active].edited = true
+        if action is .Replace(value) && b.tabs[b.active].page.doc.control_kind(node) != .Password {
+            b.ensure_text_font(value)?
+        }
+        b.fire(.Input)?
+    } else {
+        b.refresh_field(node, edit.caret)
+        b.sync_focus(true)?
+    }
+    true
+}

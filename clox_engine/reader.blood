@@ -1,0 +1,380 @@
+namespace clox_engine
+
+pub const MAX_WEB_BYTES: u64 = 4 * 1024 * 1024
+
+// Reader mode keeps text and links in the ordinary bounded document tree.
+// No script, event attribute, resource, base URL or author CSS enters that tree.
+struct WebTag {
+    name: str,
+    closing: bool,
+    hidden: bool = false,
+    single: bool = false,
+    href: str = "",
+    alt: str = "",
+    rtl: Option<bool> = .None,
+    auto_dir: bool = false,
+    attributes: Vec<(str, str)> = [],
+}
+
+priv fn web_entity(name: str) -> Option<u32> {
+    if (try html_entity(name)) is .Ok(code) { return .Some(code) }
+    match name {
+        "AMP" => .Some(38), "LT" => .Some(60), "GT" => .Some(62), "QUOT" => .Some(34),
+        "colon" => .Some(58), "copy" => .Some(169), "reg" => .Some(174),
+        "laquo" => .Some(171), "raquo" => .Some(187), "middot" => .Some(183),
+        "ndash" => .Some(8211), "mdash" => .Some(8212), "hellip" => .Some(8230),
+        "lsquo" => .Some(8216), "rsquo" => .Some(8217),
+        "ldquo" => .Some(8220), "rdquo" => .Some(8221),
+        _ => .None,
+    }
+}
+
+// Unknown references remain readable. Decode once, after tokenization.
+priv fn web_text(mut out: str, raw: str) {
+    let start = 0u64
+    let amp = std.bytes.find_byte(raw, 0, raw.len(), '&')
+    while amp < raw.len() {
+        let from = amp + 1
+        let digits = if raw.matches_at(from, "#") { from + 1 } else { from }
+        let end = raw.skip_bytes(digits, std.text.is_ascii_alnum)
+        if end > digits && raw.matches_at(end, ";") {
+            if web_entity(raw[from..end]) is .Some(code) {
+                out.push(raw[start..amp])
+                out.push_scalar(code)
+                start = end + 1
+            }
+        }
+        amp = std.bytes.find_byte(raw, end, raw.len(), '&')
+    }
+    out.push(raw[start..])
+}
+
+priv fn web_title(raw: str) -> str {
+    let decoded = ""
+    web_text(mut decoded, raw)
+    let title = ""
+    let at = 0u64
+    while at < decoded.len() && title.len() < 512 {
+        let (start, end) = std.text.next_word(decoded, at)
+        if start == decoded.len() { break }
+        if !title.is_empty() { title.push(" ") }
+        let stop = decoded.floor_char_boundary(std.num.min(end, start + 512 - title.len()))
+        title.push(decoded[start..stop])
+        at = end
+    }
+    title
+}
+
+// The browser resolves relative targets and checks the final scheme again.
+priv fn web_href(raw: str) -> str {
+    if raw.len() > 8192 { return "" }
+    let decoded = ""
+    web_text(mut decoded, raw)
+    let value = decoded.trim_view()
+    let scheme = true
+    for i in 0..value.len() {
+        let ch = value.byte(i)
+        if ch < 32 || ch == 127 || ch == '\\' { return "" }
+        if ch == '/' || ch == '?' || ch == '#' { scheme = false }
+        if scheme && ch == ':' {
+            if !std.text.eq_ignore_ascii_case(value[..i], "http")
+                    && !std.text.eq_ignore_ascii_case(value[..i], "https") { return "" }
+            scheme = false
+        }
+    }
+    value.to_owned()
+}
+
+// Honor common inline hiding declarations without applying page-provided styles.
+priv fn hidden_style(style: str) -> bool {
+    let at = 0u64
+    while at < style.len() {
+        let end = std.bytes.find_byte(style, at, style.len(), ';')
+        let colon = std.bytes.find_byte(style, at, end, ':')
+        if colon < end {
+            let key = style[at..colon].trim_view()
+            let stop = std.bytes.find_byte(style, colon + 1, end, '!')
+            let value = style[colon + 1..stop].trim_view()
+            if std.text.eq_ignore_ascii_case(key, "display") && std.text.eq_ignore_ascii_case(value, "none") {
+                return true
+            }
+            if std.text.eq_ignore_ascii_case(key, "visibility") && std.text.eq_ignore_ascii_case(value, "hidden") {
+                return true
+            }
+        }
+        at = end + 1
+    }
+    false
+}
+
+priv fn reader_attribute(tag: str, name: str) -> bool {
+    match tag {
+        "a" => std.text.eq_ignore_ascii_case(name, "aria-label") || std.text.eq_ignore_ascii_case(name, "title"),
+        "meta" => std.text.eq_ignore_ascii_case(name, "name") || std.text.eq_ignore_ascii_case(name, "content"),
+        _ => false,
+    }
+}
+
+priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_style: bool)
+        -> WebTag fails { RenderError } {
+    let tag = WebTag { name: html_name(source, mut at)?, closing }
+    let saw_href = false
+    while at < source.len() {
+        at = source.skip_bytes(at, std.text.is_ascii_space)
+        if at == source.len() { break }
+        if source.matches_at(at, "/>") {
+            tag.single = true
+            at += 2
+            break
+        }
+        if source.byte(at) == '>' {
+            at += 1
+            break
+        }
+        let start = at
+        at = source.skip_bytes(at) { ch => !std.text.is_ascii_space(ch) && ch != '=' && ch != '>' && ch != '/' }
+        if at == start {
+            at += 1
+            continue
+        }
+        let name: view str = source[start..at]
+        let .Ok(value) = try attribute_value(source, mut at) else {
+            if active { fail .InvalidHtml }
+            at = source.len()
+            break
+        }
+        if !allow_style && std.text.eq_ignore_ascii_case(name, "style") { continue }
+        if active && !closing {
+            if tag.attributes.len() >= 64 { fail .Limit }
+            tag.attributes.push((std.text.ascii_lower_str(name.to_owned()), value.to_owned()))
+        } else if !closing && reader_attribute(tag.name, name) {
+            let key = std.text.ascii_lower_str(name.to_owned())
+            if !tag.has(key) {
+                let end = value.floor_char_boundary(std.num.min(value.len(), 8192u64))
+                tag.attributes.push((move key, value[..end].clone()))
+            }
+        }
+        if std.text.eq_ignore_ascii_case(name, "hidden")
+                || (std.text.eq_ignore_ascii_case(name, "aria-hidden") && std.text.eq_ignore_ascii_case(value.trim_view(), "true"))
+                || (std.text.eq_ignore_ascii_case(name, "style") && hidden_style(value)) {
+            tag.hidden = true
+        } else if std.text.eq_ignore_ascii_case(name, "dir") {
+            tag.rtl = direction(value)
+            tag.auto_dir = std.text.eq_ignore_ascii_case(value, "auto")
+        } else if tag.name == "a" && !saw_href && std.text.eq_ignore_ascii_case(name, "href") {
+            saw_href = true
+            tag.href = web_href(value)
+        } else if tag.name == "img" && std.text.eq_ignore_ascii_case(name, "alt") {
+            tag.alt = value.to_owned()
+        }
+    }
+    tag
+}
+
+priv fn void_tag(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" |
+        "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+struct Reader {
+    tree: HtmlTree,
+    allow_style: bool = true,
+    title: str = "",
+    link_label: str = "",
+    in_head: bool = false,
+    skipped: str = "",
+    skip_depth: u64 = 0,
+}
+
+// Both parsers need a source position for the separator in </a> <a>.
+priv fn follows_anchor(tree: HtmlTree) -> bool {
+    let last = tree.nodes[tree.nodes.len() - 1]
+    let parent = tree.nodes[last.parent]
+    parent.tag == "a" && parent.parent == tree.parent
+}
+
+// Inline formatting wrappers are transparent. Preserve whitespace between them.
+fn Reader.text(mut reader: Reader, raw: str) fails { RenderError } {
+    if reader.in_head || reader.skip_depth > 0 || raw.is_empty() { return }
+    let last = reader.tree.nodes.len() - 1
+    if reader.tree.nodes[last].parent == reader.tree.parent && reader.tree.nodes[last].tag == "#text" {
+        web_text(mut reader.tree.nodes[last].text, raw)
+    } else if raw.trim_view().is_empty() && follows_anchor(reader.tree) {
+        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: " " })?
+    } else if !raw.trim_view().is_empty() {
+        let text = ""
+        web_text(mut text, raw)
+        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text })?
+    }
+}
+
+fn Reader.omit(mut reader: Reader, tag: WebTag, active: bool) -> bool {
+    let name = tag.name
+    if reader.skip_depth > 0 {
+        if name == reader.skipped {
+            if tag.closing {
+                reader.skip_depth -= 1
+            } else if !tag.single {
+                reader.skip_depth += 1
+            }
+        }
+        return true
+    }
+    if name == "head" { reader.in_head = !tag.closing }
+    if name == "body" { reader.in_head = false }
+    if (name == "html" || name == "body") && !tag.closing && (tag.rtl is .Some(_) || tag.auto_dir) {
+        reader.tree.nodes[1].rtl = tag.rtl
+        reader.tree.nodes[1].auto_dir = tag.auto_dir
+    }
+    let omit = match name {
+        "template" | "svg" | "math" | "canvas" | "object" => true,
+        "video" | "audio" if !active => true,
+        "select" if !active => true,
+        _ => tag.hidden,
+    }
+    if omit && !tag.closing {
+        if !tag.single && !void_tag(name) {
+            reader.skipped = name.clone()
+            reader.skip_depth = 1
+        }
+        return true
+    }
+    reader.in_head || name == "html" || name == "head" || name == "meta"
+}
+
+// Only one anchor can be open. Defer its label until any text or image
+// alternative has been read, including text inside nested block elements.
+priv fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
+    if reader.link_label.is_empty() { return }
+    let label = std.mem.take(mut reader.link_label)
+    let anchor = reader.tree.parent
+    if reader.tree.nodes[anchor].tag != "a" { return }
+    for i in anchor + 1..reader.tree.nodes.len() {
+        let child = reader.tree.nodes[i]
+        if child.tag == "#text" && !child.text.trim_view().is_empty() { return }
+    }
+    HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: move label })?
+}
+
+priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError } {
+    if reader.omit(tag, false) || tag.name == "body" { return }
+    let name = tag.name
+    if name == "img" && !tag.closing {
+        reader.text(tag.alt)?
+        return
+    }
+    let block = match name {
+        "table" | "tr" | "td" | "th" | "pre" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
+        _ => supported_tag(name),
+    }
+    if !block { return }
+    if name == "a" {
+        reader.finish_link()?
+        if !tag.closing && !tag.href.is_empty() {
+            reader.link_label = web_title(tag.raw("aria-label"))
+            if reader.link_label.is_empty() { reader.link_label = web_title(tag.raw("title")) }
+        }
+    }
+    if tag.closing {
+        HtmlTree.close(mut reader.tree, name)
+    } else {
+        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: name.clone(), rtl: tag.rtl, auto_dir: tag.auto_dir, href: move tag.href })?
+    }
+}
+
+fn Reader.new(source: str) -> Reader fails { RenderError } {
+    if source.len() > MAX_WEB_BYTES { fail .Limit }
+    let tree = HtmlTree { nodes: [] }
+    tree.nodes.push(Node { parent: 0, tag: "#document" })
+    HtmlTree.append(mut tree, Node { parent: 0, tag: "body" })?
+    Reader { tree: move tree }
+}
+
+// Consume ordinary text, comments and declarations before returning each tag.
+// Reader keeps only the few attributes it needs for fallback text.
+fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, active: bool)
+        -> Option<WebTag> fails { RenderError } {
+    while at < source.len() {
+        if source.byte(at) != '<' {
+            let end = std.bytes.find_byte(source, at, source.len(), '<')
+            reader.text(source[at..end])?
+            at = end
+            continue
+        }
+        if source.matches_at(at, "<!--") {
+            let end = std.bytes.find(source, at + 4, source.len(), "-->")
+            at = std.num.min(source.len(), end + 3)
+            continue
+        }
+        if source.matches_at(at, "<!") || source.matches_at(at, "<?") {
+            at = std.bytes.find_byte(source, at + 2, source.len(), '>') + 1
+            continue
+        }
+        let closing = source.matches_at(at, "</")
+        let start = at + (if closing { 2u64 } else { 1u64 })
+        if start >= source.len() || !std.text.is_ascii_alpha(source.byte(start)) {
+            reader.text("<")?
+            at += 1
+            continue
+        }
+        at = start
+        return .Some(web_tag(source, mut at, closing, active, reader.allow_style)?)
+    }
+    .None
+}
+
+priv fn HtmlTree.summary_line(mut tree: HtmlTree, tag: str, move text: str) fails { RenderError } {
+    if text.is_empty() { return }
+    HtmlTree.append(mut tree, Node { parent: 0, tag: tag.clone() })?
+    HtmlTree.append(mut tree, Node { parent: 0, tag: "#text", text: move text })?
+    HtmlTree.close(mut tree, tag)
+}
+
+// A script-dependent page may offer only a description in the document head.
+// Preserve the body's text direction and replace the empty structure with
+// plain text. Metadata never re-enters the HTML tokenizer.
+priv fn Reader.summary(mut reader: Reader, move description: str) fails { RenderError } {
+    if description.is_empty() { return }
+    for node in reader.tree.nodes {
+        if node.tag == "#text" && !node.text.trim_view().is_empty() { return }
+    }
+    reader.tree.nodes.truncate(2)
+    reader.tree.parent = 1
+    reader.tree.depth = 1
+    HtmlTree.summary_line(mut reader.tree, "h1", "Page summary from metadata")?
+    HtmlTree.summary_line(mut reader.tree, "h2", reader.title.clone())?
+    HtmlTree.summary_line(mut reader.tree, "p", move description)?
+}
+
+/// Read an inert, text-oriented view of a UTF-8 HTML response.
+pub fn read_web(source: str) -> Document fails { RenderError } {
+    let reader = Reader.new(source)?
+    let description = ""
+    let at = 0u64
+    loop {
+        let .Some(tag) = reader.next_tag(source, mut at, false)? else { break }
+        match tag.name {
+            "meta" if reader.in_head && reader.skip_depth == 0 && !tag.hidden && !tag.closing => {
+                if description.is_empty() && tag.keyword("name") == "description" {
+                    description = web_title(tag.raw("content"))
+                }
+            },
+            // Body fallbacks use the same inert text and link handling as ordinary markup.
+            "noscript" if !reader.in_head => reader.element(move tag)?,
+            "script" | "style" | "title" | "textarea" | "iframe" | "noscript" | "noembed" | "xmp" => {
+                if tag.closing { continue }
+                let raw = head_text(source, mut at, tag.name)
+                if tag.name == "title" && reader.title.is_empty() && reader.skip_depth == 0 && !tag.hidden {
+                    reader.title = web_title(raw)
+                }
+            },
+            _ => reader.element(move tag)?,
+        }
+    }
+    reader.finish_link()?
+    reader.summary(move description)?
+    Document { nodes: move reader.tree.nodes, css: "", title: move reader.title }
+}

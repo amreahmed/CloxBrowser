@@ -1,0 +1,71 @@
+namespace clox_render.bench
+
+priv const BENCH_WIDTH: u64 = 640
+priv const BENCH_HEIGHT: u64 = 360
+
+/// Independent reference for four A cells per 12-pixel block. Check every
+/// visible pixel, and check tree size and flow height below the viewport too.
+priv fn matches_reference(frame: clox_render.Frame, blocks: u64) -> bool {
+    let rows = [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"]
+    let visible = std.num.min(blocks, BENCH_HEIGHT / 12)
+    if frame.metrics.nodes != 1 + 2 * blocks || frame.metrics.content_height != 12 * blocks
+            || frame.metrics.commands != 5 * visible {
+        return false
+    }
+    for y in 0..BENCH_HEIGHT {
+        let row = y % 12
+        for x in 0..BENCH_WIDTH {
+            let ink = row >= 2 && row < 9 && x >= 2 && x < 43 && (x - 2) % 12 < 5
+                && rows[row - 2].byte((x - 2) % 12) == '#'
+            let expected: u32 = if y >= 12 * blocks {
+                0xffffffff
+            } else if ink {
+                0x152844ff
+            } else {
+                0xbedcffff
+            }
+            if std.bytes.load_u32_be(frame.pixels, (y * BENCH_WIDTH + x) * 4) != expected {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Trial {
+    blocks: u64,
+    trial: u64,
+    metrics: clox_render.Metrics,
+}
+
+priv fn measure(blocks: u64) -> u8 needs { std.sys.Stdio }
+        fails { std.sys.IoError, clox_engine.RenderError } {
+    let source = "<style>p{padding:2px;color:#152844}.row{background:#bedcff}</style>"
+    source.push("<p class='row'>A A A A</p>".repeat(blocks))
+    // The first iteration warms the allocator. Every frame is dropped at loop exit.
+    for trial in 0..=21 {
+        let frame = clox_render.render_bitmap(source, BENCH_WIDTH, BENCH_HEIGHT)?
+        if !matches_reference(frame, blocks) {
+            std.sys.Stdio.eprintln("Output mismatch on trial $trial for $blocks blocks")
+            return 1
+        }
+        if trial > 0 {
+            let result = Trial { blocks, trial, metrics: frame.metrics }
+            std.sys.Stdio.write_out(std.json.encode(result))?
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+    0
+}
+
+/// Separate executable so benchmark fixtures and validation stay out of the renderer.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let blocks = if args.len() == 1 { std.num.parse_u64(args[0]) ?? 0 } else { 0u64 }
+    if blocks != 1 && blocks != 100 && blocks != 1000 {
+        std.sys.Stdio.eprintln("Usage: clox-bench 1|100|1000")
+        return 2
+    }
+    measure(blocks) ?? 1
+}

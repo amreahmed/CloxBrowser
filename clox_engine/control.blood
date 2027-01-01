@@ -1,0 +1,407 @@
+namespace clox_engine
+
+fn Script.take_keyword(mut s: Script, word: str) -> bool fails { RenderError } {
+    s.skip()?
+    if !s.source.matches_at(s.at, word) { return false }
+    let end = s.at + word.len()
+    if end < s.source.len() {
+        let c = s.source.byte(end)
+        if std.text.is_ascii_alnum(c) || c == '$' || c == '_' { return false }
+    }
+    s.at = end
+    true
+}
+
+fn Script.arguments(mut s: Script, doc: Document) -> Vec<ScriptValue> fails { RenderError } {
+    let args: Vec<ScriptValue> = []
+    if !s.take(')')? {
+        loop {
+            if args.len() >= 16 { fail .Limit }
+            args.push(s.expression(doc)?)
+            if s.take(')')? { break }
+            if !s.take(',')? { fail .UnsupportedScript }
+        }
+    }
+    args
+}
+
+fn Script.construct(mut s: Script, doc: Document, name: str, wrap: bool) -> ScriptValue fails { RenderError } {
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    if name == "Worker" && wrap {
+        if !doc.policy.data_workers || args.len() != 1 { fail .UnsupportedScript }
+        let .Text(url) = args[0] else { fail .UnsupportedScript }
+        return s.new_worker(url)?
+    }
+    let value = if args.is_empty() { ScriptValue.Undefined } else { args[0].clone() }
+    if name == "Object" {
+        if value.nullish() {
+            return s.allocate_object(ScriptObject { props: Map.new() })?
+        }
+        if value is .Object(_) || value is .Element(_) || value is .Elements(_) || value is .Function { .. } || value is .Event {
+            return value
+        }
+        return s.allocate_object(ScriptObject { props: Map.new(), boxed: .Some(move value) })?
+    }
+    let primitive = match name {
+        "Boolean" => ScriptValue.Boolean(value.truthy()),
+        "String" => ScriptValue.Text(if args.is_empty() { "" } else { s.primitive(move value).as_text() }),
+        "Number" if args.is_empty() => ScriptValue.Number(0),
+        "Number" => numeric_result(s.primitive(move value).numeric()?),
+        _ => fail .UnsupportedScript,
+    }
+    if !wrap { return primitive }
+    s.allocate_object(ScriptObject { props: Map.new(), boxed: .Some(move primitive) })?
+}
+
+fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails { RenderError } {
+    if name == "postMessage" && s.worker_id is .Some(id) {
+        s.post_message(doc, id, true)?
+        return .Undefined
+    }
+    if name == "eval" { return s.direct_eval(doc)? }
+    if name == "Boolean" || name == "String" || name == "Number" || name == "Object" {
+        return s.construct(doc, name, false)?
+    }
+    if s.mode == .CheckBody {
+        if !(s.binding(name)?.value is .Function { .. }) { fail .UnsupportedScript }
+    }
+    let callee = if s.skipping() { ScriptValue.Undefined } else { s.binding(name)?.value.clone() }
+    s.call(doc, move callee)?
+}
+
+fn Script.call(mut s: Script, doc: Document, move callee: ScriptValue) -> ScriptValue fails { RenderError } {
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    if s.calls >= 12 { fail .Limit }
+    let locals: Map<str, Binding> = Map.new()
+    if callee is .Function { self_name, .. } && !self_name.is_empty() {
+        locals.insert(self_name.clone(), Binding { constant: true, value: callee.clone() })
+    }
+    let .Function { params, body, .. } = move callee else { fail .UnsupportedScript }
+    for i in 0..params.len() {
+        let value = if i < args.len() { args[i].clone() } else { ScriptValue.Undefined }
+        locals.insert(params[i].clone(), Binding { constant: false, value: move value })
+    }
+    let previous = std.mem.replace(mut s.locals, move locals)
+    let source = std.mem.replace(mut s.source, move body)
+    let at = s.at
+    let mode = s.mode
+    let scope = s.scope
+    s.scope = 0
+    s.mode = .Dispatch
+    s.at = 0
+    s.calls += 1
+    s.execute(doc)?
+    s.calls -= 1
+    s.scope = scope
+    s.mode = mode
+    s.at = at
+    s.source = move source
+    s.locals = move previous
+    s.returned.take() ?? ScriptValue.Undefined
+}
+
+priv fn Script.function_decl(mut s: Script, doc: Document) fails { RenderError } {
+    let name = s.name()?
+    if s.bindings.contains(name) || s.skip_effects { fail .UnsupportedScript }
+    if s.bindings.len() >= 64 { fail .Limit }
+    let value = s.function_literal(doc, name, true)?
+    s.bindings.insert(move name, Binding { constant: true, value: move value })
+}
+
+fn Script.function_literal(mut s: Script, doc: Document, name: str, declared: bool) -> ScriptValue fails { RenderError } {
+    // Functions capture the document environment. Timers additionally
+    // support invocation and block scopes through the timer scope chain.
+    if s.mode != .Load || (declared && !s.blocks.is_empty()) || reserved_name(name) || !s.take('(')? {
+        fail .UnsupportedScript
+    }
+    let params: Vec<str> = []
+    if !s.take(')')? {
+        loop {
+            if params.len() >= 16 { fail .Limit }
+            let param = s.name()?
+            if reserved_name(param) || params.contains(param) { fail .UnsupportedScript }
+            params.push(move param)
+            if s.take(')')? { break }
+            if !s.take(',')? { fail .UnsupportedScript }
+        }
+    }
+    if !s.take('{')? { fail .UnsupportedScript }
+    let start = s.at
+    s.functions += 1
+    let id = s.functions
+    // The expression name is visible only within its own body.
+    if !name.is_empty() {
+        let placeholder = ScriptValue.Function { id, self_name: "", params: [], body: "" }
+        s.locals.insert(name.clone(), Binding { constant: true, value: move placeholder })
+    }
+    s.mode = .CheckBody
+    s.execute(doc)?
+    s.mode = .Load
+    let body = s.source[start..s.at].clone()
+    if !s.take('}')? { fail .UnsupportedScript }
+    let self_name = if declared { "" } else { name.clone() }
+    .Function { id, self_name: move self_name, params: move params, body: move body }
+}
+
+fn Script.block_index(s: Script, name: str) -> Option<u64> {
+    let i = s.blocks.len()
+    while i > 0 {
+        i -= 1
+        if s.blocks[i].contains(name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn declare_binding(mut bindings: Map<str, Binding>, move name: str, move binding: Binding, initialized: bool) fails { RenderError } {
+    if bindings.get_view(name) is .Some(old) {
+        if !binding.variable || !old.variable { fail .UnsupportedScript }
+        if !initialized { return }
+    } else if bindings.len() >= 64 { fail .Limit }
+    bindings.insert(move name, move binding)
+}
+
+fn Script.update_value(mut s: Script, doc: Document, move old: ScriptValue) -> ScriptValue fails { RenderError } {
+    if s.take('=')? { return s.expression(doc)? }
+    if s.at == s.source.len() { fail .UnsupportedScript }
+    let op = match s.source.byte(s.at) {
+        '+' => "+", '-' => "-", '*' => "*", '/' => "/", '%' => "%",
+        _ => fail .UnsupportedScript,
+    }
+    s.at += 1
+    let step = (op == "+" || op == "-") && s.source.matches_at(s.at, op)
+    let right = if step {
+        s.at += 1
+        ScriptValue.Number(1)
+    } else {
+        if !s.source.matches_at(s.at, "=") { fail .UnsupportedScript }
+        s.at += 1
+        s.expression(doc)?
+    }
+    if s.skipping() { return .Undefined }
+    s.charge(old)?
+    if step { return s.operate(op, numeric_result(old.numeric()?), move right)? }
+    s.operate(op, move old, move right)?
+}
+
+fn Script.declare(mut s: Script, doc: Document, keyword: str) fails { RenderError } {
+    let constant = keyword == "const"
+    let variable = keyword == "var"
+    loop {
+        let name = s.name()?
+        if reserved_name(name) { fail .UnsupportedScript }
+        let initialized = s.take('=')?
+        let value = if initialized {
+            s.expression(doc)?
+        } else if constant { fail .UnsupportedScript } else { ScriptValue.Undefined }
+        if !s.skipping() || s.mode == .CheckBody {
+            let binding = Binding { constant, variable, value: move value }
+            if !s.blocks.is_empty() && !variable {
+                let i = s.blocks.len() - 1
+                declare_binding(mut s.blocks[i], move name, move binding, initialized)?
+            } else if s.mode != .Load {
+                declare_binding(mut s.locals, move name, move binding, initialized)?
+            } else {
+                declare_binding(mut s.bindings, move name, move binding, initialized)?
+            }
+        }
+        if !s.take(',')? { break }
+    }
+}
+
+fn Script.assignment(mut s: Script, doc: Document, move first: str) fails { RenderError } {
+    if first == "const" || first == "let" || first == "var" {
+        return s.declare(doc, first)?
+    }
+    if reserved_name(first) { fail .UnsupportedScript }
+    if s.take('(')? {
+        let _ = s.invoke(doc, first)?
+        return
+    }
+    let target = if s.skipping() || s.source.matches_at(s.at, "=") {
+        ScriptValue.Undefined
+    } else { s.binding(first)?.value.clone() }
+    loop {
+        if (target is .Element(_) || target is .Elements(_) || target is .Event) &&
+                (s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[")) {
+            let _ = s.dom_tail(doc, move target, true)?
+            return
+        }
+        let .Some(key) = s.property_key(doc, false)? else { break }
+        if target is .Object(object) && s.objects[object].worker_id is .Some(id) {
+            return s.worker_member(doc, id, key)?
+        }
+        if key == "push" && s.take('(')? {
+            let _ = s.push_items(doc, target)?
+            return
+        }
+        if s.take('(')? {
+            let method = s.get_property(target, key)?
+            let _ = s.call(doc, move method)?
+            return
+        }
+        s.skip()?
+        if s.source.matches_at(s.at, "?.") {
+            let method = s.get_property(target, key)?
+            let _ = s.properties(doc, move method)?
+            return
+        }
+        if s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[") {
+            target = s.get_property(target, key)?
+            continue
+        }
+        let old = if s.source.matches_at(s.at, "=") { ScriptValue.Undefined } else { s.get_property(target, key)? }
+        let value = s.update_value(doc, move old)?
+        s.set_property(target, move key, move value)?
+        return
+    }
+    let value = s.update_value(doc, move target)?
+    if s.skipping() { return }
+    s.assign_binding(move first, move value)?
+}
+
+fn Script.assign_binding(mut s: Script, move first: str, move value: ScriptValue) fails { RenderError } {
+    let variable = if (try s.binding(first)) is .Ok(old) {
+        if old.constant { fail .UnsupportedScript }
+        old.variable
+    } else {
+        // An unresolvable assignment in a non-strict classic script creates
+        // a global binding. Keep the same cap as explicit declarations.
+        if s.globals.len() + s.bindings.len() >= 64 { fail .Limit }
+        true
+    }
+    let binding = Binding { constant: false, variable, value: move value }
+    if s.block_index(first) is .Some(i) {
+        s.blocks[i].insert(move first, move binding)
+    } else if s.locals.contains(first) {
+        s.locals.insert(move first, move binding)
+    } else if capture_index(s.scopes, s.scope, first) is .Some(_) {
+        s.captured.insert(move first, move binding)
+    } else {
+        s.bindings.insert(move first, move binding)
+    }
+}
+
+fn Script.step(mut s: Script) fails { RenderError } {
+    if s.statements >= 256 { fail .Limit }
+    s.statements += 1
+}
+
+fn Script.branch(mut s: Script, doc: Document, enabled: bool) fails { RenderError } {
+    let skip = s.skip_effects
+    s.skip_effects = skip || !enabled
+    s.enter()?
+    if s.take('{')? {
+        let start = s.timers.capture_start()
+        s.blocks.push(Map.new())
+        s.statements_until(doc, true)?
+        if !s.take('}')? { fail .UnsupportedScript }
+        let bindings = s.blocks.pop() ?? fail .UnsupportedScript
+        s.close_scope(start, move bindings, -1)?
+    } else if !s.take(';')? {
+        s.command(doc)?
+    }
+    s.nesting -= 1
+    s.skip_effects = skip
+}
+
+priv fn Script.condition(mut s: Script, doc: Document) -> bool fails { RenderError } {
+    if !s.take('(')? || s.take(')')? { fail .ScriptSyntax }
+    let test_value = s.expression(doc)?
+    if !s.take(')')? { fail .UnsupportedScript }
+    !s.skipping() && test_value.truthy()
+}
+
+priv fn Script.for_loop(mut s: Script, doc: Document) fails { RenderError } {
+    if !s.take('(')? { fail .UnsupportedScript }
+    s.blocks.push(Map.new())
+    if !s.take(';')? {
+        let name = s.name()?
+        s.assignment(doc, move name)?
+        if !s.take(';')? { fail .UnsupportedScript }
+    }
+    let test_at = s.at
+    loop {
+        let start = s.timers.capture_start()
+        s.step()?
+        s.at = test_at
+        let condition = if s.take(';')? {
+            true
+        } else {
+            let result = s.expression(doc)?.truthy()
+            if !s.take(';')? { fail .UnsupportedScript }
+            result
+        }
+        let update = s.at
+        let has_update = !s.take(')')?
+        if has_update {
+            let skip = s.skip_effects
+            s.skip_effects = true
+            s.statement(doc)?
+            s.skip_effects = skip
+            if !s.take(')')? { fail .UnsupportedScript }
+        }
+        s.branch(doc, condition)?
+        let i = s.blocks.len() - 1
+        if !s.blocks[i].is_empty() && s.timers.needs_capture(start) {
+            // Each iteration gets its own binding before the update runs.
+            // Values in the body remain shared by sibling callbacks.
+            let bindings = s.blocks[i].clone()
+            for binding in bindings.values_view() { s.charge(binding.value)? }
+            s.close_scope(start, move bindings, -1)?
+        }
+        if s.skipping() || !condition { break }
+        if has_update {
+            s.at = update
+            s.statement(doc)?
+        }
+    }
+    let _ = s.blocks.pop() ?? fail .UnsupportedScript
+}
+
+priv fn Script.command(mut s: Script, doc: Document) fails { RenderError } {
+    s.step()?
+    if s.take_keyword("try")? { return s.try_catch(doc)? }
+    if s.take_keyword("if")? {
+        let condition = s.condition(doc)?
+        s.branch(doc, condition)?
+        if s.take_keyword("else")? { s.branch(doc, !condition)? }
+        return
+    }
+    if s.take_keyword("while")? {
+        let start = s.at
+        loop {
+            s.step()?
+            s.at = start
+            let condition = s.condition(doc)?
+            s.branch(doc, condition)?
+            if s.skipping() || !condition { break }
+        }
+        return
+    }
+    if s.take_keyword("for")? { return s.for_loop(doc)? }
+    if s.take_keyword("function")? { return s.function_decl(doc)? }
+    if s.take_keyword("throw")? {
+        let value = s.expression(doc)?
+        if !s.skipping() { s.thrown = .Some(move value) }
+    } else if s.take_keyword("return")? {
+        if s.mode == .Load { fail .UnsupportedScript }
+        s.skip()?
+        let value = if s.at == s.source.len() || s.source.matches_at(s.at, ";") || s.source.matches_at(s.at, "}") {
+            ScriptValue.Undefined
+        } else { s.expression(doc)? }
+        if !s.skipping() { s.returned = .Some(move value) }
+    } else {
+        s.statement(doc)?
+    }
+    if !s.take(';')? && s.at < s.source.len() && s.source.byte(s.at) != '}' { fail .UnsupportedScript }
+}
+
+fn Script.statements_until(mut s: Script, doc: Document, brace: bool) fails { RenderError } {
+    loop {
+        if s.take(';')? { continue }
+        if s.at == s.source.len() || (brace && s.source.byte(s.at) == '}') { break }
+        s.command(doc)?
+    }
+}

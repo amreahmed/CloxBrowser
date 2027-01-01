@@ -1,0 +1,11 @@
+Package {
+    name: "clox_render"
+    version: "0.1.0"
+    entry: "clox_render.main"
+    caps: [.Env, .Stdio, .Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "clox_engine", caps: [] }
+        Dep { name: "clox_local", caps: [.Fs] }
+    ]
+}

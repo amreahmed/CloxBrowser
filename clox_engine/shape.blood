@@ -1,0 +1,201 @@
+namespace clox_engine
+
+// Shaping changes the glyph stream only. DOM text and offsets stay in
+// logical order so copy, editing and reflow preserve the original spelling.
+@derive(Copy)
+priv struct Cluster {
+    code: u32,
+    bytes: u8 = 1,
+    parts: u8 = 1,
+}
+
+// Unicode Arabic Presentation Forms A/B, indexed by the base scalar.
+// Each contiguous set begins with isolated and final. Dual-joining letters
+// also have initial and medial forms. Alef maksura's initial pair is separate.
+priv fn forms(code: u32) -> (u32, bool) {
+    match code {
+        0x0622 => (0xfe81, false),
+        0x0623 => (0xfe83, false),
+        0x0624 => (0xfe85, false),
+        0x0625 => (0xfe87, false),
+        0x0626 => (0xfe89, true),
+        0x0627 => (0xfe8d, false),
+        0x0628 => (0xfe8f, true),
+        0x0629 => (0xfe93, false),
+        0x062a => (0xfe95, true),
+        0x062b => (0xfe99, true),
+        0x062c => (0xfe9d, true),
+        0x062d => (0xfea1, true),
+        0x062e => (0xfea5, true),
+        0x062f => (0xfea9, false),
+        0x0630 => (0xfeab, false),
+        0x0631 => (0xfead, false),
+        0x0632 => (0xfeaf, false),
+        0x0633 => (0xfeb1, true),
+        0x0634 => (0xfeb5, true),
+        0x0635 => (0xfeb9, true),
+        0x0636 => (0xfebd, true),
+        0x0637 => (0xfec1, true),
+        0x0638 => (0xfec5, true),
+        0x0639 => (0xfec9, true),
+        0x063a => (0xfecd, true),
+        0x0641 => (0xfed1, true),
+        0x0642 => (0xfed5, true),
+        0x0643 => (0xfed9, true),
+        0x0644 => (0xfedd, true),
+        0x0645 => (0xfee1, true),
+        0x0646 => (0xfee5, true),
+        0x0647 => (0xfee9, true),
+        0x0648 => (0xfeed, false),
+        0x064a => (0xfef1, true),
+        0x0671 => (0xfb50, false),
+        0x0679 => (0xfb66, true),
+        0x067a => (0xfb5e, true),
+        0x067b => (0xfb52, true),
+        0x067e => (0xfb56, true),
+        0x067f => (0xfb62, true),
+        0x0680 => (0xfb5a, true),
+        0x0683 => (0xfb76, true),
+        0x0684 => (0xfb72, true),
+        0x0686 => (0xfb7a, true),
+        0x0687 => (0xfb7e, true),
+        0x0688 => (0xfb88, false),
+        0x068c => (0xfb84, false),
+        0x068d => (0xfb82, false),
+        0x068e => (0xfb86, false),
+        0x0691 => (0xfb8c, false),
+        0x0698 => (0xfb8a, false),
+        0x06a4 => (0xfb6a, true),
+        0x06a6 => (0xfb6e, true),
+        0x06a9 => (0xfb8e, true),
+        0x06ad => (0xfbd3, true),
+        0x06af => (0xfb92, true),
+        0x06b1 => (0xfb9a, true),
+        0x06b3 => (0xfb96, true),
+        0x06ba => (0xfb9e, false),
+        0x06bb => (0xfba0, true),
+        0x06be => (0xfbaa, true),
+        0x06c0 => (0xfba4, false),
+        0x06c1 => (0xfba6, true),
+        0x06c5 => (0xfbe0, false),
+        0x06c6 => (0xfbd9, false),
+        0x06c7 => (0xfbd7, false),
+        0x06c8 => (0xfbdb, false),
+        0x06c9 => (0xfbe2, false),
+        0x06cb => (0xfbde, false),
+        0x06cc => (0xfbfc, true),
+        0x06d0 => (0xfbe4, true),
+        0x06d2 => (0xfbae, false),
+        0x06d3 => (0xfbb0, false),
+        0x0649 => (0xfeef, true),
+        0x0640 | 0x200d => (code, true),
+        _ => (0, false),
+    }
+}
+
+priv fn arabic_mark(code: u32) -> bool {
+    (code >= 0x064b && code <= 0x065f) || code == 0x0670 ||
+        (code >= 0x0610 && code <= 0x061a) || (code >= 0x06d6 && code <= 0x06ed)
+}
+
+priv fn arabic(fonts: Fonts, text: str, at: u64, code: u32) -> Cluster {
+    let original = Cluster { code, bytes: 2 }
+    let (base, dual) = forms(code)
+    if base == 0 || code == 0x0640 { return original }
+    let prev = at
+    let joined = false
+    while prev > 0 {
+        prev = text.floor_char_boundary(prev - 1)
+        let before = std.text.decode_char(text, prev).c
+        if arabic_mark(before) { continue }
+        let (_, connects) = forms(before)
+        joined = connects
+        break
+    }
+    let next = at + 2
+    let after = 0u32
+    while next < text.len() {
+        after = std.text.scalar_at(text, next)
+        if !arabic_mark(after) { break }
+        next += std.text.scalar_len(text.byte(next))
+    }
+    let suffix = if joined { 1u32 } else { 0u32 }
+    if code == 0x0644 && next == at + 2 {
+        let pair = match after {
+            0x0622 => 0xfef5u32,
+            0x0623 => 0xfef7u32,
+            0x0625 => 0xfef9u32,
+            0x0627 => 0xfefbu32,
+            _ => 0u32,
+        }
+        if pair != 0 && fonts.has_glyph(pair + suffix) {
+            return Cluster { code: pair + suffix, bytes: 4, parts: 2 }
+        }
+    }
+    let (following, _) = forms(after)
+    let form = base + suffix
+    if dual && following != 0 {
+        form = if code == 0x0649 { 0xfbe8 + suffix } else { form + 2 }
+    }
+    if !fonts.has_glyph(form) { return original }
+    Cluster { code: form, bytes: 2 }
+}
+
+priv fn cluster(fonts: Fonts, face: Typeface, text: str, at: u64) -> Cluster {
+    let c = std.text.decode_char(text, at)
+    if fonts.is_empty() { return Cluster { code: c.c, bytes: c.len.to_u8() } }
+    if c.c >= 0x0622 && c.c <= 0x06d3 { return arabic(fonts, text, at, c.c) }
+    // Prefer the longest available ligature from the requested font. Avoid
+    // switching families merely to combine two otherwise supported letters.
+    if c.c == 'f' && face.family != .Mono && at + 1 < text.len() {
+        let next = text.byte(at + 1)
+        if next == 'f' && at + 2 < text.len() {
+            let last = text.byte(at + 2)
+            let lig = if last == 'i' { 0xfb03u32 } else { 0xfb04u32 }
+            if (last == 'i' || last == 'l') && fonts.covers(face, lig) {
+                return Cluster { code: lig, bytes: 3, parts: 3 }
+            }
+        }
+        let lig = match next { 'f' => 0xfb00u32, 'i' => 0xfb01u32, 'l' => 0xfb02u32, _ => 0u32 }
+        if lig != 0 && fonts.covers(face, lig) {
+            return Cluster { code: lig, bytes: 2, parts: 2 }
+        }
+    }
+    Cluster { code: c.c, bytes: c.len.to_u8() }
+}
+
+// Return the advance to the next pen position in 1/64 CSS px. Using this
+// both for wrap decisions and placement avoids disagreement at line edges.
+priv fn next_cluster(fonts: Fonts, style: Style, text: str, mut at: u64) -> (Cluster, u64) {
+    let byte = text.byte(at)
+    if byte < 128 && (byte != 'f' || fonts.is_empty()) {
+        let next = if at + 1 < text.len() { text.byte(at + 1) } else { 0u8 }
+        if next < 128 || fonts.is_empty() {
+            at += 1
+            let advance = if fonts.is_empty() { 6 * style.scale * 64 }
+                else { fonts.ascii_advance(style.face, byte, next) }
+            return (Cluster { code: byte.to_u32() }, advance)
+        }
+    }
+    let glyph = cluster(fonts, style.face, text, at)
+    at += glyph.bytes.to_u64()
+    let advance = advance_width(fonts, style, glyph.code)
+    if !fonts.is_empty() && at < text.len() && glyph.code < 0x590 && style.face.family != .Mono {
+        let next = std.text.decode_char(text, at).c
+        if next < 0x590 {
+            let kern = fonts.kerning(style.face, glyph.code, next)
+            advance = std.num.max(0i64, advance.to_i64() + kern).to_u64()
+        }
+    }
+    (glyph, advance)
+}
+
+priv fn measure_word(fonts: Fonts, style: Style, text: str, limit: u64) -> u64 {
+    let width = 0u64
+    let at = 0u64
+    while at < text.len() && width <= limit {
+        let (_, advance) = next_cluster(fonts, style, text, mut at)
+        width += advance
+    }
+    width
+}

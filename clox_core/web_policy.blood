@@ -1,0 +1,19 @@
+namespace clox_core
+
+// The broker resolves a document's CSP once. The renderer receives only
+// decisions about features it implements. Network permissions are always
+// limited to same-origin requests, including each redirect.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WebPolicy {
+    pub scripts: bool = true,
+    pub inline_scripts: bool = true,
+    pub eval_strings: bool = true,
+    pub data_workers: bool = true,
+    pub styles: bool = true,
+    pub inline_styles: bool = true,
+    pub images: bool = true,
+    pub data_images: bool = true,
+    pub media: bool = true,
+    pub data_media: bool = true,
+}

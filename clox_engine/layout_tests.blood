@@ -1,0 +1,192 @@
+namespace clox_engine
+
+test "scroll reuse matches full layout across links, clipped fields and overflowing boxes" {
+    let doc = parse_local(r#"<html><body style="background:#eee;margin:3px">
+        <div><p>Begin <a href="a">long link with several words</a></p></div>
+        <div style="height:2px;background:red"><div><p>Overflow wraps across lines</p></div></div>
+        <div><input value="Passenger"><button>Next</button></div>
+        <p style="padding:2px;background:blue">Last <a href="b">link</a></p>
+    </body></html>"#)?
+    let styles = compute_page_styles(doc)?
+    let fonts = Fonts.new()
+    for width in [38u64, 160u64] {
+        let page = layout_editable(doc, styles, fonts, width, 21, 0, 0, 0)?
+        assert page.links.len() == 4
+        let field = page.links[1].node
+        let height = page.content_height
+        for step in 0..height + 1 {
+            let y = if step % 2 == 0 { step / 2 } else { height - step / 2 }
+            page.scroll_to(doc, styles, fonts, 21, y, field, 9)?
+            let fresh = layout_editable(doc, styles, fonts, width, 21, y, field, 9)?
+            assert page.content_height == height && page.items == fresh.items
+            assert page.links == fresh.links && page.controls == fresh.controls
+        }
+    }
+}
+
+test "layout wraps at word boundaries and reflows the same tree at two widths" {
+    let doc = parse("<main style='padding:1px;background:#eee'><p> AA  B </p></main>")?
+    let styles = compute_styles(doc)?
+    let wide = layout(doc, styles, 26, 30)?
+    assert wide.content_height == 10
+    assert wide.items.len() == 4
+    assert wide.items[0] == Draw.Rect { x: 0, y: 0, width: 26, height: 10, color: 0xeeeeeeff }
+    assert wide.items[3] == Draw.Glyph { x: 19, y: 1, code: 'B', scale: 1, color: 255 }
+
+    let narrow = layout(doc, styles, 25, 30)?
+    assert narrow.content_height == 18
+    assert narrow.items[0] == Draw.Rect { x: 0, y: 0, width: 25, height: 18, color: 0xeeeeeeff }
+    assert narrow.items[3] == Draw.Glyph { x: 1, y: 9, code: 'B', scale: 1, color: 255 }
+}
+
+test "layout reserves parent backgrounds, respects box insets and culls below the viewport" {
+    let doc = parse(r#"<main style="background:#abc;padding:2px">
+        <p style="margin:3px;width:12px;background:red">ABC</p>
+        <p style="height:20px;background:blue">D</p>
+    </main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 32, 12)?
+    assert page.content_height == 46
+    assert page.items.len() == 4
+    assert page.items[0] == Draw.Rect { x: 0, y: 0, width: 32, height: 46, color: 0xaabbccff }
+    assert page.items[1] == Draw.Rect { x: 5, y: 5, width: 12, height: 16, color: 0xff0000ff }
+    assert page.items[2] == Draw.Glyph { x: 5, y: 5, code: 'A', scale: 1, color: 255 }
+    assert page.items[3] == Draw.Glyph { x: 11, y: 5, code: 'B', scale: 1, color: 255 }
+}
+
+test "layout propagates a body background once across a taller canvas" {
+    for source in [
+        "<body style='background:red;margin:2px'>A</body>",
+        "<html style='background:transparent'><body style='background:red;margin:2px'>A</body></html>",
+    ] {
+        let doc = parse(source)?
+        let page = layout(doc, compute_styles(doc)?, 20, 48)?
+        assert page.content_height == 12
+        assert page.items.len() == 2
+        assert page.items[0] == Draw.Rect { x: 0, y: 0, width: 20, height: 48, color: 0xff0000ff }
+        assert page.items[1] == Draw.Glyph { x: 2, y: 2, code: 'A', scale: 1, color: 255 }
+    }
+}
+
+test "layout gives an opaque html background the canvas and paints body inside its box" {
+    let doc = parse("<html style='background:blue'><body style='background:red;margin:2px;height:8px'></body></html>")?
+    let page = layout(doc, compute_styles(doc)?, 20, 48)?
+    assert page.content_height == 12
+    assert page.items.len() == 2
+    assert page.items[0] == Draw.Rect { x: 0, y: 0, width: 20, height: 48, color: 0x0000ffff }
+    assert page.items[1] == Draw.Rect { x: 2, y: 2, width: 16, height: 8, color: 0xff0000ff }
+}
+
+test "layout breaks explicit lines and advances by one cell per Unicode scalar" {
+    let doc = parse("<p style='font-size:16px'>éB<br><br>C<br></p>")?
+    let page = layout(doc, compute_styles(doc)?, 24, 48)?
+    assert page.content_height == 48
+    assert page.items.len() == 3
+    assert page.items[1] == Draw.Glyph { x: 12, y: 0, code: 'B', scale: 2, color: 255 }
+    assert page.items[2] == Draw.Glyph { x: 0, y: 32, code: 'C', scale: 2, color: 255 }
+}
+
+test "layout handles empty and extremely narrow documents and checks its inputs" {
+    let empty = parse("")?
+    let blank = layout(empty, compute_styles(empty)?, 16, 16)?
+    assert blank.content_height == 0 && blank.items.is_empty()
+    let doc = parse("<div>".repeat(128))?
+    assert layout(doc, compute_styles(doc)?, 1, 1)?.content_height == 0
+    let narrow = parse("AB")?
+    let styles = compute_styles(narrow)?
+    assert layout(narrow, styles, 1, 1)?.content_height == 16
+    assert (try layout(narrow, styles, 0, 1)) is .Err(.InvalidSize)
+    assert (try layout(narrow, [], 1, 1)) is .Err(.InvalidHtml)
+}
+
+test "inline links preserve source spacing and share the line with punctuation" {
+    let markup = "<p>A <a href='x'>B</a>   <a href='y'>C</a>.</p>"
+    for doc in [parse(markup)?, read_web(markup)?] {
+        let styles = compute_styles(doc)?
+        let wide = layout(doc, styles, 36, 8)?
+        assert wide.content_height == 8 && wide.items.len() == 4
+        assert wide.items[1] == Draw.Glyph { x: 12, y: 0, code: 'B', scale: 1, color: 255 }
+        assert wide.items[2] == Draw.Glyph { x: 24, y: 0, code: 'C', scale: 1, color: 255 }
+        assert wide.items[3] == Draw.Glyph { x: 30, y: 0, code: '.', scale: 1, color: 255 }
+        let narrow = layout(doc, styles, 18, 8)?
+        assert narrow.content_height == 16 && narrow.links.len() == 2
+        assert narrow.links[0].top == 0 && narrow.links[0].bottom == 8
+        assert narrow.links[1].top == 8 && narrow.links[1].bottom == 16
+        assert doc.nodes[narrow.links[1].node].href == "y"
+    }
+}
+
+test "controls keep padded keyboard targets offscreen and visible hit boxes in document order" {
+    let doc = parse_local("<a href='before'>X</a><input><button>  Go    now  </button><a href='after'>Y</a>")?
+    let styles = compute_page_styles(doc)?
+    let fonts = Fonts.new()
+    let top = layout_page(doc, styles, fonts, 320, 14, 0)?
+    assert top.content_height == 88 && top.controls.is_empty() && top.links.len() == 4
+    assert top.links[0].node == 1 && top.links[3].node == 6
+    assert top.links[1].node == 3 && top.links[1].top == 14 && top.links[1].bottom == 38
+    assert top.links[2].node == 4 && top.links[2].top == 50 && top.links[2].bottom == 74
+    let middle = layout_page(doc, styles, fonts, 320, 24, 14)?
+    assert middle.controls.len() == 1
+    let field = middle.controls[0]
+    assert field.node == 3 && field.x == 0 && field.y == 14 && field.width == 256 && field.height == 24
+    let bottom = layout_page(doc, styles, fonts, 320, 24, 50)?
+    assert bottom.controls.len() == 1
+    let button = bottom.controls[0]
+    assert button.node == 4 && button.y == 50 && button.width == 52 && button.height == 24
+    assert bottom.items[0] == Draw.Rect { x: 0, y: 50, width: 52, height: 24, color: styles[4].background }
+}
+
+test "input preserves spaces and tracks a UTF-8 caret within a fixed width" {
+    let doc = parse_local("<input value='ABé D' style='width:18px;padding:2px;margin:0'>")?
+    let styles = compute_page_styles(doc)?
+    let fonts = Fonts.new()
+    let page = layout_page(doc, styles, fonts, 120, 40, 0)?
+    assert page.content_height == 12 && page.controls[0].width == 22
+    assert page.items.len() == 8
+    assert page.input_items(1).len == 3
+    assert page.items[5] == Draw.Glyph { x: 2, y: 2, code: 'A', scale: 1, color: styles[1].color }
+    assert page.items[7] == Draw.Glyph { x: 14, y: 2, code: 'é', scale: 1, color: styles[1].color }
+    let end = layout_editable(doc, styles, fonts, 120, 40, 0, 1, doc.nodes[1].text.len())?
+    assert end.content_height == page.content_height && end.items.len() == 7
+    assert end.items[5] == Draw.Glyph { x: 2, y: 2, code: 'é', scale: 1, color: styles[1].color }
+    assert end.items[6] == Draw.Glyph { x: 14, y: 2, code: 'D', scale: 1, color: styles[1].color }
+    refresh_input(mut page, doc, styles, fonts, 1, doc.nodes[1].text.len())
+    assert page.items == end.items
+    assert page.input_items(1).len == 2 && page.input_items(1)[1] == end.items[6]
+}
+
+test "button centers short labels and wraps long labels within the available width" {
+    let doc = parse_local("<button style='width:30px;margin:2px;padding:1px'>A BC</button>")?
+    let styles = compute_page_styles(doc)?
+    let wide = layout(doc, styles, 60, 60)?
+    assert wide.controls[0].width == 32 && wide.controls[0].height == 10
+    assert wide.items[1] == Draw.Glyph { x: 6, y: 3, code: 'A', scale: 1, color: styles[1].color }
+    let narrow = layout(doc, styles, 18, 60)?
+    assert narrow.controls[0].width == 14 && narrow.controls[0].height == 18
+    assert narrow.items[2] == Draw.Glyph { x: 3, y: 11, code: 'B', scale: 1, color: styles[1].color }
+    assert narrow.items[3] == Draw.Glyph { x: 9, y: 11, code: 'C', scale: 1, color: styles[1].color }
+}
+
+test "editing either field in place matches a full layout including later paint commands" {
+    let doc = parse_local("<input><button>Save</button><input value='old'><div>Tail</div>")?
+    let styles = compute_page_styles(doc)?
+    let fonts = Fonts.new()
+    for width in [1u64, 50u64, 300u64] {
+        let page = layout_page(doc, styles, fonts, width, 200, 0)?
+        assert page.input_items(2).len == 0
+        for value in ["longer", "é", "", "abc", "   "] {
+            for node in [1u64, 4u64] {
+                doc.nodes[node].text = value.clone()
+                refresh_input(mut page, doc, styles, fonts, node, 0)
+                let expected = layout_page(doc, styles, fonts, width, 200, 0)?
+                assert page.content_height == expected.content_height && page.items == expected.items
+            }
+        }
+    }
+    let clipped = layout_page(doc, styles, fonts, 120, 1, 6)?
+    assert clipped.controls.len() == 1 && clipped.items.len() == 5
+    for node in [1u64, 4u64] {
+        doc.nodes[node].text = "invisible"
+        refresh_input(mut clipped, doc, styles, fonts, node, 0)
+        assert clipped.items.len() == 5 && clipped.input_items(node).len == 0
+    }
+}

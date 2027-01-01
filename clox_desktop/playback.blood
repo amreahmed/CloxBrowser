@@ -1,0 +1,139 @@
+namespace clox_desktop
+
+// The window owns a single output stream. Only a user activation can open
+// the device. Switching tabs keeps audio alive until its document goes away.
+struct Playback {
+    request: u64 = 0,
+    initialized: bool = false,
+    stream: u64 = 0,
+    tab_id: u32 = 0,
+    node: u64 = 0,
+    paused: bool = false,
+    finish_ms: u64 = 0,
+}
+
+fn Playback.stop(mut playback: Playback) needs { Sdl } {
+    if playback.stream != 0 { Sdl.audio_destroy(playback.stream) }
+    playback.stream = 0
+    playback.tab_id = 0
+    playback.node = 0
+    playback.paused = false
+    playback.finish_ms = 0
+}
+
+fn Browser.check_audio_owner(mut b: Browser) needs { Sdl } {
+    if b.playback.stream == 0 { return }
+    for tab in b.tabs {
+        if tab.memory.id == b.playback.tab_id && tab.page.doc.media_for(b.playback.node) is .Some(_) { return }
+    }
+    b.playback.stop()
+}
+
+priv fn Playback.toggle(mut playback: Playback, tab: Tab, item: clox_engine.Media) -> bool needs { Sdl } {
+    if playback.stream != 0 && playback.tab_id == tab.memory.id && playback.node == item.node
+            && Sdl.audio_queued(playback.stream) > 0 {
+        let ok = if playback.paused { Sdl.audio_resume(playback.stream) } else { Sdl.audio_pause(playback.stream) }
+        if ok { playback.paused = !playback.paused }
+        return ok
+    }
+    playback.stop()
+    if !playback.initialized {
+        playback.initialized = Sdl.audio_init(0x10)
+        if !playback.initialized { return false }
+    }
+    let spec = AudioSpec {
+        format: if item.bits == 8 { 0x0008 } else { 0x8010 },
+        channels: item.channels.to_i32(), freq: item.rate.to_i32(),
+    }
+    let stream = Sdl.audio_open(0xffffffff, mut spec, 0, 0)
+    if stream == 0 { return false }
+    if !Sdl.audio_put(stream, item.bytes, item.bytes.len().to_i32()) || !Sdl.audio_flush(stream)
+            || !Sdl.audio_resume(stream) {
+        Sdl.audio_destroy(stream)
+        return false
+    }
+    playback.stream = stream
+    playback.tab_id = tab.memory.id
+    playback.node = item.node
+    true
+}
+
+// Only visible image boxes schedule animation. Inactive pages do no frame work.
+fn Browser.media_deadline(b: Browser) -> Option<u64> {
+    let doc = b.tabs[b.active].page.doc
+    let due: Option<u64> = .None
+    if b.playback.finish_ms != 0 { due = .Some(b.playback.finish_ms) }
+    if doc.media.is_empty() { return due }
+    for draw in b.layout.items {
+        let .Image { index, .. } = draw else { continue }
+        let item = doc.media[index]
+        if item.delays.is_empty() || (!item.playing && doc.nodes[item.node].tag != "img") { continue }
+        let next = if item.next_ms == 0 { b.now_ms } else { item.next_ms }
+        due = .Some(std.num.min(next, due ?? next))
+    }
+    due
+}
+
+fn Browser.advance_media(mut b: Browser) -> bool needs { Sdl } {
+    let tab = b.active
+    let redraw = false
+    // Release the device once the last PCM buffer drains, including when
+    // its tab is in the background and the window is otherwise idle.
+    if b.playback.finish_ms != 0 && b.now_ms >= b.playback.finish_ms {
+        if Sdl.audio_queued(b.playback.stream) > 0 {
+            b.playback.finish_ms = b.now_ms + 250
+        } else {
+            b.playback.stop()
+            if b.notice == "Playing audio." { b.notice = ""; redraw = true }
+        }
+    }
+    let request = std.mem.take(mut b.playback.request)
+    if request != 0 {
+        let .Some(index) = b.tabs[tab].page.doc.media_for(request) else {
+            b.notice = "Cannot play this media."
+            return true
+        }
+        let item = b.tabs[tab].page.doc.media[index]
+        if item.rate != 0 {
+            if !b.playback.toggle(b.tabs[tab], item) { b.notice = "Cannot open audio output." }
+            else if b.playback.paused {
+                b.playback.finish_ms = 0
+                b.notice = "Audio paused."
+            } else {
+                let queued = std.num.max(0i32, Sdl.audio_queued(b.playback.stream)).to_u64()
+                let bytes_per_second = item.rate.to_u64() * item.channels.to_u64() * item.bits.to_u64() / 8
+                b.playback.finish_ms = b.now_ms + queued * 1000 / bytes_per_second + 250
+                b.notice = "Playing audio."
+            }
+            return true
+        }
+        if item.delays.is_empty() { b.notice = "Cannot play this video."; return true }
+        let start = !item.playing
+        if start && item.frame + 1 == item.delays.len() { b.tabs[tab].page.doc.media[index].frame = 0 }
+        b.tabs[tab].page.doc.media[index].next_ms = 0
+        b.tabs[tab].page.doc.media[index].playing = start
+        redraw = true
+    }
+    if b.tabs[tab].page.doc.media.is_empty() { return redraw }
+    for draw in b.layout.items {
+        let .Image { index, .. } = draw else { continue }
+        let item = b.tabs[tab].page.doc.media[index]
+        if item.delays.is_empty() || item.next_ms > b.now_ms { continue }
+        let repeat = b.tabs[tab].page.doc.nodes[item.node].tag == "img"
+        if !repeat && !item.playing { continue }
+        let frame = item.frame
+        if item.next_ms != 0 {
+            frame = (frame + 1) % item.delays.len()
+            if !repeat && frame == 0 {
+                b.tabs[tab].page.doc.media[index].playing = false
+                redraw = true
+                continue
+            }
+            redraw = true
+        }
+        let next = b.now_ms + item.delays[frame].to_u64()
+        b.tabs[tab].page.doc.media[index].frame = frame
+        b.tabs[tab].page.doc.media[index].next_ms = next
+    }
+    redraw
+}

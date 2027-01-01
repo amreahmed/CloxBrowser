@@ -1,0 +1,149 @@
+namespace clox_desktop
+
+// F6 moves between the page, tab strip and toolbar. Keep the page's focus
+// on its tab so leaving the chrome can return to the same field or link.
+@derive(Copy, Eq)
+pub enum ChromeFocus { None, Tab, Close, New, Back, Forward, Reload, Address, Memory, MemoryPanel }
+
+fn Browser.can_focus(b: Browser, target: ChromeFocus) -> bool {
+    let tab = b.tabs[b.active]
+    match target {
+        .Back => tab.cursor > 0,
+        .Forward => tab.cursor + 1 < tab.history.len(),
+        .Memory => b.saver_button(),
+        _ => true,
+    }
+}
+
+fn Browser.focus_chrome(mut b: Browser, target: ChromeFocus) {
+    b.unfocus()
+    b.chrome = target
+    if target == .Address { b.address.select_all() }
+}
+
+priv fn Browser.first_button(b: Browser) -> ChromeFocus {
+    if b.can_focus(.Back) { .Back }
+    else if b.can_focus(.Forward) { .Forward }
+    else { .Reload }
+}
+
+fn Browser.cycle_region(mut b: Browser, reverse: bool) fails { clox_engine.RenderError } {
+    let next: ChromeFocus = match b.chrome {
+        .None if !b.address.editing => if reverse { b.first_button() } else { .Tab },
+        .Tab | .Close | .New => if reverse { .None } else { b.first_button() },
+        _ => if reverse { .Tab } else { .None },
+    }
+    b.focus_chrome(next)
+    if next == .None { b.sync_focus(true)? }
+}
+
+fn Browser.chrome_key(mut b: Browser, key: u32, shift: bool)
+        -> bool needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if key == 9 {
+        let order: [ChromeFocus; 9] = [.None, .Tab, .Close, .New, .Back, .Forward, .Reload, .Address, .Memory]
+        let index = 1u64
+        while index < order.len() && order[index] != b.chrome { index += 1 }
+        loop {
+            index = (index + (if shift { order.len() - 1 } else { 1u64 })) % order.len()
+            if b.can_focus(order[index]) { break }
+        }
+        b.focus_chrome(order[index])
+        if b.chrome == .None { b.move_focus(shift)? }
+        return true
+    }
+    if b.chrome == .Tab || b.chrome == .Close {
+        let count = b.tabs.len()
+        let target = match key {
+            0x40000050 => (b.active + count - 1) % count,
+            0x4000004f => (b.active + 1) % count,
+            0x4000004a => 0u64,
+            0x4000004d => count - 1,
+            _ => count,
+        }
+        if target < count {
+            let focus = b.chrome
+            if target != b.active { b.activate(target)? }
+            b.chrome = focus
+            return true
+        }
+        if key == 127 {
+            b.close_tab(b.active)?
+            b.chrome = .Tab
+            return true
+        }
+    }
+    if key != 13 && key != 0x40000058 && key != 32 { return false }
+    match b.chrome {
+        .Tab => {
+            b.focus_chrome(.None)
+            b.sync_focus(true)?
+        },
+        .Close => {
+            b.close_tab(b.active)?
+            b.chrome = .Tab
+        },
+        .New => b.new_tab()?,
+        .Back => b.travel(-1)?,
+        .Forward => b.travel(1)?,
+        .Reload => b.travel(0)?,
+        .Memory => b.open_saver(),
+        _ => return false,
+    }
+    true
+}
+
+// The address field (ID zero) sits between the last and first page targets.
+// Layout emits links and controls in document order, including offscreen ones.
+priv fn adjacent_link(links: [clox_engine.LinkRange], current: u64, reverse: bool) -> u64 {
+    let previous = 0u64
+    for link in links {
+        if reverse {
+            if link.node == current { return previous }
+            previous = link.node
+        } else if link.node > current {
+            return link.node
+        }
+    }
+    previous
+}
+
+fn Browser.move_focus(mut b: Browser, reverse: bool) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    b.leave_control()?
+    let next = adjacent_link(b.layout.links, b.tabs[b.active].focused_link, reverse)
+    b.unfocus()
+    b.blur_page()
+    b.tabs[b.active].focused_link = next
+    if next == 0 {
+        b.address.select_all()
+    } else {
+        if b.tabs[b.active].field() != 0 {
+            let end = b.tabs[b.active].page.doc.nodes[next].text.len()
+            b.tabs[b.active].select_field(0, end)
+            b.refresh_field(next, end)
+        }
+        b.fire(.Focus)?
+    }
+}
+
+fn Browser.sync_focus(mut b: Browser, reveal: bool) fails { clox_engine.RenderError } {
+    let current = b.tabs[b.active].focused_link
+    if current == 0 { return }
+    for link in b.layout.links {
+        if link.node != current { continue }
+        if !reveal { return }
+        let view = b.view_height()
+        let scroll = b.scroll()
+        let pad = std.num.min(8u64, view / 4)
+        let top = link.top - std.num.min(link.top, pad)
+        let bottom = link.bottom + pad
+        // If a single link is taller than the viewport, show its beginning.
+        if top < scroll || bottom - top > view {
+            let _ = b.scroll_by(top.to_i64() - scroll.to_i64())?
+        } else if bottom > scroll + view {
+            let _ = b.scroll_by((bottom - view).to_i64() - scroll.to_i64())?
+        }
+        return
+    }
+    // A narrow resize can remove a link or control from the focus order.
+    b.blur_page()
+}

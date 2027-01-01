@@ -1,0 +1,134 @@
+namespace clox_engine
+
+test "web reader keeps the Example Domain article and drops external resources" {
+    let doc = read_web(r#"<!doctype html><html lang=en><head><meta charset=utf-8>
+<link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1">
+<title>  Example
+  Domain  </title><style>body{font:16px/1.6 system-ui;max-width:26em}</style></head>
+<body><p>This domain is for use in documentation examples.</p><script src=/s.js></script></body></html>"#)?
+    assert doc.title == "Example Domain" && doc.css.is_empty()
+    assert doc.nodes.len() == 4 && doc.nodes[1].tag == "body" && doc.nodes[2].tag == "p"
+    assert doc.nodes[3].text == "This domain is for use in documentation examples."
+    let styles = compute_page_styles(doc)?
+    let page = layout(doc, styles, 480, 320)?
+    assert !page.items.is_empty() && page.content_height > 0
+}
+
+test "web reader flattens inline formatting and decodes text after tokenization" {
+    let doc = read_web(r#"<h1 style="background:url(a)" onclick='do()'>A <em>simple</em> <span>page</span></h1>
+<p>4 < 5 &amp;lt; &mdash; &#x1f310; &unknown; &lt;script&gt;<br/>line <img alt="A &amp; B" src=data:,></p>
+<a HREF='../more?a=1&amp;b=2' data-tip='>'><b>Learn</b> more</a>"#)?
+    assert doc.nodes[2].tag == "h1" && doc.nodes[2].inline_style.is_empty()
+    assert doc.nodes[3].text == "A simple page"
+    assert doc.nodes[5].text == "4 < 5 &lt; — 🌐 &unknown; <script>"
+    assert doc.nodes[6].tag == "br" && doc.nodes[7].text == "line A & B"
+    assert doc.nodes[8].href == "../more?a=1&b=2" && doc.nodes[9].text == "Learn more"
+    assert compute_page_styles(doc)?[9].color == 0x0000eeff
+}
+
+test "web reader skips hidden subtrees, raw data and nonvisual elements" {
+    let doc = read_web(r#"<head>metadata<template><title>wrong</title></template><title>OK</title></head>
+<p>before<span hidden><span>hidden</span>still hidden</span><img hidden alt=hidden>
+<script>if (x < 2) s = '<a href="/leak">bad</a>'</SCRIPT>
+<iframe><p>frame</p></iframe><svg><title>icon</title><text>svg</text></svg>
+<span aria-hidden=TRUE>secret</span><span style="color:red;DISPLAY: none !important">hidden</span>
+<span style="visibility:hidden">hidden</span><input value=secret><select><option>secret</option></select>after</p>"#)?
+    assert doc.title == "OK" && doc.nodes.len() == 4
+    let text = doc.nodes[3].text
+    assert text.starts_with("before") && text.ends_with("after")
+    assert !text.contains("hidden") && !text.contains("bad") && !text.contains("secret")
+    assert !text.contains("frame") && !text.contains("svg")
+}
+
+test "web reader exposes inert noscript body content while active pages skip it" {
+    let source = r#"<head><noscript><title>Wrong</title><a href="/head">Head</a></noscript></head>
+<body><noscript hidden>Hidden</noscript><noscript><meta http-equiv="refresh" content="0;url=/auto">
+<script>document.title="Wrong"</script><style>p { color: red }</style>
+<p>Read <a href="/help?a=1&amp;b=2" onclick="run()">help</a></p>
+<a href="javascript:run()">Blocked</a></noscript><p>End</p></body>"#
+    let doc = read_web(source)?
+    assert doc.title.is_empty() && doc.css.is_empty() && doc.nodes.len() == 10
+    assert doc.nodes[3].text == "Read " && doc.nodes[4].href == "/help?a=1&b=2"
+    assert doc.nodes[5].text == "help" && doc.nodes[6].href.is_empty()
+    assert doc.nodes[7].text == "Blocked" && doc.nodes[9].text == "End"
+    let active = prepare_web(source)?
+    assert active.doc.nodes.len() == 4 && active.doc.nodes[3].text == "End"
+}
+
+test "web links retain browser-resolved URLs and reject unsupported schemes" {
+    for url in ["https://example.org/", "HTTP://example.org", "//example.org", "/p", "next?q=a:b", "#top"] {
+        assert web_href(url) == url
+    }
+    for url in ["javascript&colon;alert(1)", "FiLe:///tmp/a.html", "data:,x", "mailto:a@b", "hello&#10;world"] {
+        let doc = read_web("<a href='$url'>Link text</a>")?
+        assert doc.nodes[2].href.is_empty() && doc.nodes[3].text == "Link text"
+    }
+    assert web_href("x".repeat(8193)).is_empty()
+}
+
+test "web reader makes icon links navigable without replacing visible labels" {
+    let source = r#"<a href="/home" title="Ignore" ARIA-LABEL=" Home &amp; help ">
+        <svg><title>Icon</title></svg></a><a href="/more" title="More"><span hidden>Hidden</span></a><a
+        href="/page" aria-label="Ignore"><div>Visible</div></a><a href="/pic" title="Ignore"><img alt="Photo"></a>"#
+    let doc = read_web(source)?
+    assert doc.nodes.len() == 11
+    assert doc.nodes[2].href == "/home" && doc.nodes[3].parent == 2 && doc.nodes[3].text == "Home & help"
+    assert doc.nodes[5].text == "More" && doc.nodes[7].tag == "div" && doc.nodes[8].text == "Visible"
+    assert doc.nodes[10].text == "Photo"
+    let page = layout(doc, compute_page_styles(doc)?, 600, 400)?
+    assert page.links.len() == 4 && page.links[0].node == 2 && page.links[1].node == 4
+    let active = prepare_web(source)?
+    assert active.doc.nodes[2].tag == "a" && active.doc.nodes[3].tag == "a"
+}
+
+test "web reader ignores hidden and blocked anchor labels and closes a final unlabeled icon" {
+    let doc = read_web(r#"<a hidden href="/hide" aria-label="Hidden"></a><a
+        href="javascript:alert(1)" title="Blocked"></a><a href="/last" title="A &amp;lt; B"><svg/>"#)?
+    assert doc.nodes.len() == 5 && doc.nodes[2].href.is_empty()
+    assert doc.nodes[3].href == "/last" && doc.nodes[4].text == "A &lt; B"
+}
+
+test "web reader identifies a metadata summary for a page without visible body text" {
+    let source = r#"<head><title>River &amp; sea</title><meta name=description hidden content=Wrong>
+        <template><meta name=description content=Wrong></template>
+        <meta CONTENT=" A &amp; B &lt;a href='/bad'&gt; " NAME="Description">
+        <meta name=description content="Later"></head>
+        <body dir=rtl><div></div><a style="display:none" href="/hidden">Hidden</a>
+        <script>document.title='Wrong'</script></body>"#
+    let doc = read_web(source)?
+    assert doc.nodes.len() == 8 && doc.nodes[1].rtl == .Some(true)
+    assert doc.nodes[3].text == "Page summary from metadata"
+    assert doc.title == "River & sea" && doc.nodes[5].text == doc.title
+    assert doc.nodes[7].text == "A & B <a href='/bad'>"
+    for node in doc.nodes { assert node.href.is_empty() }
+    let active = prepare_web(source)?
+    assert active.doc.nodes.len() == 3
+}
+
+test "web reader limits metadata to the head and gives ordinary and noscript text priority" {
+    let long = "界".repeat(1000)
+    let head = "<head><meta name=description content='$long'></head>"
+    let doc = read_web(head)?
+    assert doc.nodes.len() == 6 && doc.nodes[5].text == "界".repeat(170)
+    for body in ["<p>Article</p>", "<noscript><p>Article</p></noscript>"] {
+        let article = read_web("$head$body")?
+        assert article.nodes.len() == 4 && article.nodes[3].text == "Article"
+    }
+    let empty = read_web("<body><meta name=description content=Hidden><script>fallback()</script>")?
+    assert empty.nodes.len() == 2
+}
+
+test "web input accepts four MiB while local markup retains its smaller limit" {
+    let source = "x".repeat(MAX_WEB_BYTES)
+    assert read_web(source)?.nodes[2].text.len() == MAX_WEB_BYTES
+    assert (try parse(source)) is .Err(.Limit)
+    assert (try read_web("x".repeat(MAX_WEB_BYTES + 1))) is .Err(.Limit)
+}
+
+test "web input shares tree limits and leaves local markup strict" {
+    assert (try read_web("<div>".repeat(129))) is .Err(.Limit)
+    assert (try read_web("<br>".repeat(32768))) is .Err(.Limit)
+    assert read_web("<p>visible<!--unfinished")?.nodes[3].text == "visible"
+    assert read_web("<p>visible<script>unfinished")?.nodes[3].text == "visible"
+    assert (try parse("<script>alert(1)</script>")) is .Err(.UnsupportedHtml)
+}

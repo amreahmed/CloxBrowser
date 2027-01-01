@@ -1,0 +1,126 @@
+namespace clox_engine
+
+test "required controls use decoded options, multiline notes and form-scoped radio groups" {
+    let doc = parse_local(r#"<form>
+        <input type=radio name=a checked required><input type=radio name=a checked>
+        <select required><option value=''>Choose<option value='x&amp;y'>A &amp; B</option></select>
+        <textarea required>Line 1&#10;Line 2</textarea><input required type=checkbox>
+        <button type=submit>Done</button>
+        </form><form><input type=radio name=a checked></form>"#)?
+    assert !doc.checked(2) && doc.checked(3) && doc.checked(10)
+    doc.set_checked(2, true)
+    assert doc.checked(2) && !doc.checked(3) && doc.checked(10)
+    assert doc.invalid_field(1) == 4 && doc.caption(4) == "Choose"
+    assert doc.choose(4, false) && doc.nodes[4].text == "x&y" && doc.caption(4) == "A & B"
+    assert doc.nodes[5].text == "Line 1\nLine 2" && doc.invalid_field(1) == 6
+    doc.set_checked(6, true)
+    assert doc.invalid_field(1) == 0 && doc.control_kind(7) == .Submit
+    assert doc.choose(4, true) && doc.invalid_field(1) == 4
+    assert (try parse_local("<select><option onclick='x'>One</option></select>")) is .Err(.UnsupportedHtml)
+    assert (try parse_local("<form><form>")) is .Err(.UnsupportedHtml)
+    let options = "<option>x".repeat(257)
+    assert (try parse_local("<select>$options</select>")) is .Err(.Limit)
+}
+
+test "local text fields are void and decoded, while web pages have inert controls" {
+    let source = "<body><input type=TEXT value='R&amp;D 🌐'><button type=button>Save &amp; exit</button></body>"
+    let doc = parse_local(source)?
+    assert doc.nodes.len() == 5 && doc.nodes[2].text == "R&D 🌐"
+    assert doc.nodes[3].parent == 1 && doc.nodes[4].parent == 3
+    assert doc.nodes[4].text == "Save & exit"
+    assert (try parse(source)) is .Err(.UnsupportedHtml)
+    let web = read_web(source)?
+    for node in web.nodes {
+        assert node.tag != "input" && node.tag != "button"
+        assert !node.text.contains("R&D")
+    }
+}
+
+test "local controls reject unsupported types, nesting and oversized initial data" {
+    for source in [
+        "<input type=password>", "<input disabled>", "<input readonly>", "<input value='a&#10;b'>",
+        "<button type=submit>Send</button>", "<button><a>Nested</a></button>", "<button><input></button>",
+        "<a href='a'><div><input></div></a>", "<a><button>Run</button></a>",
+    ] {
+        assert (try parse_local(source)) is .Err(.UnsupportedHtml)
+    }
+    let value = "é".repeat(MAX_FIELD_BYTES / 2)
+    assert parse_local("<input value='$value'>")?.nodes[1].text == value
+    assert (try parse_local("<input value='x$value'>")) is .Err(.Limit)
+    assert parse_local("<input>".repeat(64))?.nodes.len() == 65
+    assert (try parse_local("<input>".repeat(65))) is .Err(.Limit)
+}
+
+test "html empty input and metadata leave the document root" {
+    let empty = parse("")?
+    assert empty.nodes.len() == 1
+    assert empty.nodes[0].tag == "#document" && empty.nodes[0].parent == 0
+    let doc = parse("<!DOCTYPE html><head><META charset=utf-8><title>1 < 2</title>\n<style>p{color:red}</STYLE><style>p{color:blue}</style></head><!-- test -->")?
+    assert doc.nodes.len() == 1
+    assert doc.title == "1 < 2"
+    assert doc.css == "p{color:red}\np{color:blue}"
+}
+
+test "html title and local anchors retain decoded text and relative targets" {
+    let doc = parse("<title>  A &amp;\n B  </title><title>ignored</title><p><A HREF=' next&amp;more.html '>Next</a></p><a href=../index.html>Back</a>")?
+    assert doc.title == "A & B"
+    assert doc.nodes.len() == 6
+    assert doc.nodes[2].parent == 1 && doc.nodes[2].href == "next&more.html"
+    assert doc.nodes[3].parent == 2 && doc.nodes[3].text == "Next"
+    assert doc.nodes[4].parent == 0 && doc.nodes[4].href == "../index.html"
+    assert (try parse("<a href='x' onclick='y'>")) is .Err(.UnsupportedHtml)
+}
+
+test "html nested elements retain preorder IDs, attributes and text" {
+    let doc = parse("<HTML><body>\n<main id='A&amp;B' class=\"a b\" data-test='>'><P STYLE='color:red'>Hello<br/>World</P></main></body></HTML>")?
+    assert doc.nodes.len() == 8
+    assert doc.nodes[1].tag == "html" && doc.nodes[1].parent == 0
+    assert doc.nodes[2].tag == "body" && doc.nodes[2].parent == 1
+    assert doc.nodes[3].id == "A&B" && doc.nodes[3].classes == "a b"
+    assert doc.nodes[4].inline_style == "color:red" && doc.nodes[4].parent == 3
+    assert doc.nodes[5].text == "Hello" && doc.nodes[5].parent == 4
+    assert doc.nodes[6].tag == "br" && doc.nodes[6].parent == 4
+    assert doc.nodes[7].text == "World" && doc.nodes[7].parent == 4
+}
+
+test "html missing paragraph and list item end tags close at sibling boundaries" {
+    let doc = parse("<div><p>a<p>b<ul><li>c<li>d</ul></div><p>e")?
+    assert doc.nodes[2].parent == 1 && doc.nodes[4].parent == 1
+    assert doc.nodes[6].parent == 1 && doc.nodes[6].tag == "ul"
+    assert doc.nodes[7].parent == 6 && doc.nodes[9].parent == 6
+    assert doc.nodes[11].parent == 0 && doc.nodes[12].text == "e"
+}
+
+test "html decodes entities once and keeps Unicode and literal ampersands" {
+    let doc = parse("é &amp;lt; &lt; &gt; &quot; &apos; &nbsp; &#65; &#x1f310; & tea")?
+    assert doc.nodes[1].text == "é &lt; < > \" '   A 🌐 & tea"
+    assert parse("&#xd800;&#0;&#1114112;")?.nodes[1].text == "���"
+}
+
+test "html comments preserve words, separating spaces and entity boundaries" {
+    let doc = parse("<p>A B<!--x-->C</p><p>A<!--x--> <!--y-->B</p><p>&amp;<!--x-->lt;</p>")?
+    assert doc.nodes.len() == 7
+    assert doc.nodes[2].text == "A BC" && doc.nodes[4].text == "A B"
+    assert doc.nodes[6].text == "&lt;"
+    let page = layout(doc, compute_styles(doc)?, 18, 32)?
+    assert page.items[1] == Draw.Glyph { x: 0, y: 8, code: 'B', scale: 1, color: 255 }
+    assert page.items[2] == Draw.Glyph { x: 6, y: 8, code: 'C', scale: 1, color: 255 }
+}
+
+test "html rejects unsupported content and truncated markup" {
+    assert (try parse("<head><SCRIPT>alert(1)</SCRIPT></head>")) is .Err(.UnsupportedHtml)
+    assert (try parse("<div onClick='x'>")) is .Err(.UnsupportedHtml)
+    assert (try parse("<iframe>")) is .Err(.UnsupportedHtml)
+    assert (try parse("<p id='unfinished")) is .Err(.InvalidHtml)
+    assert (try parse("<!--")) is .Err(.InvalidHtml)
+}
+
+test "html limits input bytes, element depth and total nodes" {
+    assert (try parse("x".repeat(MAX_INPUT_BYTES + 1))) is .Err(.Limit)
+    assert parse("<div>".repeat(128))?.nodes.len() == 129
+    assert (try parse("<div>".repeat(129))) is .Err(.Limit)
+    let parents = "<div>".repeat(127)
+    assert parse_local("$parents<input>")?.nodes.len() == 129
+    assert (try parse_local("$parents<div><input>")) is .Err(.Limit)
+    assert (try parse("<br>".repeat(32768))) is .Err(.Limit)
+}

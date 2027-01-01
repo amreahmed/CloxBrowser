@@ -1,0 +1,245 @@
+namespace clox_net
+
+test "addresses and links use one canonical HTTP URL" {
+    let base = resolve("", "HTTPS://EXAMPLE.COM:443/books/May/../June/index.html")?
+    assert base == "https://example.com/books/June/index.html"
+    assert resolve(base, "../read me.html?a=1#title")? == "https://example.com/books/read%20me.html?a=1#title"
+    assert resolve(base, "//other.example:8080")? == "https://other.example:8080/"
+    assert resolve(base, "?entry=2")? == "https://example.com/books/June/index.html?entry=2"
+    assert resolve(base, "https://bücher.example/")? == "https://xn--bcher-kva.example/"
+}
+
+test "web navigation rejects non-HTTP destinations, user info and malformed addresses" {
+    for value in ["relative", "//example.org/", "http:site", "https://", "https://example.org:0",
+                  "https://user@example.org", "http://:pass@example.org", "file:///tmp/page.html"] {
+        assert (try resolve("", value)) is .Err(.InvalidUrl)
+    }
+    let base = "https://example.org/start"
+    for value in ["file:///tmp/page.html", "data:text/html,hi", "javascript:void(0)", "//a:b@example.org/"] {
+        assert (try resolve(base, value)) is .Err(.InvalidUrl)
+    }
+    assert (try resolve(base, "a".repeat(8192))) is .Err(.InvalidUrl)
+}
+
+test "private addresses and public links to loopback are blocked" {
+    let local = resolve("", "http://127.0.0.1:8765/index.html")?
+    assert resolve(local, "/next.html")? == "http://127.0.0.1:8765/next.html"
+    for value in [local, "http://127.1/", "//[::1]/", "//[::ffff:127.0.0.1]/", "//192.168.1.2/"] {
+        assert (try resolve("http://example.org", value)) is .Err(.Blocked)
+    }
+    assert (try resolve("", "http://10.0.0.1/")) is .Err(.Blocked)
+}
+
+test "redirects reapply navigation rules and reject an HTTPS downgrade" {
+    let base = "https://example.org/old/start"
+    let headers = http.ClientHeaders.new()
+    assert (try redirect(base, headers)) is .Err(.Redirect)
+    headers.set("location", "../new")?
+    assert redirect(base, headers)?.text == "https://example.org/new"
+    headers.set("location", "http://example.org/new")?
+    assert (try redirect(base, headers)) is .Err(.Blocked)
+    headers.set("location", "https://127.0.0.1/local")?
+    assert (try redirect(base, headers)) is .Err(.Blocked)
+}
+
+test "HTML requires a successful response and valid UTF-8 by default" {
+    let reply = http.ClientResponse { status: 200, body: [65, 66, 67] }
+    assert (try decode(reply.clone())) is .Err(.UnsupportedType)
+    reply.headers.set("content-type", "Text/HTML; charset=UTF-8")?
+    assert decode(reply.clone())? == "ABC"
+    reply.body = [0xff]
+    assert (try decode(reply.clone())) is .Err(.InvalidUtf8)
+    reply.headers.set("content-type", "text/html")?
+    assert (try decode(reply.clone())) is .Err(.InvalidUtf8)
+    reply.headers.set("content-type", "application/json")?
+    assert (try decode(reply.clone())) is .Err(.UnsupportedType)
+    reply.status = 404
+    assert (try decode(move reply)) is .Err(.Status(404))
+}
+
+test "HTML accepts four MiB on the wire and rejects the next byte" {
+    let url = std.url.parse("https://example.org/")?
+    assert request(url, .Document, .None, .None, 4000)?.max_response_bytes == 4_194_304
+    let reply = http.ClientResponse { status: 200, body: Vec.filled(MAX_DOCUMENT_BYTES, 65u8) }
+    reply.headers.set("Content-Type", "text/html")?
+    assert decode(reply.clone())?.len() == MAX_DOCUMENT_BYTES
+    reply.body.push(65)
+    assert (try decode(move reply)) is .Err(.TooLarge)
+}
+
+test "gzip HTML applies the document limit after decompression" {
+    let html = "x".repeat(MAX_DOCUMENT_BYTES)
+    let reply = http.ClientResponse { status: 200, body: std.compress.gzip.compress(html) }
+    reply.headers.set("Content-Type", "text/html")?
+    reply.headers.set("Content-Encoding", "gzip")?
+    assert decode(reply.clone())?.len() == MAX_DOCUMENT_BYTES
+    html.push("x")
+    reply.body = std.compress.gzip.compress(html)
+    assert reply.body.len() < MAX_DOCUMENT_BYTES
+    assert (try decode(move reply)) is .Err(.TooLarge)
+}
+
+test "form bodies and subresources keep separate transfer limits" {
+    let url = std.url.parse("https://example.org/")?
+    for kind in [Kind.Style, Kind.Script] {
+        assert request(url, kind, .None, .None, 4000)?.max_response_bytes == 65_536
+    }
+    assert request(url, .Media, .None, .None, 4000)?.max_response_bytes == 524_288
+    let reply = http.ClientResponse { status: 200, body: Vec.filled(524_289, 0u8) }
+    reply.headers.set("Content-Type", "image/png")?
+    assert (try decode(move reply, .Media)) is .Err(.TooLarge)
+    let data = "x".repeat(65_536)
+    assert request(url, .Document, .Some(data.clone()), .None, 4000)?.max_response_bytes == MAX_DOCUMENT_BYTES
+    data.push("x")
+    assert (try request(url, .Document, .Some(move data), .None, 4000)) is .Err(.FormTooLarge)
+}
+
+test "only links may change origin, without sending cookies" {
+    let base = "https://EXAMPLE.ORG:443/a"
+    assert same_origin(base, "https://example.org/b")
+    assert !same_origin(base, "http://example.org/")
+    assert !same_origin(base, "file:///a")
+    let other = "https://example.org:8443/"
+    assert !same_origin(base, other)
+    assert !Load.start(base, other, .Document, .None, false)?.cookies
+    assert (try Load.start(base, other, .Style, .None, false)) is .Err(.Blocked)
+    assert (try Load.start(base, other, .Script, .None, false)) is .Err(.Blocked)
+    assert (try Load.start(base, other, .Document, .None, true)) is .Err(.Blocked)
+    assert (try Load.start(base, other, .Document, .Some("x=1"), false)) is .Err(.Blocked)
+    assert (try Load.start("", other, .Document, .Some("x=1"), true)) is .Err(.Blocked)
+    assert (try Load.start(base, "http://127.0.0.1/", .Document, .None, false)) is .Err(.Blocked)
+}
+
+test "form redirects preserve 307 bodies, drop 303 bodies and stay same origin" {
+    let page = "https://example.org/a"
+    let form = Load.start(page, "buy", .Document, .Some("n=1"), true)?
+    let req = request(form.current, form.kind, form.post, .Some("id=abc"), 4000)?
+    assert req.headers.get("Origin") == .Some("https://example.org")
+    assert req.headers.get("Cookie") == .Some("id=abc")
+    assert req.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+    let reply = http.ClientResponse { status: 307 }
+    reply.headers.set("Location", "/process")?
+    form.follow(reply)?
+    assert form.current.path == "/process"
+    assert form.post == .Some("n=1")
+    reply.status = 303
+    reply.headers.set("Location", "/receipt")?
+    form.follow(reply)?
+    assert form.post is .None
+    reply.headers.set("Location", "//other.example.org/receipt")?
+    assert (try form.follow(reply)) is .Err(.Blocked)
+    let style = Load.start(page, "app.css", .Style, .None, false)?
+    assert (try style.follow(reply)) is .Err(.Blocked)
+    let link = Load.start(page, "/go", .Document, .None, false)?
+    link.follow(reply)?
+    assert !link.cookies
+    reply.headers.append("Location", "/second")?
+    assert (try link.follow(reply)) is .Err(.Redirect)
+}
+
+test "gzip HTML with an ISO-8859-1 header accepts ASCII markup and character references" {
+    let html = "<title>Google</title><p>&#1576;</p>"
+    let reply = http.ClientResponse { status: 200, body: std.compress.gzip.compress(html) }
+    reply.headers.set("Content-Type", "text/html; charset=ISO-8859-1")?
+    reply.headers.set("Content-Encoding", "gzip")?
+    assert decode(move reply)? == html
+}
+
+test "web Latin-1 labels decode Windows-1252 bytes unless UTF-8 has a byte order mark" {
+    let reply = http.ClientResponse { status: 200, body: [0x93, 0xe9, 0x80, 0x94] }
+    for label in ["ISO-8859-1", "\"Windows-1252\"", "latin1", "cp1252"] {
+        reply.headers.set("Content-Type", "text/html; Charset = $label")?
+        assert decode(reply.clone())? == "“é€”"
+    }
+    reply.body = [0xef, 0xbb, 0xbf, 0xc3, 0xa9]
+    assert decode(move reply)? == "é"
+}
+
+test "transcoded text must fit the resource byte cap" {
+    let reply = http.ClientResponse { status: 200, body: Vec.filled(MAX_RESOURCE / 2, 0xe9u8) }
+    reply.headers.set("Content-Type", "text/css; charset=ISO-8859-1")?
+    assert decode(reply.clone(), .Style)?.len() == MAX_RESOURCE
+    reply.body.push(0x80)
+    assert (try decode(move reply, .Style)) is .Err(.TooLarge)
+}
+
+test "Windows-1252 HTML fits the document cap after UTF-8 expansion across slices" {
+    let reply = http.ClientResponse { status: 200, body: Vec.filled(MAX_DOCUMENT_BYTES / 2, 0xe9u8) }
+    reply.headers.set("Content-Type", "text/html; charset=windows-1252")?
+    assert decode(reply.clone())?.len() == MAX_DOCUMENT_BYTES
+    reply.body.push(65)
+    assert (try decode(move reply)) is .Err(.TooLarge)
+}
+
+test "strict content types, character sets and passive documents" {
+    let reply = http.ClientResponse { status: 200, body: [65] }
+    reply.headers.set("Content-Type", "text/html; charset=unknown")?
+    assert (try decode(reply.clone())) is .Err(.UnsupportedCharset)
+    reply.headers.set("Content-Type", "text/html; charset=utf-8; charset=windows-1252")?
+    assert (try decode(reply.clone())) is .Err(.UnsupportedCharset)
+    reply.headers.set("Content-Type", "application/xhtml+xml")?
+    assert document_policy(reply.headers) is .None
+    reply.headers.set("Content-Type", "text/html")?
+    assert document_policy(reply.headers) is .Some(_)
+    reply.headers.set("Content-Security-Policy", "script-src 'none'")?
+    assert document_policy(reply.headers) is .None
+    reply.headers.append("Content-Type", "text/html")?
+    assert (try decode(move reply)) is .Err(.UnsupportedType)
+}
+
+test "compressed resources enforce their own MIME type and decoded byte cap" {
+    let reply = http.ClientResponse { status: 200, body: std.compress.gzip.compress(b"ABC") }
+    reply.headers.set("Content-Type", "text/javascript; charset=UTF-8")?
+    reply.headers.set("Content-Encoding", "gzip")?
+    assert decode(reply.clone(), .Script)? == "ABC"
+    assert (try decode(reply.clone(), .Style)) is .Err(.UnsupportedType)
+    reply.headers.set("Content-Type", "text/css")?
+    reply.headers.set("Content-Encoding", "deflate")?
+    reply.body = std.compress.deflate.deflate_zlib(b"ABC")
+    assert decode(reply.clone(), .Style)? == "ABC"
+    let huge = "x".repeat(MAX_RESOURCE + 1)
+    reply.body = std.compress.deflate.deflate_zlib(huge)
+    assert (try decode(move reply, .Style)) is .Err(.TooLarge)
+}
+
+test "cookie scopes, expiry and speculative navigation rollback" {
+    provide { std.sys.Random.Fixed } {
+        let site = std.url.parse("https://a.example.org/path/x")?
+        let session = Session {}
+        let h = http.ClientHeaders.new()
+        h.set("Set-Cookie", "token=one; Domain=example.org; Path=/path; HttpOnly; Secure; Max-Age=30")?
+        session.receive(site, h, 100)?
+        assert session.header(site, 101) == .Some("token=one")
+        for other in ["https://a.example.org/paths", "https://a.example.org:8443/path",
+                      "http://a.example.org/path", "https://b.example.org/path"] {
+            assert session.header(std.url.parse(other)?, 101) is .None
+        }
+        let draft = session.clone()
+        draft.clear_origin("https://a.example.org/")
+        assert draft.header(site, 101) is .None
+        assert session.header(site, 101) == .Some("token=one")
+        assert session.header(site, 131) is .None
+    }
+}
+
+test "cookie storage evicts old sites and rejects oversized headers" {
+    provide { std.sys.Random.Fixed } {
+        let session = Session {}
+        let h = http.ClientHeaders.new()
+        h.set("Set-Cookie", "token=v")?
+        for index in 0..MAX_SITES + 1 {
+            let site = std.url.parse("https://site$index.example.org")?
+            session.receive(site, h, 100)?
+        }
+        assert session.sites.len() == MAX_SITES
+        assert session.header(std.url.parse("https://site0.example.org")?, 100) is .None
+        let site = std.url.parse("https://site1.example.org/")?
+        assert session.header(site, 100) == .Some("token=v")
+        let value = "v".repeat(3000)
+        for name in ["a", "b", "c"] {
+            h.set("Set-Cookie", "$name=$value")?
+            session.receive(site, h, 101)?
+        }
+        assert session.header(site, 101) is .None
+    }
+}

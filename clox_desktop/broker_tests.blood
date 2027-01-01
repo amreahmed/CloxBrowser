@@ -1,0 +1,95 @@
+namespace clox_desktop
+
+test "the maximum network document fits one source frame and the web parser" {
+    assert clox_net.MAX_DOCUMENT_BYTES == clox_engine.MAX_WEB_BYTES
+    assert clox_net.MAX_DOCUMENT_BYTES <= FRAME_LIMIT
+    assert fetch_message(.TooLarge).contains("4 MiB")
+}
+
+test "oversized form data reports the form limit" {
+    let page = "https://example.com/reserve"
+    let submission = clox_engine.Submission { action: "", post: true, data: "x".repeat(65_536) }
+    assert form_destination(page, submission)? == page
+    submission.data.push("x")
+    assert (try form_destination(page, submission)) is .Err(.FormTooLarge)
+    assert fetch_message(.FormTooLarge).contains("64 KiB")
+}
+
+test "the renderer distinguishes oversized encoded data from unsupported forms" {
+    let inputs = "<input name=x>".repeat(3)
+    let source = "<form method=post>$inputs</form>"
+    let doc = clox_engine.finish_web(clox_engine.prepare_web(source)?, [], clox_engine.WebStorage {})?
+    let task = RenderTask {
+        event: .Some(.Submit), node: 2, submitter: 3, elapsed: 0, storage: clox_engine.WebStorage {},
+    }
+    for field in doc.fields {
+        task.fields.push(FieldEdit { node: field.node, text: "&".repeat(clox_engine.MAX_FIELD_BYTES), checked: false })
+    }
+    let update = render_event(mut doc, move task)?
+    assert update.form_too_large && update.submission is .None && !update.failed
+}
+
+test "a submitted action stays on the committed origin, password transport requires HTTPS POST" {
+    let page = "https://example.com/reserve?old=1#results"
+    let submission = clox_engine.Submission { action: "", post: false, data: "name=Ada+L" }
+    assert form_destination(page, submission)? == "https://example.com/reserve?name=Ada+L#results"
+    submission.action = "confirm?old=1"
+    assert form_destination(page, submission)? == "https://example.com/confirm?name=Ada+L"
+    submission.password = true
+    assert (try form_destination(page, submission)) is .Err(.Blocked)
+    submission.post = true
+    assert (try form_destination("http://example.com/", submission)) is .Err(.Blocked)
+    assert form_destination(page, submission)? == "https://example.com/confirm?old=1"
+    for target in ["//other.example.com/", "//example.com:444/", "http://example.com/", "file:///tmp/page"] {
+        submission.action = target.clone()
+        assert (try form_destination(page, submission)) is .Err(_)
+    }
+}
+
+test "the browser rejects malformed page snapshots before layout" {
+    let doc = clox_engine.parse_local("<body><p>Hello</p><input></body>")?
+    let view_data = WebView {
+        nodes: doc.nodes.clone(), styles: clox_engine.web_styles(doc)?, fields: doc.fields.clone(),
+        labels: [], title: "",
+    }
+    assert view_data.valid()
+    view_data.nodes[1].parent = 1
+    assert !view_data.valid()
+    view_data.nodes[1].parent = 0
+    view_data.nodes[4].parent = 3
+    assert !view_data.valid()
+    view_data.nodes[4].parent = 1
+    view_data.styles[2].face.stack = 1
+    assert !view_data.valid()
+    view_data.styles[2].face.stack = 0
+    view_data.fields[0].node = 2
+    assert !view_data.valid()
+    view_data.fields[0].node = 4
+    assert view_data.valid()
+    let update = Update { reader: true, view_data: .Some(move view_data), storage: clox_engine.WebStorage {} }
+    assert !update.valid()
+}
+
+test "background snapshots never overwrite newer site data or restore a cancelled navigation" {
+    provide { Sandbox, std.sys.Host } {
+        let b = Browser.new(500, 320)
+        let origin = "https://example.org"
+        b.open(origin, .NewTab)?
+        let first = b.request_id
+        let empty = clox_engine.WebStorage {}
+        let newer = clox_engine.WebStorage {
+            local: [clox_engine.StorageItem { key: "a", value: "new" }],
+            session: [clox_engine.StorageItem { key: "tab", value: "1" }],
+        }
+        b.publish_storage(0, origin, empty, newer)
+        let older = clox_engine.WebStorage { local: [clox_engine.StorageItem { key: "a", value: "old" }] }
+        b.publish_storage(0, origin, empty, older)
+        assert storage_for(b.storage, b.tabs[0].session, origin) == newer
+        assert !b.notice.is_empty()
+        b.clear_site_data()
+        b.receive(first, reader_page(origin.clone(), "<p>Stale</p>"))?
+        assert b.next_request() is .None
+        assert b.tabs[0].page.doc.nodes.len() == 2
+        assert storage_for(b.storage, b.tabs[0].session, origin) == empty
+    }
+}

@@ -1,0 +1,294 @@
+namespace clox_engine
+
+// Stable indices last until commit. The order vector is only materialized
+// for tree mutations. Detached subtrees live after the document in preorder.
+const DETACHED: u64 = 65536
+
+struct DomEdits {
+    languages: Map<u64, str> = Map.new(),
+    nodes: Map<u64, Node> = Map.new(),
+    checked: Vec<(u64, bool)> = [],
+    order: Vec<u64> = [],
+}
+
+fn Script.children(mut s: Script, doc: Document, id: u64) -> ScriptValue fails { RenderError } {
+    let start = s.position(id)?
+    let end = s.subtree_end(doc, start)?
+    let children: Vec<u64> = []
+    for i in start + 1..end {
+        let key = s.dom.index(i)
+        let child = s.dom.node(doc, key)
+        if child.parent == id && child.tag != "#text" { children.push(key) }
+    }
+    .Elements(move children)
+}
+
+// Parse through the web tokenizer only. Fragments cannot fetch resources,
+// execute scripts or introduce controls that lack a validated form record.
+fn Script.insert_html(mut s: Script, doc: Document, target: u64) fails { RenderError } {
+    if !s.take('(')? { fail .UnsupportedScript }
+    let where = std.text.ascii_lower_str(s.expression(doc)?.as_text())
+    if !s.take(',')? { fail .UnsupportedScript }
+    let source = s.expression(doc)?.as_text()
+    if !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() { return }
+    if target == 0 { fail .UnsupportedScript }
+    s.scan_bytes(source.len())?
+    let prepared = prepare_web(source)?
+    let fragment = move prepared.doc
+    if fragment.nodes.len() < 2 || !fragment.fields.is_empty() || !fragment.web_forms.is_empty() {
+        fail .UnsupportedScript
+    }
+    s.begin_tree(doc)?
+    let index = s.position(target)?
+    let parent = if where == "beforebegin" || where == "afterend" {
+        s.dom.node(doc, target).parent
+    } else { target }
+    if parent == 0 || parent == DETACHED { fail .UnsupportedScript }
+    let destination = match where {
+        "beforebegin" => index,
+        "afterbegin" => index + 1,
+        "beforeend" | "afterend" => s.subtree_end(doc, index)?,
+        _ => fail .UnsupportedScript,
+    }
+    let container = s.dom.node(doc, parent)
+    if container.tag == "button" || container.tag == "br" || container.is_value() { fail .UnsupportedScript }
+    let start = s.dom.order.len()
+    let count = fragment.nodes.len() - 2
+    if count == 0 { return }
+    if start + count > DETACHED { fail .Limit }
+    s.visit(start + count)?
+    let next: Vec<u64> = Vec.with_capacity(start + count)
+    for i in 0..destination { next.push(s.dom.order[i]) }
+    for i in 2..fragment.nodes.len() {
+        let node = std.mem.replace(mut fragment.nodes[i], Node { parent: 0, tag: "" })
+        if node.parent == 0 || node.parent >= i { fail .UnsupportedScript }
+        node.parent = if node.parent == 1 { parent } else { start + node.parent - 2 }
+        let key = start + i - 2
+        if fragment.languages.get_view(i) is .Some(lang) { s.dom.languages.insert(key, lang.to_owned()) }
+        s.dom.nodes.insert(key, move node)
+        next.push(key)
+    }
+    for i in destination..start { next.push(s.dom.order[i]) }
+    s.dom.order = move next
+}
+
+fn DomEdits.node(dom: DomEdits, doc: Document, id: u64) -> view Node {
+    if dom.nodes.get_view(id) is .Some(node) { return node }
+    doc.nodes[id]
+}
+
+fn DomEdits.index(dom: DomEdits, position: u64) -> u64 {
+    if dom.order.is_empty() { position } else { dom.order[position] }
+}
+
+fn Script.visit(mut s: Script, count: u64) fails { RenderError } {
+    if count > s.node_budget { fail .Limit }
+    s.node_budget -= count
+}
+
+fn Script.position(mut s: Script, id: u64) -> u64 fails { RenderError } {
+    if s.dom.order.is_empty() || id == 0 { return id }
+    for i in 1..s.dom.order.len() {
+        if s.dom.order[i] == id {
+            s.visit(i)?
+            return i
+        }
+    }
+    fail .UnsupportedScript
+}
+
+// Since each subtree is contiguous, stop at a sibling or the first node
+// whose parent precedes the root of the subtree.
+fn Script.subtree_end(mut s: Script, doc: Document, start: u64) -> u64 fails { RenderError } {
+    let size = if s.dom.order.is_empty() { doc.nodes.len() } else { s.dom.order.len() }
+    let root = s.dom.index(start)
+    let pos = start + 1
+    if s.dom.order.is_empty() {
+        if root == 0 {
+            s.visit(size)?
+            return size
+        }
+        while pos < size && doc.nodes[pos].parent >= root { pos += 1 }
+        s.visit(pos - start)?
+        return pos
+    }
+    while pos < size {
+        let parent = s.dom.node(doc, s.dom.order[pos]).parent
+        s.visit(1)?
+        if parent == DETACHED { break }
+        if root != 0 && parent != root {
+            let ancestor = parent
+            while ancestor != root && ancestor != 0 && ancestor != DETACHED {
+                s.visit(1)?
+                ancestor = s.dom.node(doc, ancestor).parent
+            }
+            if ancestor != root { break }
+        }
+        pos += 1
+    }
+    pos
+}
+
+fn Script.create_node(mut s: Script, move node: Node) -> u64 fails { RenderError } {
+    let id = s.dom.order.len()
+    if id >= DETACHED { fail .Limit }
+    s.dom.nodes.insert(id, move node)
+    s.dom.order.push(id)
+    id
+}
+
+fn Script.attach(mut s: Script, doc: Document, parent: u64, child: u64, before: u64)
+        fails { RenderError } {
+    if child == 0 || parent == child || parent == 0 { fail .UnsupportedScript }
+    if parent != DETACHED {
+        let node = s.dom.node(doc, parent)
+        if node.is_value() || node.tag == "br" || node.tag == "#text" { fail .UnsupportedScript }
+        if node.tag == "button" && s.dom.node(doc, child).tag != "#text" { fail .UnsupportedScript }
+    }
+    if before != 0 && s.dom.node(doc, before).parent != parent { fail .UnsupportedScript }
+    if before == child { return }
+    let start = s.position(child)?
+    let end = s.subtree_end(doc, start)?
+    let dest = s.dom.order.len()
+    if parent != DETACHED {
+        let position = s.position(parent)?
+        if position >= start && position < end { fail .UnsupportedScript }
+        dest = if before == 0 { s.subtree_end(doc, position)? } else { s.position(before)? }
+    }
+    let node = s.dom.node(doc, child).to_owned()
+    node.parent = parent
+    s.dom.nodes.insert(child, move node)
+    if dest == start || dest == end { return }
+    s.visit(s.dom.order.len())?
+    let next: Vec<u64> = Vec.with_capacity(s.dom.order.len())
+    for i in 0..=s.dom.order.len() {
+        if i == dest {
+            for j in start..end { next.push(s.dom.order[j]) }
+        }
+        if i < s.dom.order.len() && (i < start || i >= end) { next.push(s.dom.order[i]) }
+    }
+    s.dom.order = move next
+}
+
+fn Script.begin_tree(mut s: Script, doc: Document) fails { RenderError } {
+    if !s.dom.order.is_empty() { return }
+    s.visit(doc.nodes.len())?
+    // Materialize prior leaf text writes so that moving a subtree carries
+    // its new contents and subsequent queries see the same ordering.
+    for i in 0..doc.nodes.len() { s.dom.order.push(i) }
+    let entries = std.mem.take(mut s.writes).into_entries()
+    for (id, text) in move entries {
+        if id == 0 || doc.nodes[id].is_value() {
+            s.writes.insert(id, move text)
+        } else if has_child(doc, id) {
+            s.dom.nodes.insert(id + 1, Node { parent: id, tag: "#text", text: move text })
+        } else if !text.is_empty() {
+            let key = s.create_node(Node { parent: id, tag: "#text", text: move text })?
+            let _ = s.dom.order.pop() ?? fail .UnsupportedScript
+            s.visit(s.dom.order.len())?
+            let pos = s.position(id)?
+            s.dom.order.insert(pos + 1, key) ?? fail .UnsupportedScript
+        }
+    }
+}
+
+fn Script.create_element(mut s: Script, doc: Document, tag: str) -> ScriptValue fails { RenderError } {
+    if tag.is_empty() || tag.len() > 128 || !std.text.is_ascii_alpha(tag.byte(0)) {
+        fail .UnsupportedScript
+    }
+    for i in 1..tag.len() {
+        let b = tag.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail .UnsupportedScript }
+    }
+    let name = std.text.ascii_lower_str(tag)
+    match name {
+        "script" | "style" | "head" | "meta" | "link" | "title" | "html" | "body" |
+        "select" | "input" | "textarea" | "form" => fail .UnsupportedScript,
+        _ => {},
+    }
+    s.begin_tree(doc)?
+    let id = s.create_node(Node { parent: DETACHED, tag: move name })?
+    .Element(id)
+}
+
+fn Script.text_content(mut s: Script, doc: Document, id: u64) -> str fails { RenderError } {
+    if s.writes.get_view(id) is .Some(pending) { return pending.to_owned() }
+    if id == 0 { return doc.title.clone() }
+    if s.dom.node(doc, id).is_value() { return s.dom.node(doc, id).text.clone() }
+    if s.dom.order.is_empty() && !has_child(doc, id) { return "" }
+    let start = s.position(id)?
+    let end = s.subtree_end(doc, start)?
+    let text = ""
+    for i in start + 1..end {
+        let key = s.dom.index(i)
+        let node = s.dom.node(doc, key)
+        if node.tag == "#text" {
+            if !s.writes.contains(node.parent) { text.push(node.text) }
+        } else if !node.is_value() && s.writes.get_view(key) is .Some(value) {
+            text.push(value)
+        }
+        if text.len() > s.bytes_left { fail .Limit }
+    }
+    text
+}
+
+priv fn Document.has_option(doc: Document, id: u64, value: str) -> bool {
+    for field in doc.fields {
+        if field.node != id { continue }
+        for choice in field.choices {
+            if choice.value == value { return true }
+        }
+        break
+    }
+    false
+}
+
+fn Script.set_text(mut s: Script, doc: Document, id: u64, move text: str) fails { RenderError } {
+    if id == 0 || s.dom.node(doc, id).is_value() {
+        if id != 0 {
+            let node = s.dom.node(doc, id)
+            if node.tag == "select" && !doc.has_option(id, text) { text = "" }
+            check_value(node, text)?
+        }
+        s.writes.insert(id, move text)
+        return
+    }
+    if s.dom.order.is_empty() {
+        let empty = !has_child(doc, id)
+        let leaf = !empty && doc.nodes[id + 1].tag == "#text"
+            && (id + 2 >= doc.nodes.len() || doc.nodes[id + 2].parent != id)
+        if empty && text.is_empty() {
+            let _ = s.writes.take_or(id, "")
+            return
+        }
+        if empty || leaf {
+            s.writes.insert(id, move text)
+            return
+        }
+    }
+    s.begin_tree(doc)?
+    let start = s.position(id)?
+    let end = s.subtree_end(doc, start)?
+    if end > start + 1 {
+        s.visit(s.dom.order.len())?
+        let next: Vec<u64> = Vec.with_capacity(s.dom.order.len())
+        for i in 0..s.dom.order.len() {
+            if i <= start || i >= end { next.push(s.dom.order[i]) }
+        }
+        for i in start + 1..end {
+            let key = s.dom.order[i]
+            if s.dom.node(doc, key).parent == id {
+                let child = s.dom.node(doc, key).to_owned()
+                child.parent = DETACHED
+                s.dom.nodes.insert(key, move child)
+            }
+            next.push(key)
+        }
+        s.dom.order = move next
+    }
+    if !text.is_empty() {
+        let child = s.create_node(Node { parent: DETACHED, tag: "#text", text: move text })?
+        s.attach(doc, id, child, 0)?
+    }
+}

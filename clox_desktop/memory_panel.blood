@@ -1,0 +1,117 @@
+namespace clox_desktop
+
+// The first rows hold settings and actions. Subsequent rows stay in tab order so a
+// background load cannot redirect a click to a different tab.
+const SAVER_TOP: u64 = 132
+const SAVER_ROW: u64 = 34
+const SAVER_ACTIONS: u64 = 6
+
+fn Browser.saver_button(b: Browser) -> bool {
+    !b.private_mode && b.width >= 300 && b.height >= SAVER_TOP + SAVER_ROW + 18
+}
+
+fn Browser.saver_left(b: Browser) -> u64 {
+    b.width - std.num.min(b.width - 8, 372u64)
+}
+
+fn Browser.saver_rows(b: Browser) -> u64 {
+    std.num.min(b.tabs.len() + SAVER_ACTIONS, (b.height - SAVER_TOP - 18) / SAVER_ROW)
+}
+
+fn Browser.saver_first(b: Browser) -> u64 {
+    std.u64.saturating_sub(b.saver.panel_row + 1, b.saver_rows())
+}
+
+fn Browser.open_saver(mut b: Browser) {
+    if !b.saver_button() { return }
+    b.focus_chrome(.MemoryPanel)
+    b.saver.panel_row = 0
+}
+
+fn Browser.saver_label(b: Browser, row: u64) -> str {
+    if row == 0 {
+        let minutes = b.saver.minutes
+        return if minutes == 0 { "Automatic sleep: Off" } else { "Automatic sleep: $minutes minutes" }
+    }
+    if row == 1 {
+        let count = 0u64
+        for i in 0..b.tabs.len() {
+            if b.sleep_blocker(i).is_empty() { count += 1 }
+        }
+        return if count == 1 { "Sleep 1 background tab" } else if count == 0 {
+            "No background tabs can sleep"
+        } else { "Sleep $count background tabs" }
+    }
+    if row == 2 {
+        return if b.tabs[b.active].memory.keep_awake { "Remove tab protection" } else { "Keep this tab awake" }
+    }
+    if row == 3 {
+        if !b.saver.site_rules_valid { return "Site rules unavailable" }
+        let origin = clox_net.origin(b.tabs[b.active].page.path) ?? return "Site protection requires a web address"
+        return if b.awake_sites.contains(origin) { "Remove protection for $origin" } else { "Keep $origin awake" }
+    }
+    if row == 4 { return "Save tabs for lazy restore" }
+    if row == 5 { return "Forget saved tabs" }
+    let index = row - SAVER_ACTIONS
+    let tab = b.tabs[index]
+    let title = tab.page.title
+    if tab.memory.sleeping && tab.pending is .None { return "Wake · $title" }
+    let reason = b.sleep_blocker(index)
+    if reason.is_empty() { "Sleep · $title" } else { "$reason · $title" }
+}
+
+fn Browser.saver_action(mut b: Browser, row: u64) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    b.focus_chrome(.None)
+    match row {
+        0 => b.cycle_threshold(),
+        1 => b.sleep_background(),
+        2 => b.toggle_protection(),
+        3 => b.toggle_site(),
+        4 => b.save_tabs(),
+        5 => b.forget_tabs(),
+        _ => {
+            let index = row - SAVER_ACTIONS
+            if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None {
+                b.activate(index)?
+            } else if b.sleep_tab(index, false) {
+                let _ = std.mem.trim_heap()
+                b.notice = "1 background tab went to sleep."
+            } else {
+                b.notice = b.saver_label(row)
+            }
+        },
+    }
+}
+
+fn Browser.saver_click(mut b: Browser, x: u64, y: u64) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    if x >= b.saver_left() && x < b.width - 8 && y >= SAVER_TOP {
+        let offset = (y - SAVER_TOP) / SAVER_ROW
+        if offset < b.saver_rows() {
+            b.saver_action(b.saver_first() + offset)?
+            return
+        }
+    }
+    b.focus_chrome(.None)
+}
+
+fn Browser.move_saver(mut b: Browser, reverse: bool) {
+    let count = SAVER_ACTIONS + b.tabs.len()
+    let step = if reverse { count - 1 } else { 1u64 }
+    b.saver.panel_row = (b.saver.panel_row + step) % count
+}
+
+fn Browser.saver_key(mut b: Browser, key: u32, shift: bool) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    match key {
+        9 => b.move_saver(shift),
+        0x40000052 => b.move_saver(true),
+        0x40000051 => b.move_saver(false),
+        0x4000004a => b.saver.panel_row = 0,
+        0x4000004d => b.saver.panel_row = b.tabs.len() + SAVER_ACTIONS - 1,
+        13 | 0x40000058 | 32 => b.saver_action(b.saver.panel_row)?,
+        27 => b.focus_chrome(.Memory),
+        _ => {},
+    }
+}

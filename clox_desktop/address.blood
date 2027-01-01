@@ -1,0 +1,124 @@
+namespace clox_desktop
+
+/// Anchor and caret are UTF-8 byte offsets shared with the text hit test.
+pub struct Address {
+    pub value: str = "",
+    pub editing: bool = false,
+    pub anchor: u64 = 0,
+    pub caret: u64 = 0,
+}
+
+pub fn Address.reset(mut address: Address, value: str) {
+    address = Address { value: value.clone() }
+}
+
+pub fn Address.select_all(mut address: Address) {
+    address.editing = true
+    address.anchor = 0
+    address.caret = address.value.len()
+}
+
+pub fn Address.place(mut address: Address, index: u64, extend: bool) {
+    address.editing = true
+    address.caret = address.value.floor_char_boundary(index)
+    if !extend { address.anchor = address.caret }
+}
+
+pub fn Address.selected(address: Address) -> str {
+    let start = std.num.min(address.anchor, address.caret)
+    let end = std.num.max(address.anchor, address.caret)
+    address.value[start..end].clone()
+}
+
+fn Address.accepts(address: Address, value: str, limit: u64) -> bool {
+    let start = std.num.min(address.caret, address.anchor)
+    let end = std.num.max(address.caret, address.anchor)
+    value.len() + address.value.len() - (end - start) <= limit &&
+        !value.contains("\n") && !value.contains("\r")
+}
+
+pub fn Address.insert(mut address: Address, value: str) {
+    let start = std.num.min(address.anchor, address.caret)
+    let end = std.num.max(address.anchor, address.caret)
+    if end == address.value.len() && start == end {
+        address.value.push(value)
+    } else {
+        let result = std.text.with_capacity(address.value.len() - (end - start) + value.len())
+        result.push(address.value[..start])
+        result.push(value)
+        result.push(address.value[end..])
+        address.value = move result
+    }
+    address.place(start + value.len(), false)
+}
+
+// Ctrl movement treats punctuation in paths as separators. All bytes in a
+// non-ASCII scalar stay together, including when walking a word backwards.
+priv fn word_byte(b: u8) -> bool {
+    b >= 128 || b == '_' || std.text.is_ascii_alnum(b)
+}
+
+priv fn previous(value: str, caret: u64, ctrl: bool) -> u64 {
+    if caret == 0 { return 0 }
+    if !ctrl { return value.floor_char_boundary(caret - 1) }
+    let pos = caret
+    while pos > 0 && !word_byte(value.byte(pos - 1)) { pos = pos - 1 }
+    while pos > 0 && word_byte(value.byte(pos - 1)) { pos = pos - 1 }
+    pos
+}
+
+priv fn following(value: str, caret: u64, ctrl: bool) -> u64 {
+    if caret == value.len() { return caret }
+    if !ctrl { return caret + std.text.decode_char(value, caret).len }
+    let end = value.skip_bytes(caret, word_byte)
+    value.skip_bytes(end) { b => !word_byte(b) }
+}
+
+// SDL3 keycodes. Text arrives separately as complete UTF-8 strings.
+priv const KEY_BACKSPACE: u32 = 8
+priv const KEY_DELETE: u32 = 127
+priv const KEY_HOME: u32 = 0x4000004a
+priv const KEY_END: u32 = 0x4000004d
+priv const KEY_RIGHT: u32 = 0x4000004f
+priv const KEY_LEFT: u32 = 0x40000050
+
+@derive(Copy)
+pub struct Modifiers {
+    ctrl: bool = false,
+    shift: bool = false,
+}
+
+pub fn Address.key(mut address: Address, key: u32, modifiers: Modifiers) -> bool {
+    if !address.editing { return false }
+    let ctrl = modifiers.ctrl
+    let shift = modifiers.shift
+    let caret = address.caret
+    let anchor = address.anchor
+    if ctrl && key == 'a' {
+        address.select_all()
+    } else if key == KEY_HOME {
+        address.place(0, shift)
+    } else if key == KEY_END {
+        address.place(address.value.len(), shift)
+    } else if key == KEY_LEFT || key == KEY_RIGHT {
+        let collapse = !shift && !ctrl && caret != anchor
+        let pos = if key == KEY_LEFT {
+            if collapse { std.num.min(caret, anchor) } else { previous(address.value, caret, ctrl) }
+        } else {
+            if collapse { std.num.max(caret, anchor) } else { following(address.value, caret, ctrl) }
+        }
+        address.place(pos, shift)
+    } else if key == KEY_BACKSPACE || key == KEY_DELETE {
+        if caret == anchor {
+            address.anchor = if key == KEY_BACKSPACE {
+                previous(address.value, caret, ctrl)
+            } else {
+                following(address.value, caret, ctrl)
+            }
+        }
+        if address.anchor != caret { address.insert("") }
+    } else {
+        return false
+    }
+    true
+}

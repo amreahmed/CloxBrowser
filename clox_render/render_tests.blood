@@ -1,0 +1,52 @@
+namespace clox_render
+
+/// Expected coordinates are independent of the layout code. The footer moves
+/// down one 8-pixel line when the second A wraps on a narrower viewport.
+priv fn flow_pixel(x: u64, y: u64, width: u64) -> u32 {
+    let rows = [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"]
+    let wrapped = width == 16
+    let footer: u64 = if wrapped { 20 } else { 12 }
+    if y >= footer && y < footer + 2 { return 0xfc6430ff }
+    if x == 0 || x == width - 1 || y == 0 || y >= footer - 1 { return 0xffffffff }
+    let second_x: u64 = if wrapped { 2 } else { 14 }
+    let second_y: u64 = if wrapped { 10 } else { 2 }
+    if x >= 2 && x < 7 && y >= 2 && y < 9 && rows[y - 2].byte(x - 2) == '#' {
+        return 0x152844ff
+    }
+    if x >= second_x && x < second_x + 5 && y >= second_y && y < second_y + 7
+            && rows[y - second_y].byte(x - second_x) == '#' {
+        return 0x152844ff
+    }
+    0xbedcffff
+}
+
+test "render local HTML through PNG and verify every pixel at two widths" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("fixtures/flow.html")?
+        for width in [22u64, 16u64] {
+            let frame = render_bitmap(source, width, 24)?
+            assert frame.metrics.nodes == 5 && frame.metrics.commands == 4
+            let encoded = png(frame.pixels, width, 24)
+            assert std.bytes.load_u32_be(encoded, 16).to_u64() == width
+            assert std.bytes.load_u32_be(encoded, 20) == 24
+            let length = std.bytes.load_u32_be(encoded, 33).to_u64()
+            let payload = encoded.view_of()[41..41 + length]
+            let stride = 1 + 4 * width
+            let rows = std.compress.deflate.inflate_zlib(payload, max_out: 24 * stride)?
+            assert rows.len() == 24 * stride
+            for y in 0..24 {
+                assert rows[y * stride] == 0
+                for x in 0..width {
+                    let offset = y * stride + 1 + x * 4
+                    assert std.bytes.load_u32_be(rows, offset) == flow_pixel(x, y, width)
+                }
+            }
+        }
+    }
+}
+
+test "render reports unsupported input and invalid viewports" {
+    assert (try render_bitmap("<script></script>", 32, 32)) is .Err(.UnsupportedHtml)
+    assert (try render_bitmap("<p style='float:right'>A", 32, 32)) is .Err(.UnsupportedCss)
+    assert (try render_bitmap("", 4097, 1)) is .Err(.InvalidSize)
+}

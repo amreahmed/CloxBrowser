@@ -1,0 +1,170 @@
+namespace clox_engine
+
+priv struct Timer {
+    id: i64,
+    due_ms: u64,
+    period_ms: u64,
+    body: str,
+    scope: i64 = 0,
+    message: Option<WorkerMessage> = .None,
+}
+
+// Timers created by one invocation share its locals, including changes made
+// after registration. Each captured lexical block has its own parent link.
+priv struct TimerScope {
+    id: i64,
+    parent: i64,
+    bindings: Map<str, Binding>,
+}
+
+priv fn capture_index(scopes: Vec<TimerScope>, start: i64, name: str) -> Option<u64> {
+    let id = start
+    let i = scopes.len()
+    while id != 0 && i > 0 {
+        i -= 1
+        if scopes[i].id != id { continue }
+        if scopes[i].bindings.contains(name) { return .Some(i) }
+        id = scopes[i].parent
+    }
+    .None
+}
+
+// Stage edits alongside DOM writes. Executing an interval never needs to
+// clone the other timers, their callback strings or the document's globals.
+struct TimerEdits {
+    next_id: i64 = 1,
+    added: Vec<Timer> = [],
+    cleared: Vec<i64> = [],
+    scopes: Vec<TimerScope> = [],
+}
+
+@derive(Copy)
+struct CaptureStart {
+    timer: u64,
+    scope: u64,
+}
+
+fn TimerEdits.capture_start(edits: TimerEdits) -> CaptureStart {
+    CaptureStart { timer: edits.added.len(), scope: edits.scopes.len() }
+}
+
+fn TimerEdits.needs_capture(edits: TimerEdits, start: CaptureStart) -> bool {
+    for i in start.timer..edits.added.len() {
+        if edits.added[i].scope == -1 { return true }
+    }
+    for i in start.scope..edits.scopes.len() {
+        if edits.scopes[i].parent == -1 { return true }
+    }
+    false
+}
+
+// A new timer's scope is -1 until its innermost nonempty block closes.
+// Functions finish their own chain so a caller cannot capture their timers.
+fn Script.close_scope(mut s: Script, start: CaptureStart, move bindings: Map<str, Binding>,
+                      parent: i64) fails { RenderError } {
+    if bindings.is_empty() && parent == -1 { return }
+    if !s.timers.needs_capture(start) { return }
+    let id = parent
+    if !bindings.is_empty() {
+        // At most 256 nonempty scopes per task. A task that captures a new
+        // scope has advanced next_id, so even cancelled timers cannot alias.
+        if s.timers.scopes.len() >= 256 { fail .Limit }
+        id = s.timers.next_id * 256 + s.timers.scopes.len().to_i64()
+    }
+    for i in start.timer..s.timers.added.len() {
+        if s.timers.added[i].scope == -1 { s.timers.added[i].scope = id }
+    }
+    for i in start.scope..s.timers.scopes.len() {
+        if s.timers.scopes[i].parent == -1 { s.timers.scopes[i].parent = id }
+    }
+    if !bindings.is_empty() {
+        let scope = TimerScope { id, parent, bindings: move bindings }
+        s.timers.scopes.insert(start.scope, move scope) ?? fail .UnsupportedScript
+    }
+}
+
+priv fn mark_parents(scopes: [TimerScope], mut live: Set<i64>) {
+    // Parents precede children, so one reverse pass marks the whole chain.
+    let i = scopes.len
+    while i > 0 {
+        i -= 1
+        let scope = scopes[i]
+        if scope.parent != 0 && live.contains(scope.id) { let _ = live.insert(scope.parent) }
+    }
+}
+
+priv fn live_scopes(state: EventState, edits: TimerEdits) -> Set<i64> {
+    let live = Set.with_capacity<i64>(state.scopes.len() + edits.scopes.len())
+    if state.scopes.is_empty() && edits.scopes.is_empty() { return live }
+    for timer in state.timers {
+        if timer.scope != 0 && !edits.cleared.contains(timer.id) { let _ = live.insert(timer.scope) }
+    }
+    for timer in edits.added {
+        if timer.scope != 0 && !edits.cleared.contains(timer.id) { let _ = live.insert(timer.scope) }
+    }
+    mark_parents(edits.scopes, mut live)
+    mark_parents(state.scopes, mut live)
+    live
+}
+
+priv fn validate_timers(edits: TimerEdits, current: [Timer]) fails { RenderError } {
+    if edits.added.is_empty() { return }
+    let count = 0u64
+    let bytes = 0u64
+    for timer in current {
+        if edits.cleared.contains(timer.id) { continue }
+        count += 1
+        bytes += timer.body.len()
+        if timer.message is .Some(message) { bytes += message.bytes }
+    }
+    for timer in edits.added {
+        if edits.cleared.contains(timer.id) { continue }
+        count += 1
+        bytes += timer.body.len()
+        if timer.message is .Some(message) { bytes += message.bytes }
+    }
+    if count > 64 || bytes > 65536 { fail .Limit }
+}
+
+// Insert behind previously queued work at the same deadline. An interval
+// keeps its cancellation ID, but each new tick goes to the back of the line.
+priv fn enqueue(mut timers: Vec<Timer>, move timer: Timer) {
+    let index = timers.len()
+    while index > 0 && timers[index - 1].due_ms > timer.due_ms { index -= 1 }
+    timers.insert(index, move timer) ?? return
+}
+
+priv fn apply_timers(move edits: TimerEdits, mut state: EventState, live: Set<i64>, reschedule: bool) {
+    state.next_id = edits.next_id
+    let repeat: Option<Timer> = if reschedule && !edits.cleared.contains(state.timers[0].id) {
+        state.timers.try_remove(0)
+    } else { .None }
+    if !edits.cleared.is_empty() {
+        state.timers.retain { timer => !edits.cleared.contains(timer.id) }
+        state.scopes.retain { scope => live.contains(scope.id) }
+    }
+    for scope in move edits.scopes {
+        if live.contains(scope.id) { state.scopes.push(move scope) }
+    }
+    for timer in move edits.added {
+        if !edits.cleared.contains(timer.id) { enqueue(mut state.timers, move timer) }
+    }
+    if move repeat is .Some(timer) { enqueue(mut state.timers, move timer) }
+    state.prune_worker_messages()
+}
+
+fn EventState.prune_worker_messages(mut state: EventState) {
+    if !state.workers.is_empty() {
+        let workers = state.workers
+        state.timers.retain { timer =>
+            if timer.message is .Some(message) { workers[message.id].active } else { true }
+        }
+    }
+}
+
+pub fn next_deadline(doc: Document) -> Option<u64> {
+    let .Some(boxed) = doc.events else { return .None }
+    let state = boxed.get()
+    if state.timers.is_empty() { return .None }
+    .Some(state.timers[0].due_ms)
+}

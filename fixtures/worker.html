@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ferry capacity</title>
+  <style>
+    body { margin: 0; color: #142c36; background: #f6f4ec; font-size: 19px }
+    header { padding: 28px; color: #faf9ed; background: #142c36 }
+    h1 { margin: 0; font-size: 40px }
+    main { padding: 28px }
+    #count { margin: 0; color: #185854; font-size: 34px }
+    button { width: 182px; padding: 11px; background: #185854 }
+  </style>
+</head>
+<body>
+  <header><h1>Ferry capacity</h1></header>
+  <main>
+    <h2 id="count">Checking seats…</h2>
+    <p>The ferry carries 24 passengers. Each group needs two seats.</p>
+    <button type="button" id="board">Board a group</button>
+  </main>
+  <script>
+    const counter = new Worker("data:text/javascript,let seats=24;onmessage=e=>{if(seats>=e.data)seats-=e.data;postMessage(seats)}");
+    counter.onmessage = event => {
+      const label = event.data === 0 ? "Ferry full" : event.data + " seats available";
+      document.getElementById("count").textContent = label;
+      document.title = label;
+    };
+    counter.postMessage(0);
+    document.getElementById("board").addEventListener("click", () => {
+      counter.postMessage(2);
+    });
+  </script>
+</body>
+</html>

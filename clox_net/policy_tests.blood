@@ -1,0 +1,37 @@
+namespace clox_net
+
+test "CSP resolves resource directives independently of order and falls back to default-src" {
+    let reply = http.ClientResponse { status: 200 }
+    reply.headers.set("Content-Type", "text/html")?
+    let key = "Content-Security-Policy"
+    reply.headers.set(key, "SCRIPT-SRC 'Self'; style-src 'unsafe-inline'; default-src 'none'; img-src data:; form-action 'self'")?
+    let .Some(policy) = document_policy(reply.headers) else { assert false; return }
+    assert policy.scripts && !policy.inline_scripts && !policy.eval_strings
+    assert !policy.styles && policy.inline_styles && !policy.data_workers
+    assert !policy.images && policy.data_images && !policy.media && !policy.data_media
+    reply.headers.set(key, "default-src 'self' 'unsafe-inline' 'unsafe-eval'; child-src data:; worker-src 'none'")?
+    let .Some(override) = document_policy(reply.headers) else { assert false; return }
+    assert override.scripts && override.inline_scripts && override.eval_strings
+    assert override.media && override.styles && override.inline_styles && !override.data_workers
+    reply.headers.set(key, "script-src 'self'; child-src data:")?
+    let .Some(child) = document_policy(reply.headers) else { assert false; return }
+    assert child.data_workers && child.data_images && child.data_media
+}
+
+test "CSP unsupported directives and multiple policies keep the document in Reader" {
+    let reply = http.ClientResponse { status: 200 }
+    reply.headers.set("Content-Type", "text/html")?
+    let key = "Content-Security-Policy"
+    for value in [
+        "sandbox", "script-src 'unsafe-inline' 'nonce-abc'", "script-src 'strict-dynamic' 'self'",
+        "default-src 'none'", "script-src 'self'; script-src 'none'", "script-src-elem 'none'",
+        "form-action 'none'", "style-src 'self', script-src 'none'", "require-trusted-types-for 'script'",
+    ] {
+        reply.headers.set(key, value)?
+        assert document_policy(reply.headers) is .None
+    }
+    reply.headers.set(key, "object-src 'none'; base-uri 'self'; frame-ancestors 'none'")?
+    assert document_policy(reply.headers) is .Some(_)
+    reply.headers.append(key, "script-src 'none'")?
+    assert document_policy(reply.headers) is .None
+}

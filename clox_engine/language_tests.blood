@@ -1,0 +1,325 @@
+namespace clox_engine
+
+test "language templates parse nested substitutions, escapes and multiline text" {
+    let doc = parse_local(r#"<script>
+        function label(name) { return `Hello ${name ?? 'guest'}`; }
+        let n = 1;
+        `${n = n + 1}`;
+        const line = `${label(null)}: ${`n=${n * 3}`}
+${{}}`;
+        document.title = `${line} \${n} \` \u{1F310} ${false}`;
+    </script>"#)?
+    assert doc.title == "Hello guest: n=6\n[object Object] $${n} ` 🌐 false"
+}
+
+test "language nullish coalescing observes grouping and preserves falsy values" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        const zero = 0 ?? (n = 10);
+        const empty = '' ?? missing;
+        const flag = false ?? setTimeout(() => {}, 1);
+        const a = undefined ?? null ?? 1 + 2 * 3;
+        const b = null ?? (false || 4);
+        const c = (null ?? true) && (true?.5:0);
+        document.title = `${zero}|${empty}|${flag}|${a}|${b}|${c}|${n}`;
+    </script>"#)?
+    assert doc.title == "0||false|7|4|0.5|0"
+    assert next_deadline(doc) is .None
+    for source in ["a ?? b || c", "a || b ?? c", "a && b ?? c", "a ?? b && c"] {
+        assert (try check_script_syntax("let v = $source;")) is .Err(.ScriptSyntax)
+    }
+}
+
+test "language optional chains suppress keys and arguments only until the chain ends" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        const values = [{name: 'one'}];
+        const api = {get: function (i) { return values[i]; }};
+        const none = null;
+        none?.[n = 1].deep(n = 2);
+        api.missing?.(n = 3);
+        const found = api?.get?.(0)?.name;
+        const other = values?.[2]?.name ?? 'empty';
+        const result = none?.go(n = 4)[n = 5].x ?? (n = n + 1);
+        document.title = `${found}|${other}|${result}|${n}`;
+    </script>"#)?
+    assert doc.title == "one|empty|1|1"
+    assert (try parse_local("<script>let bad = (null?.a).b;</script>")) is .Err(.UnsupportedScript)
+    assert (try parse_local("<script>let x = {}; x?.field = 1;</script>")) is .Err(_)
+}
+
+test "language web scripts use optional DOM reads and template fallback text" {
+    let prepared = prepare_web(r#"<p id=message>Welcome</p><script src="app.js"></script>"#)?
+    let source = r#"const el = document.getElementById('message');
+        const a = el?.textContent;
+        const b = document.querySelector('#missing')?.textContent ?? 'guest';
+        const absent = document.getElementById('missing');
+        absent?.addEventListener('click', () => { document.title = 'wrong'; });
+        el?.addEventListener('click', () => { document.title = `clicked ${a}`; });
+        document.querySelector('#missing')?.custom(missing).child;
+        document.querySelector('#missing')?.setAttribute('title', missing);
+        document.title = `${a}, ${b}!`;"#
+    let doc = finish_web(move prepared, [source], WebStorage {})?
+    assert doc.title == "Welcome, guest!"
+    let message = element_by_id(doc, "message") ?? fail RenderError.UnsupportedScript
+    assert dispatch(mut doc, message, .Click)?
+    assert doc.title == "clicked Welcome"
+}
+
+test "language templates share expression budgets and abort a failed timer atomically" {
+    let begin = r#"`${"#.repeat(60)
+    let end = "}`".repeat(60)
+    let many = r#"${1}"#.repeat(128)
+    for source in [
+        "let nested = $begin 1 $end;",
+        "let flat = `$many`;",
+        r#"let text = 'a'; for (let i = 0; i < 18; i++) text = `${text}${text}`;"#,
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
+    }
+    for invalid in [r#"`${}`"#, r#"`${1"#, "`unclosed"] {
+        assert (try check_script_syntax(invalid)) is .Err(_)
+    }
+    let doc = parse_local(r#"<script>
+        let n = 1;
+        document.title = 'ready';
+        setTimeout(() => { document.title = `${n = 3}${missing?.name}`; }, 1);
+        setTimeout(() => { document.title = `${n}`; }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    assert doc.title == "ready"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "1"
+}
+
+test "language numbers, escaped names and direct eval share scope" {
+    let doc = parse_local(r#"<script>
+        var \u0061 = 1.25;
+        var n = eval('var b = 1e-1; a * 2 + b');
+        if (n === 2.6 && 1 / 2 === .5 && 1 / 0 === Infinity && Number.MIN_VALUE > 0) {
+            document.title = '\uD83C\uDF10' + b;
+        }
+    </script>"#)?
+    assert doc.title == "🌐0.1"
+    check_script_syntax("if (true) missing();")?
+    assert (try check_script_syntax("if ();")) is .Err(.ScriptSyntax)
+    assert (try check_script_syntax("var a='\\u123🌐';")) is .Err(.ScriptSyntax)
+}
+
+test "language exceptions cross calls, suppress writes and preserve the catch value" {
+    let doc = parse_local(r#"<script>
+        function read() { return unknown; }
+        try { document.title = read(); document.title = 'bad'; }
+        catch (e) { if (e instanceof ReferenceError) document.title = e.name; }
+        try { throw 'caught'; } catch (e) { document.title += ' ' + e; }
+        try { document.querySelector('#-1'); } catch (e) {
+            if (e instanceof DOMException) document.title += ' ' + e.name;
+        }
+    </script>"#)?
+    assert doc.title == "ReferenceError caught SyntaxError"
+}
+
+test "language nested array callbacks select and move inserted translations" {
+    let prepared = prepare_web(r#"<body><p lang=fr>Bonjour</p><script src="translations.js"></script>"#)?
+    let source = r#"var B=document.body,P,p;
+        B.children[0].insertAdjacentHTML('afterend', '<p>Hello</p><a href=/about>Learn more</a>');
+        P=[...B.querySelectorAll('p')]; P[1].lang='en';
+        navigator.languages.some(l=>p=P.find(p=>p.lang==l.split('-')[0]));
+        B.prepend(p);
+        B.insertAdjacentHTML('afterbegin','<style>p{color:red}</style><svg></svg>');
+        setTimeout(() => { document.title = B.children[0].lang + B.children[0].textContent; }, 1);"#
+    let doc = finish_web(move prepared, [source], WebStorage {})?
+    assert doc.nodes.len() == 8
+    assert doc.nodes[3].text == "Hello" && doc.nodes[6].href == "/about"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "enHello"
+}
+
+test "language wrappers, primitive conversion and object identity" {
+    let doc = parse_local(r#"<script>
+        var a, b = 9;
+        a = new Object();
+        var b, alias = a;
+        a.n = new Number(b);
+        const yes = new Boolean(false);
+        const text = new String('count');
+        if (NaN || NaN === Number.NaN || !yes || yes.valueOf() || a === new Object()) {
+            document.title = "failed";
+        } else if (a === alias && a.n !== 9 && a.n == 9 && typeof NaN === 'number') {
+            document.title = String(text) + ': ' + (alias.n + 1);
+        }
+    </script>"#)?
+    assert doc.title == "count: 10"
+}
+
+test "language arrays of elements remap on insertion and remain writable" {
+    let doc = parse_local(r#"<p id=start></p><p id=out>old</p><script>
+        let element = document.getElementById('out');
+        const targets = [element, document.querySelectorAll('p')];
+        element = null;
+        document.getElementById('start').textContent = 'Start';
+        setTimeout(() => {
+            targets[0].textContent = 'Done';
+            document.title = targets[1][1].textContent;
+        }, 5);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 5)?
+    assert doc.title == "Done" && doc.nodes[4].text == "Done"
+}
+
+test "language precedence, comparison, branching and short-circuit effects" {
+    let doc = parse_local(r#"<script>
+        const ok = 2 + 3 * 4 === 14 && (2 + 3) * 4 / 2 === 10 && 8 % 3 === 2;
+        const selected = !false && null == undefined && null !== undefined;
+        let a = false && setTimeout(() => {}, 1);
+        const b = 'ready' || missing;
+        const c = selected ? 5 : setTimeout(() => {}, 2);
+        if (0) { setTimeout(() => {}, 3); } else if (ok && selected && !a && b === 'ready') {
+            const n = c;
+            if (typeof n === 'number' && Boolean(n)) setTimeout(() => {}, n);
+        } else setTimeout(() => {}, 4);
+    </script>"#)?
+    assert next_deadline(doc) == .Some(5)
+    let _ = run_task(mut doc, .Timer, 5)?
+    assert doc.events is .None
+}
+
+test "language loops, block scope, arrays and aliased nested properties" {
+    let doc = parse_local(r#"<script>
+        const a = [1, 2];
+        const state = { items: a, 'total': 0 };
+        let i = 7;
+        a.push(3, 4);
+        for (let i = 0; i < state.items.length; i++) {
+            const next = state.items[i];
+            state.total += next;
+        }
+        let n = 0;
+        while (n < 2) { a[n] *= 2; n++; }
+        if (a === state.items && n === 2 && 'a🌐'.length === 3 && a[4] === undefined) {
+            setTimeout(() => {}, state['total'] + i + a[0] + a[1]);
+        }
+    </script>"#)?
+    assert next_deadline(doc) == .Some(23)
+}
+
+test "language function calls, early return, recursion and timer captures" {
+    let doc = parse_local(r#"<script>
+        let score = 0;
+        function factorial(n) {
+            if (n <= 1) { return 1; }
+            return n * factorial(n - 1);
+            score = 999;
+        }
+        function start(score) {
+            let local = 1;
+            setTimeout(() => { setTimeout(() => {}, score + local) }, 10);
+            local++;
+        }
+        start(factorial(4));
+        setTimeout(() => {}, 40 + score);
+    </script>"#)?
+    assert next_deadline(doc) == .Some(10)
+    let _ = run_task(mut doc, .Timer, 10)?
+    assert next_deadline(doc) == .Some(36)
+    let _ = run_task(mut doc, .Timer, 36)?
+    assert next_deadline(doc) == .Some(40)
+}
+
+test "language failed task rolls back an aliased object and guards malformed updates" {
+    let doc = parse_local(r#"<script>
+        let state = {n: 3};
+        state.self = state;
+        setTimeout(() => { state.self.n++; const failHere = missing; }, 1);
+        setTimeout(() => { setTimeout(() => {}, state.n); }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert next_deadline(doc) == .Some(5)
+    for source in [
+        "const n = 1; n++;", "let n=1; n🌐", "let n=1/", "let n=3.14.2", "let n=9%",
+        "function f(a, a) {}", "return 0", "if(false){ let x = ; }", "let a=[1,2; let b=3;",
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.UnsupportedScript)
+    }
+}
+
+test "language recursion, heap and expression nesting are bounded" {
+    let nested = "(".repeat(80)
+    let end = ")".repeat(80)
+    let objects = "let values = [];"
+    objects.push("values.push({});".repeat(128))
+    for source in [
+        "function f() { return f(); } f();", "let n = $nested 1 $end;", objects,
+        "let a=[]; a[256] = 1;", "for(;;);", "while(true) {}",
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
+    }
+}
+
+test "language unreachable cycles are reusable across interval ticks" {
+    let doc = parse_local(r#"<script>
+        let current = null;
+        setInterval(() => { current = {}; current.self = current; }, 20);
+    </script>"#)?
+    for i in 1..160 {
+        let _ = run_task(mut doc, .Timer, i * 20)?
+    }
+    assert next_deadline(doc) == .Some(3200)
+}
+
+test "language loop timers capture distinct iterations and shared block locals" {
+    let doc = parse_local(r#"<script>
+        let value = 0;
+        function start(base) {
+            for (let i = 0; i < 3; i++) {
+                let j = i + 2;
+                setTimeout(() => { j += base; }, 1);
+                setTimeout(() => { value += (j + i); }, 2);
+                j++;
+            }
+        }
+        start(10);
+        setTimeout(() => { setTimeout(() => {}, value); }, 3);
+    </script>"#)?
+    for i in 0..7 { let _ = run_task(mut doc, .Timer, 3)? }
+    assert next_deadline(doc) == .Some(48)
+}
+
+test "language function globals and shadowed timer locals commit independently" {
+    let doc = parse_local(r#"<script>
+        let counter = 3;
+        function bump() { counter++; return counter; }
+        function start(counter) {
+            setTimeout(() => { counter += bump(); }, 1);
+            setTimeout(() => { setTimeout(() => {}, counter); }, 2);
+        }
+        start(10);
+        setTimeout(() => { setTimeout(() => {}, counter); }, 3);
+    </script>"#)?
+    for i in 1..4 { let _ = run_task(mut doc, .Timer, i)? }
+    assert next_deadline(doc) == .Some(7)
+    let _ = run_task(mut doc, .Timer, 7)?
+    assert next_deadline(doc) == .Some(16)
+}
+
+test "language load time function expressions retain identity and support direct calls" {
+    let doc = parse_local(r#"<script>
+        const multiply = function times(a, b) {
+            if (b <= 0) return 0;
+            return a + times(a, b - 1);
+        };
+        const methods = {valueOf: function () { return 4; }};
+        let total = 0;
+        methods.add = function (n) { total += n; };
+        methods.add(multiply(3, methods.valueOf()));
+        if (function named(){ return 0; }()) total++;
+        const next = (function(n) {return n + 1;})(total);
+        if (multiply === multiply && multiply !== function() {}) { document.title = next; }
+        setTimeout(() => { document.title = methods.valueOf() + total; }, 1);
+    </script>"#)?
+    assert doc.title == "13"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "16"
+    assert (try parse_local("<script>let fn = function local() {}; local();</script>")) is .Err(.UnsupportedScript)
+}

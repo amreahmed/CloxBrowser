@@ -1,0 +1,108 @@
+namespace clox_desktop
+
+test "local paths resolve relative to the page and reject remote schemes" {
+    assert local_path_in(.Posix, "../b.html", "fixtures/sub/a.html")? == "fixtures/b.html"
+    assert local_path_in(.Posix, "file:///tmp/book.htm", "fixtures/a.html")? == "/tmp/book.htm"
+    assert local_path_in(.Posix, "file:///tmp/My%20Book.htm", "")? == "/tmp/My Book.htm"
+    assert (try local_path("https://example.org/story.html", "")) is .Err(.LocalHtmlOnly)
+    assert (try local_path("//example.org/story.html", "")) is .Err(.LocalHtmlOnly)
+    assert (try local_path("file://example.org/story.html", "")) is .Err(.LocalHtmlOnly)
+}
+
+test "Windows navigation resolves drives and rooted links without treating network paths as files" {
+    let base = "D:\\Docs\\Clox\\index.html"
+    assert local_path_in(.Windows, "../résumé.htm", base)? == "D:\\Docs\\résumé.htm"
+    assert local_path_in(.Windows, "/welcome.html", base)? == "D:\\welcome.html"
+    assert local_path_in(.Windows, "C:\\News\\local.html", base)? == "C:\\News\\local.html"
+    assert local_path_in(.Windows, "file:///E:/Demo%20Page.htm", base)? == "E:\\Demo Page.htm"
+    for input in ["C:ambiguous.html", "\\\\host\\folder\\page.htm", "\\\\?\\C:\\x.htm",
+                  "file://server/x.htm", "file:///C:/bad%00.html", "file:///bad%zz.htm",
+                  "C:/page:stream.html", "https://example.org/x.html"] {
+        assert (try local_path_in(.Windows, input, base)) is .Err(.LocalHtmlOnly)
+    }
+}
+
+test "scroll follows history and a failed visit preserves the forward entry" {
+    provide { Sandbox, std.sys.Host } {
+        let b = Browser.new(540, 320)
+        b.open("fixtures/ferry.html", .NewTab)?
+        assert b.tabs.len() == 1
+        assert b.scroll_by(150)?
+        b.open("fixtures/index.html", .Navigate)?
+        assert b.scroll() == 0
+        b.travel(-1)?
+        assert b.scroll() == 150
+        b.open("fixtures/absent.html", .Navigate)?
+        assert !b.notice.is_empty() && b.scroll() == 150
+        assert b.tabs[0].cursor == 0 && b.tabs[0].history.len() == 2
+        b.travel(1)?
+        assert b.tabs[0].page.title == "Field notes" && b.notice.is_empty()
+        b.travel(-1)?
+        b.open("fixtures/first-light.html", .Navigate)?
+        b.travel(1)?
+        assert b.tabs[0].page.title == "First light" && b.tabs[0].history.len() == 2
+        assert b.scroll_by(99999)? && b.scroll() == b.last_scroll()
+        b.height = 1000
+        b.reflow()?
+        assert b.scroll() == 0
+    }
+}
+
+test "link clicks open a document and a drag selects text across reflow" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(960, 720)
+        b.open("fixtures/index.html", .NewTab)?
+        let left = 0u64
+        let right = 0u64
+        let y = 0u64
+        for item in b.layout.items {
+            if item is .Letter(letter) {
+                if letter.link == 0 { continue }
+                if left == 0 {
+                    left = letter.x
+                    y = letter.y + TOOLBAR_BOTTOM
+                }
+                if letter.y + TOOLBAR_BOTTOM != y { break }
+                right = letter.x + letter.width.to_u64()
+            }
+        }
+        assert left > 0 && right > left
+        assert b.handle(.Down { x: left, y })?
+        assert b.handle(.Motion { x: right, y })?
+        let _ = b.handle(.Up { x: right, y })?
+        assert b.tabs[0].selected() == "First light"
+        assert b.handle(.Resize { width: 320, height: 360 })?
+        assert b.tabs[0].selected() == "First light"
+        assert b.handle(.Resize { width: 960, height: 720 })?
+        assert b.handle(.Down { x: left, y })?
+        assert b.handle(.Up { x: left + 2, y })?
+        assert b.tabs[0].page.title == "First light"
+        assert b.tabs[0].selected().is_empty()
+        assert b.handle(.Wheel { delta: 100 })? == false
+    }
+}
+
+test "keyboard navigation, edits and tab closing preserve the active document" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 400)
+        b.open("fixtures/ferry.html", .NewTab)?
+        assert b.handle(.Wheel { delta: 200 })?
+        assert b.handle(.Key { key: 't', ctrl: true, shift: false, alt: false })?
+        assert b.tabs.len() == 2 && b.address.editing
+        assert b.handle(.Text { value: "fixtures/first-light.html" })?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.tabs[1].page.title == "First light" && !b.address.editing
+        assert b.handle(.Key { key: 9, ctrl: true, shift: false, alt: false })?
+        assert b.active == 0 && b.scroll() == 200
+        b.close_tab(0)?
+        assert b.active == 0 && b.tabs.len() == 1 && b.scroll() == 0
+        assert b.address.value == local_path("fixtures/first-light.html", "")?
+        for size in [1u64, 84u64, 190u64, 480u64] {
+            assert b.handle(.Resize { width: size, height: size })?
+            let frame = b.frame()?
+            assert frame.pixels.len() == size * size * 4
+        }
+        b.close_tab(0)?
+        assert b.closed && b.tabs.is_empty()
+    }
+}

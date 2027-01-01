@@ -1,0 +1,116 @@
+namespace clox_desktop
+
+@derive(Copy)
+pub struct Hit {
+    position: u64 = 0,
+    link: u64 = 0,
+    target: u64 = 0,
+}
+
+// Select the closest insertion point on the closest visible line. Links only
+// activate inside a letter's box, including the space between linked words.
+fn Browser.hit(b: Browser, x: u64, y: u64) -> Hit {
+    let row = y - std.num.min(y, TOOLBAR_BOTTOM) + b.scroll()
+    let best = Hit {}
+    let distance = 0xffffffffffffffffu64
+    for item in b.layout.items {
+        if item is .Image { x: left, y: top, width, height, index, link }
+                && x >= left && x < left + width && row >= top && row < top + height {
+            let node = b.tabs[b.active].page.doc.media[index].node
+            return Hit { link: link.to_u64(), target: node }
+        }
+        let .Letter(letter) = item else { continue }
+        if letter.field { continue }
+        let right = letter.x + letter.width.to_u64()
+        let bottom = letter.y + letter.height.to_u64()
+        let dx = if x < letter.x { letter.x - x } else if x >= right { x - right + 1 } else { 0u64 }
+        let dy = if row < letter.y { letter.y - row } else if row >= bottom { row - bottom + 1 } else { 0u64 }
+        let score = dy * 8192 + dx
+        if score >= distance { continue }
+        distance = score
+        let position = (letter.node.to_u64() << 32) | letter.hit_offset(x).to_u64()
+        best = Hit { position }
+        if score == 0 {
+            best.link = letter.link.to_u64()
+            best.target = if best.link != 0 { best.link }
+                else { b.tabs[b.active].page.doc.nodes[letter.node.to_u64()].parent }
+            return best
+        }
+    }
+    best
+}
+
+// Copy from the DOM, including any selected text outside the current viewport.
+// Collapse ordinary HTML whitespace and keep explicit line/block boundaries.
+fn Tab.selected(tab: Tab) -> str {
+    let s = tab.selection
+    if s.anchor == s.focus { return "" }
+    let doc = tab.page.doc
+    let field = tab.field()
+    if field != 0 {
+        if doc.control_kind(field) == .Password { return "" }
+        let start = std.num.min(s.anchor, s.focus) & 0xffffffff
+        let end = std.num.max(s.anchor, s.focus) & 0xffffffff
+        return doc.nodes[field].text[start..end].clone()
+    }
+    tab.page_text(true).value
+}
+
+// AT-SPI needs offsets in the same collapsed text that Ctrl+C produces.
+// Keep UTF-8 byte offsets here. Native adapters convert to platform units.
+struct PageText {
+    value: str,
+    anchor: u64,
+    caret: u64,
+}
+
+fn Tab.page_text(tab: Tab, only_selection: bool) -> PageText {
+    let result = ""
+    let doc = tab.page.doc
+    let s = tab.selection
+    let first = std.num.min(s.anchor, s.focus)
+    let last = std.num.max(s.anchor, s.focus)
+    let start = 0u64
+    let end = 0u64
+    let anchor = 0u64
+    let previous = 0u64
+    let newline = false
+    let space = false
+    for index in 0..doc.nodes.len() {
+        let node = doc.nodes[index]
+        if node.tag != "#text" {
+            if clox_engine.inline_anchor(doc, tab.page.styles, index) {
+                anchor = index
+            } else {
+                newline = true
+            }
+            continue
+        }
+        let block = if anchor != 0 && node.parent == anchor { doc.nodes[anchor].parent } else { node.parent }
+        for (offset, code) in node.text.char_indices() {
+            let position = (index << 32) | offset
+            if only_selection && !s.contains(position) { continue }
+            if code == 32 || code == 9 || code == 10 || code == 12 || code == 13 {
+                space = true
+                continue
+            }
+            if !result.is_empty() {
+                if newline || previous != block { result.push("\n") }
+                else if space { result.push(" ") }
+            }
+            if !only_selection && position >= first && position < last && start == end {
+                start = result.len()
+            }
+            result.push_scalar(code)
+            if !only_selection {
+                if position < first { start = result.len() }
+                if position < last { end = result.len() }
+            }
+            newline = false
+            space = false
+            previous = block
+        }
+    }
+    if s.anchor > s.focus { PageText { value: move result, anchor: end, caret: start } }
+    else { PageText { value: move result, anchor: start, caret: end } }
+}

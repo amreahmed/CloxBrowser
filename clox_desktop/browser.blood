@@ -1,0 +1,252 @@
+namespace clox_desktop
+
+const TOOLBAR_BOTTOM: u64 = 84
+
+pub struct Visit {
+    path: str,
+    scroll: u64 = 0,
+    submitted: bool = false,
+}
+
+pub struct Tab {
+    page: Page,
+    history: Vec<Visit>,
+    memory: TabMemory,
+    cursor: u64 = 0,
+    selection: clox_engine.Selection = clox_engine.Selection {},
+    // Index in the document, shared by links and local form controls.
+    focused_link: u64 = 0,
+    edited: bool = false,
+    pending: Option<Pending> = .None,
+    session: Store = Store {},
+    load_error: str = "",
+}
+
+pub struct Browser {
+    home: str,
+    width: u64,
+    height: u64,
+    density: f32 = 1.0,
+    fonts: clox_engine.Fonts,
+    tabs: Vec<Tab> = [],
+    saver: MemorySaver = MemorySaver {},
+    awake_sites: Vec<str> = [],
+    playback: Playback = Playback {},
+    active: u64 = 0,
+    now_ms: u64 = 0,
+    request_id: u64 = 0,
+    cookies: clox_net.Session = clox_net.Session {},
+    storage: Store = Store {},
+    profile: str = "",
+    private_mode: bool = false,
+    address: Address = Address {},
+    chrome: ChromeFocus = .None,
+    layout: clox_engine.Layout = clox_engine.Layout { items: [], content_height: 0 },
+    surface: Option<clox_engine.Canvas> = .None,
+    patch_frame: bool = false,
+    notice: str = "",
+    dragging: bool = false,
+    cancel_text: bool = false,
+    pressed_link: u64 = 0,
+    press_x: u64 = 0,
+    press_y: u64 = 0,
+    closed: bool = false,
+}
+
+fn Browser.new(width: u64, height: u64) -> Browser needs { std.sys.Fs } {
+    let fonts = clox_engine.Fonts.new()
+    let _ = clox_local.ensure_face(mut fonts, .Sans, false)
+    let _ = clox_local.ensure_face(mut fonts, .Sans, true)
+    Browser { home: "fixtures/index.html", width, height, fonts: move fonts }
+}
+
+fn Browser.view_height(b: Browser) -> u64 {
+    if b.height <= TOOLBAR_BOTTOM { 1 } else { b.height - TOOLBAR_BOTTOM }
+}
+
+fn Browser.scroll(b: Browser) -> u64 {
+    let tab = b.tabs[b.active]
+    if tab.memory.sleeping { return 0 }
+    tab.history[tab.cursor].scroll
+}
+
+fn Browser.last_scroll(b: Browser) -> u64 {
+    let height = b.layout.content_height
+    height - std.num.min(b.view_height(), height)
+}
+
+priv fn Browser.layout_at(b: Browser, scroll: u64) -> clox_engine.Layout fails { clox_engine.RenderError } {
+    let tab = b.tabs[b.active]
+    clox_engine.layout_editable(tab.page.doc, tab.page.styles, b.fonts, b.width, b.view_height(),
+                                scroll, tab.field(), tab.selection.focus & 0xffffffff)?
+}
+
+fn Browser.reflow(mut b: Browser) fails { clox_engine.RenderError } {
+    b.patch_frame = false
+    // A pending or failed wake must never clamp the saved scroll to zero.
+    if b.tabs[b.active].memory.sleeping {
+        b.layout = clox_engine.Layout { items: [], content_height: 0 }
+        return
+    }
+    // The reader creates a synthetic body directly under the document root.
+    if is_web(b.tabs[b.active].page.path) && !b.tabs[b.active].page.active_web {
+        let margin = if b.width > 800 { (b.width - 720) / 2 } else { b.width / 20 }
+        b.tabs[b.active].page.styles[1].margin = margin
+    }
+    let scroll = b.scroll()
+    b.layout = b.layout_at(scroll)?
+    // A resized or reloaded page can shrink past its old scroll position.
+    let limit = b.last_scroll()
+    if scroll > limit {
+        let cursor = b.tabs[b.active].cursor
+        b.tabs[b.active].history[cursor].scroll = limit
+        b.scroll_to(limit)?
+    }
+}
+
+priv fn Browser.scroll_to(mut b: Browser, scroll: u64) fails { clox_engine.RenderError } {
+    b.patch_frame = false
+    let tab = b.tabs[b.active]
+    let height = b.view_height()
+    b.layout.scroll_to(tab.page.doc, tab.page.styles, b.fonts, height, scroll,
+                       tab.field(), tab.selection.focus & 0xffffffff)?
+}
+
+fn Browser.scroll_by(mut b: Browser, delta: i64) -> bool fails { clox_engine.RenderError } {
+    let before = b.scroll()
+    let after = std.num.clamp(before.to_i64() + delta, 0, b.last_scroll().to_i64()).to_u64()
+    if before == after { return false }
+    let cursor = b.tabs[b.active].cursor
+    b.scroll_to(after)?
+    b.tabs[b.active].history[cursor].scroll = after
+    true
+}
+
+fn Browser.unfocus(mut b: Browser) {
+    b.chrome = .None
+    b.address.reset(b.tabs[b.active].page.path)
+    b.dragging = false
+    b.pressed_link = 0
+    b.notice = ""
+}
+
+fn Browser.activate(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    b.note_activation(index)
+    b.active = index
+    b.unfocus()
+    b.notice = b.tabs[index].load_error.clone()
+    b.reflow()?
+    if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None {
+        b.travel(0)?
+        return
+    }
+    // Validate focus after a background resize while keeping the saved scroll.
+    b.sync_focus(false)?
+}
+
+fn Browser.close_tab(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    if index >= b.tabs.len() { return }
+    let closing_active = index == b.active
+    b.tabs[index].page.disconnect()
+    let _ = b.tabs.try_remove(index)
+    if b.tabs.is_empty() {
+        b.closed = true
+        return
+    }
+    if index < b.active || b.active == b.tabs.len() { b.active -= 1 }
+    if closing_active { b.activate(b.active)? }
+    // Release unused allocator pages in batches during a run of tab closes.
+    if b.tabs.len() == 1 || b.tabs.len() % 8 == 0 { let _ = std.mem.trim_heap() }
+}
+
+// Only a successful load can change the current document or cut forward history.
+@derive(Copy)
+pub enum Destination { NewTab, Navigate, History(u64) }
+
+fn Browser.open(mut b: Browser, path: str, destination: Destination) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    if !(destination is .NewTab) {
+        b.tabs[b.active].pending = .None
+        b.tabs[b.active].load_error = ""
+    }
+    if is_web(path.trim_view()) {
+        b.request(path.trim_view(), destination)?
+        return
+    }
+    let page = read_page(path, mut b.fonts) catch {
+        NavigationError.LocalHtmlOnly => {
+            b.notice = "Enter an http:// or https:// URL, or a local HTML path."
+            return
+        },
+        NavigationError.ReadFailed => {
+            b.notice = "Cannot read file. Check the path and the 1 MiB size limit."
+            return
+        },
+        NavigationError.InvalidUtf8 => {
+            b.notice = "Save the page as UTF-8 to open it."
+            return
+        },
+        error => {
+            b.notice = "Cannot display this page ($error)."
+            return
+        },
+    }
+    b.address.editing = false
+    b.commit(b.active, move page, destination)?
+}
+
+fn Browser.commit(mut b: Browser, index: u64, move page: Page, destination: Destination)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    page.opened_ms = b.now_ms
+    match destination {
+        .NewTab => {
+            b.append_tab(move page, false)
+            b.activate(b.tabs.len() - 1)?
+            return
+        },
+        .Navigate => {
+            b.tabs[index].page.disconnect()
+            let next = b.tabs[index].cursor + 1
+            b.tabs[index].history.truncate(next)
+            b.tabs[index].history.push(Visit { path: page.path.clone() })
+            b.tabs[index].cursor = next
+            b.tabs[index].page = move page
+        },
+        .History(cursor) => {
+            b.tabs[index].page.disconnect()
+            b.tabs[index].cursor = cursor
+            b.tabs[index].history[cursor].path = page.path.clone()
+            b.tabs[index].page = move page
+        },
+    }
+    if b.playback.tab_id == b.tabs[index].memory.id { b.playback.node = 0 }
+    b.tabs[index].focused_link = 0
+    b.tabs[index].edited = false
+    b.tabs[index].memory.committed(b.now_ms)
+    b.tabs[index].selection = clox_engine.Selection {}
+    b.tabs[index].load_error = ""
+    if index != b.active { return }
+    // A background response can arrive while the user types a different URL.
+    if b.address.editing {
+        b.dragging = false
+        b.pressed_link = 0
+        b.reflow()?
+    } else {
+        b.activate(index)?
+    }
+}
+
+fn Browser.travel(mut b: Browser, offset: i64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let tab = b.tabs[b.active]
+    let cursor = tab.cursor.to_i64() + offset
+    if cursor < 0 || cursor.to_u64() >= tab.history.len() { return }
+    let path = tab.history[cursor.to_u64()].path.clone()
+    b.open(path, .History(cursor.to_u64()))?
+}
+
+fn Browser.new_tab(mut b: Browser) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let home = b.home.clone()
+    let before = b.tabs.len()
+    b.open(home, .NewTab)?
+    if b.tabs.len() > before { b.address.select_all() }
+}

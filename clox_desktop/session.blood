@@ -1,0 +1,112 @@
+namespace clox_desktop
+
+// Saved only on request. A restart can reopen a GET or a local document,
+// without recording the DOM, fields, submitted data, history or site storage.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SavedTab {
+    path: str,
+    title: str,
+    scroll: u32,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SavedSession {
+    active: u64,
+    tabs: Vec<SavedTab>,
+}
+
+priv const SESSION_LIMIT: u64 = 4_194_304
+
+priv fn valid_saved_path(path: str) -> bool {
+    if path.len() > 8192 { return false }
+    if is_web(path) {
+        let url = clox_net.resolve("", path) ?? return false
+        return url == path
+    }
+    if !std.path.is_abs_in(std.path.host_flavor(), path) { return false }
+    let local = html_path(path) ?? return false
+    local == path
+}
+
+fn Browser.save_tabs(mut b: Browser) needs { std.sys.Fs } {
+    let .Some(file) = b.profile_file("tabs.json") else {
+        b.notice = "Saving tabs requires an available profile."
+        return
+    }
+    let saved = SavedSession { active: 0, tabs: [] }
+    let cwd = std.sys.Fs.resolve(".") ?? ""
+    let flavor = std.path.host_flavor()
+    for index in 0..b.tabs.len() {
+        if !b.reload_blocker(index).is_empty() { continue }
+        let tab = b.tabs[index]
+        let path = if is_web(tab.page.path) {
+            tab.page.path.clone()
+        } else {
+            std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, tab.page.path))
+        }
+        if !valid_saved_path(path) { continue }
+        if saved.tabs.len() == 1000 {
+            b.notice = "A saved session can contain up to 1,000 tabs."
+            return
+        }
+        if index <= b.active { saved.active = saved.tabs.len() }
+        let title = tab.page.title
+        let end = title.floor_char_boundary(std.num.min(title.len(), 512u64))
+        let scroll = tab.history[tab.cursor].scroll.to_u32()
+        saved.tabs.push(SavedTab { path, title: title[..end].clone(), scroll })
+    }
+    let count = saved.tabs.len()
+    if count == 0 {
+        b.notice = "No tabs can be safely reloaded."
+        return
+    }
+    let data = std.json.encode(saved)
+    if data.len() > SESSION_LIMIT || (try std.sys.write_text(file, data)) is .Err(_) {
+        b.notice = "Could not save the tab list."
+        return
+    }
+    b.notice = "Saved $count of ${b.tabs.len()} tabs. Start Clox with --lazy-restore to reopen them."
+}
+
+fn Browser.forget_tabs(mut b: Browser) needs { std.sys.Fs } {
+    let .Some(file) = b.profile_file("tabs.json") else {
+        b.notice = "Saved tabs require an available profile."
+        return
+    }
+    if !(std.sys.Fs.exists(file) ?? true) { b.notice = "No saved tabs."; return }
+    b.notice = if (try std.sys.Fs.remove(file)) is .Ok(_) { "Saved tabs removed." }
+        else { "Could not remove saved tabs." }
+}
+
+priv fn read_session(file: str) -> Option<SavedSession> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, SESSION_LIMIT) ?? return .None
+    let json = bytes.into_str() ?? return .None
+    let saved = std.json.decode<SavedSession>(json) ?? return .None
+    if saved.tabs.len() > 1000 || saved.active >= saved.tabs.len() { return .None }
+    for tab in saved.tabs {
+        if tab.title.len() > 512 || !valid_saved_path(tab.path) { return .None }
+    }
+    .Some(move saved)
+}
+
+fn Browser.restore_saved_tabs(mut b: Browser) needs { Sandbox, std.sys.Fs }
+        fails { clox_engine.RenderError } {
+    if !b.tabs.is_empty() { return }
+    let .Some(file) = b.profile_file("tabs.json") else {
+        b.notice = "Restoring tabs requires an available profile."
+        return
+    }
+    let .Some(saved) = read_session(file) else {
+        b.notice = "No readable saved tabs. Save tabs from Memory saver first."
+        return
+    }
+    for tab in move saved.tabs {
+        let page = unloaded_page(move tab.path, move tab.title)
+        b.append_tab(move page, true)
+        let last = b.tabs.len() - 1
+        b.tabs[last].history[0].scroll = tab.scroll.to_u64()
+    }
+    b.activate(saved.active)?
+}

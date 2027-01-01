@@ -1,0 +1,781 @@
+{
+  "browser_sha256": "1cf3ba56a0fcc360748469b66addb1331680663e96f584281698869ea08e8ba2",
+  "fixture": "fixtures/manifest.html",
+  "desktop_activations_per_trial": 100,
+  "desktop": {
+    "installed": [
+      {
+        "stage": "perf-final-installed-1",
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 19,
+        "before_idle": {
+          "pss_kib": 103629,
+          "cpu_ms": 160.0
+        },
+        "before": {
+          "pss_kib": 91444,
+          "cpu_ms": 160.0
+        },
+        "after": {
+          "pss_kib": 103661,
+          "cpu_ms": 1230.0
+        },
+        "rested": {
+          "pss_kib": 103661,
+          "cpu_ms": 1230.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3551.5,
+        "cpu_delta_ms": 1070.0,
+        "pss_delta_kib": 12217,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-installed-2",
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 19,
+        "before_idle": {
+          "pss_kib": 103613,
+          "cpu_ms": 200.0
+        },
+        "before": {
+          "pss_kib": 103613,
+          "cpu_ms": 200.0
+        },
+        "after": {
+          "pss_kib": 103613,
+          "cpu_ms": 1400.0
+        },
+        "rested": {
+          "pss_kib": 103613,
+          "cpu_ms": 1400.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3552.4,
+        "cpu_delta_ms": 1200.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-installed-3",
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 19,
+        "before_idle": {
+          "pss_kib": 103619,
+          "cpu_ms": 230.0
+        },
+        "before": {
+          "pss_kib": 103619,
+          "cpu_ms": 230.0
+        },
+        "after": {
+          "pss_kib": 103619,
+          "cpu_ms": 1590.0
+        },
+        "rested": {
+          "pss_kib": 103619,
+          "cpu_ms": 1590.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3551.0,
+        "cpu_delta_ms": 1360.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-installed-4",
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 19,
+        "before_idle": {
+          "pss_kib": 103673,
+          "cpu_ms": 190.0
+        },
+        "before": {
+          "pss_kib": 103673,
+          "cpu_ms": 190.0
+        },
+        "after": {
+          "pss_kib": 103673,
+          "cpu_ms": 1270.0
+        },
+        "rested": {
+          "pss_kib": 103673,
+          "cpu_ms": 1270.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3555.6,
+        "cpu_delta_ms": 1080.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-installed-5",
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 19,
+        "before_idle": {
+          "pss_kib": 103536,
+          "cpu_ms": 230.0
+        },
+        "before": {
+          "pss_kib": 103536,
+          "cpu_ms": 230.0
+        },
+        "after": {
+          "pss_kib": 103536,
+          "cpu_ms": 1670.0
+        },
+        "rested": {
+          "pss_kib": 103536,
+          "cpu_ms": 1670.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3575.7,
+        "cpu_delta_ms": 1440.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      }
+    ],
+    "dev": [
+      {
+        "stage": "perf-final-dev-1",
+        "sdl": "libSDL3.so.0.5.3",
+        "threads": 3,
+        "before_idle": {
+          "pss_kib": 14938,
+          "cpu_ms": 20.0
+        },
+        "before": {
+          "pss_kib": 14938,
+          "cpu_ms": 20.0
+        },
+        "after": {
+          "pss_kib": 14942,
+          "cpu_ms": 170.0
+        },
+        "rested": {
+          "pss_kib": 14942,
+          "cpu_ms": 170.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3549.0,
+        "cpu_delta_ms": 150.0,
+        "pss_delta_kib": 4,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-dev-2",
+        "sdl": "libSDL3.so.0.5.3",
+        "threads": 3,
+        "before_idle": {
+          "pss_kib": 15002,
+          "cpu_ms": 20.0
+        },
+        "before": {
+          "pss_kib": 15002,
+          "cpu_ms": 20.0
+        },
+        "after": {
+          "pss_kib": 15002,
+          "cpu_ms": 160.0
+        },
+        "rested": {
+          "pss_kib": 15002,
+          "cpu_ms": 160.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3548.6,
+        "cpu_delta_ms": 140.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-dev-3",
+        "sdl": "libSDL3.so.0.5.3",
+        "threads": 3,
+        "before_idle": {
+          "pss_kib": 15014,
+          "cpu_ms": 20.0
+        },
+        "before": {
+          "pss_kib": 15014,
+          "cpu_ms": 20.0
+        },
+        "after": {
+          "pss_kib": 15014,
+          "cpu_ms": 160.0
+        },
+        "rested": {
+          "pss_kib": 15014,
+          "cpu_ms": 160.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3543.9,
+        "cpu_delta_ms": 140.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-dev-4",
+        "sdl": "libSDL3.so.0.5.3",
+        "threads": 3,
+        "before_idle": {
+          "pss_kib": 14949,
+          "cpu_ms": 20.0
+        },
+        "before": {
+          "pss_kib": 14949,
+          "cpu_ms": 20.0
+        },
+        "after": {
+          "pss_kib": 14949,
+          "cpu_ms": 150.0
+        },
+        "rested": {
+          "pss_kib": 14949,
+          "cpu_ms": 150.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3542.7,
+        "cpu_delta_ms": 130.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      },
+      {
+        "stage": "perf-final-dev-5",
+        "sdl": "libSDL3.so.0.5.3",
+        "threads": 3,
+        "before_idle": {
+          "pss_kib": 15010,
+          "cpu_ms": 20.0
+        },
+        "before": {
+          "pss_kib": 15010,
+          "cpu_ms": 20.0
+        },
+        "after": {
+          "pss_kib": 15010,
+          "cpu_ms": 180.0
+        },
+        "rested": {
+          "pss_kib": 15010,
+          "cpu_ms": 180.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3592.2,
+        "cpu_delta_ms": 160.0,
+        "pss_delta_kib": 0,
+        "post_idle_cpu_ms": 0.0,
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        }
+      }
+    ],
+    "xwayland": [
+      {
+        "run": "perf1",
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        },
+        "shell": "xwayland",
+        "rect": {
+          "x": 160,
+          "y": 0,
+          "width": 960,
+          "height": 720
+        },
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 1,
+        "clock_ticks": 100,
+        "before_idle": {
+          "pss_kib": 11945,
+          "cpu_ms": 20.0
+        },
+        "before": {
+          "pss_kib": 13499,
+          "cpu_ms": 20.0
+        },
+        "after": {
+          "pss_kib": 13504,
+          "cpu_ms": 130.0
+        },
+        "rested": {
+          "pss_kib": 13504,
+          "cpu_ms": 130.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3635.3,
+        "cpu_delta_ms": 110.0,
+        "pss_delta_kib": 5,
+        "post_idle_cpu_ms": 0.0,
+        "passengers": 117
+      },
+      {
+        "run": "perf2",
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        },
+        "shell": "xwayland",
+        "rect": {
+          "x": 160,
+          "y": 0,
+          "width": 960,
+          "height": 720
+        },
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 1,
+        "clock_ticks": 100,
+        "before_idle": {
+          "pss_kib": 13338,
+          "cpu_ms": 10.0
+        },
+        "before": {
+          "pss_kib": 13338,
+          "cpu_ms": 10.0
+        },
+        "after": {
+          "pss_kib": 13388,
+          "cpu_ms": 130.0
+        },
+        "rested": {
+          "pss_kib": 13388,
+          "cpu_ms": 130.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3631.1,
+        "cpu_delta_ms": 120.0,
+        "pss_delta_kib": 50,
+        "post_idle_cpu_ms": 0.0,
+        "passengers": 117
+      },
+      {
+        "run": "perf3",
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        },
+        "shell": "xwayland",
+        "rect": {
+          "x": 160,
+          "y": 0,
+          "width": 960,
+          "height": 720
+        },
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 1,
+        "clock_ticks": 100,
+        "before_idle": {
+          "pss_kib": 12025,
+          "cpu_ms": 10.0
+        },
+        "before": {
+          "pss_kib": 12025,
+          "cpu_ms": 10.0
+        },
+        "after": {
+          "pss_kib": 11948,
+          "cpu_ms": 120.0
+        },
+        "rested": {
+          "pss_kib": 11948,
+          "cpu_ms": 120.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3629.3,
+        "cpu_delta_ms": 110.0,
+        "pss_delta_kib": -77,
+        "post_idle_cpu_ms": 0.0,
+        "passengers": 117
+      },
+      {
+        "run": "perf4",
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        },
+        "shell": "xwayland",
+        "rect": {
+          "x": 160,
+          "y": 0,
+          "width": 960,
+          "height": 720
+        },
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 1,
+        "clock_ticks": 100,
+        "before_idle": {
+          "pss_kib": 11950,
+          "cpu_ms": 10.0
+        },
+        "before": {
+          "pss_kib": 11950,
+          "cpu_ms": 10.0
+        },
+        "after": {
+          "pss_kib": 13561,
+          "cpu_ms": 130.0
+        },
+        "rested": {
+          "pss_kib": 13561,
+          "cpu_ms": 130.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3633.4,
+        "cpu_delta_ms": 120.0,
+        "pss_delta_kib": 1611,
+        "post_idle_cpu_ms": 0.0,
+        "passengers": 117
+      },
+      {
+        "run": "perf5",
+        "captures_sha256": {
+          "00-start": "0ba2c8b77e0710121d203b9fdfd74d86e9cee176c235fa15746958cd16485580",
+          "01-ready": "26d2c3e713ac5ca7d3a4f8505bcf169fe48072e60b8d4e5cf13815ffa1d3f5ca",
+          "02-after100": "173110811ab2779086ed6e5ab43c533dd15fbe0b59af6535e1283948b73e0131"
+        },
+        "shell": "xwayland",
+        "rect": {
+          "x": 160,
+          "y": 0,
+          "width": 960,
+          "height": 720
+        },
+        "sdl": "libSDL3.so.0.4.22",
+        "threads": 1,
+        "clock_ticks": 100,
+        "before_idle": {
+          "pss_kib": 13505,
+          "cpu_ms": 30.0
+        },
+        "before": {
+          "pss_kib": 13505,
+          "cpu_ms": 30.0
+        },
+        "after": {
+          "pss_kib": 13509,
+          "cpu_ms": 140.0
+        },
+        "rested": {
+          "pss_kib": 13509,
+          "cpu_ms": 140.0
+        },
+        "warm_idle_cpu_ms": 0.0,
+        "wall_including_delay_ms": 3636.5,
+        "cpu_delta_ms": 110.0,
+        "pss_delta_kib": 4,
+        "post_idle_cpu_ms": 0.0,
+        "passengers": 117
+      }
+    ]
+  },
+  "layout_only": {
+    "edits_per_trial": 100,
+    "paragraphs": 1000,
+    "measurements": [
+      {
+        "pair": 1,
+        "full_layout": false,
+        "ns": 91611,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 1,
+        "full_layout": true,
+        "ns": 74011036,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 2,
+        "full_layout": true,
+        "ns": 72581742,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 2,
+        "full_layout": false,
+        "ns": 91572,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 3,
+        "full_layout": false,
+        "ns": 89978,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 3,
+        "full_layout": true,
+        "ns": 72117916,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 4,
+        "full_layout": true,
+        "ns": 72132051,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 4,
+        "full_layout": false,
+        "ns": 90539,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 5,
+        "full_layout": false,
+        "ns": 96581,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 5,
+        "full_layout": true,
+        "ns": 72639140,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 6,
+        "full_layout": true,
+        "ns": 72124868,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 6,
+        "full_layout": false,
+        "ns": 91251,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 7,
+        "full_layout": false,
+        "ns": 89828,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 7,
+        "full_layout": true,
+        "ns": 72098028,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 8,
+        "full_layout": true,
+        "ns": 72239463,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 8,
+        "full_layout": false,
+        "ns": 91391,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 9,
+        "full_layout": false,
+        "ns": 90079,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 9,
+        "full_layout": true,
+        "ns": 72131962,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 10,
+        "full_layout": true,
+        "ns": 72408769,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 10,
+        "full_layout": false,
+        "ns": 91171,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 11,
+        "full_layout": false,
+        "ns": 95248,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 11,
+        "full_layout": true,
+        "ns": 70389402,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 12,
+        "full_layout": true,
+        "ns": 48346254,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 12,
+        "full_layout": false,
+        "ns": 59661,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 13,
+        "full_layout": false,
+        "ns": 59141,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 13,
+        "full_layout": true,
+        "ns": 47606581,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 14,
+        "full_layout": true,
+        "ns": 47402920,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 14,
+        "full_layout": false,
+        "ns": 60663,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 15,
+        "full_layout": false,
+        "ns": 59281,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 15,
+        "full_layout": true,
+        "ns": 47937530,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 16,
+        "full_layout": true,
+        "ns": 47576855,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 16,
+        "full_layout": false,
+        "ns": 59993,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 17,
+        "full_layout": false,
+        "ns": 59351,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 17,
+        "full_layout": true,
+        "ns": 47575802,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 18,
+        "full_layout": true,
+        "ns": 47399053,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 18,
+        "full_layout": false,
+        "ns": 60083,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 19,
+        "full_layout": false,
+        "ns": 59191,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 19,
+        "full_layout": true,
+        "ns": 47453634,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 20,
+        "full_layout": true,
+        "ns": 47414842,
+        "allocated_bytes": 14904800
+      },
+      {
+        "pair": 20,
+        "full_layout": false,
+        "ns": 59882,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 21,
+        "full_layout": false,
+        "ns": 59531,
+        "allocated_bytes": 77600
+      },
+      {
+        "pair": 21,
+        "full_layout": true,
+        "ns": 47533124,
+        "allocated_bytes": 14904800
+      }
+    ]
+  }
+}

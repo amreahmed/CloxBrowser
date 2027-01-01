@@ -1,0 +1,30 @@
+Package {
+    name: "clox_desktop"
+    version: "0.1.0"
+    entry: "clox_desktop.main"
+    caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "clox_core", caps: [] }
+        Dep { name: "clox_engine", caps: [] }
+        Dep { name: "clox_local", caps: [.Fs] }
+        Dep { name: "clox_net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["SDL_*", "clox_access_*", "clox_sandbox_*"]
+        linux: Link {
+            c_sources: ["atspi.c", "sandbox.c"]
+            c_flags: [
+                "-I/usr/include/atk-1.0", "-I/usr/include/at-spi2-atk/2.0",
+                "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include", "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include"
+            ]
+            libs: ["SDL3", "atk-bridge-2.0", "atk-1.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
+        }
+        windows: Link {
+            c_sources: ["msaa.c", "sandbox_windows.c"]
+            libs: ["SDL3", "user32", "comctl32", "oleacc", "oleaut32", "ole32", "uuid", "advapi32"]
+        }
+    }
+}

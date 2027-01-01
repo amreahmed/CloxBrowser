@@ -1,0 +1,57 @@
+namespace clox_engine
+
+test "malformed fonts leave the font set empty" {
+    let fonts = Fonts.new()
+    assert !fonts.insert(.Serif, false, [0u8, 1, 0, 0])
+    assert fonts.is_empty()
+    assert !fonts.has(.Serif, false)
+    assert fonts.advance(Typeface {}, 'W') == 0
+    assert fonts.mask(Typeface {}, 'A').alpha.is_empty()
+}
+
+test "outline rasterizer integrates fractional edges and resets each scanline" {
+    let out = Outline {
+        scale: 1.0, left: 0.0, top: -2.0, width: 3, height: 2,
+        deltas: Vec.filled(10, 0.0f32),
+    }
+    text.font.OutlineSink.move_to(mut out, 0.25, 2.0)
+    text.font.OutlineSink.line_to(mut out, 2.5, 2.0)
+    text.font.OutlineSink.line_to(mut out, 2.5, 0.5)
+    text.font.OutlineSink.line_to(mut out, 0.25, 0.5)
+    text.font.OutlineSink.close(mut out)
+    let expected: Vec<u8> = [191, 255, 128, 96, 128, 64]
+    assert coverage(out) == expected
+}
+
+test "opposite winding preserves the hole inside a letter" {
+    let out = Outline {
+        scale: 1.0, left: 0.0, top: -3.0, width: 3, height: 3,
+        deltas: Vec.filled(15, 0.0f32),
+    }
+    text.font.OutlineSink.move_to(mut out, 0.0, 3.0)
+    text.font.OutlineSink.line_to(mut out, 3.0, 3.0)
+    text.font.OutlineSink.line_to(mut out, 3.0, 0.0)
+    text.font.OutlineSink.line_to(mut out, 0.0, 0.0)
+    text.font.OutlineSink.close(mut out)
+    text.font.OutlineSink.move_to(mut out, 1.0, 1.0)
+    text.font.OutlineSink.line_to(mut out, 2.0, 1.0)
+    text.font.OutlineSink.line_to(mut out, 2.0, 2.0)
+    text.font.OutlineSink.line_to(mut out, 1.0, 2.0)
+    text.font.OutlineSink.close(mut out)
+    let expected: Vec<u8> = [255, 255, 255, 255, 0, 255, 255, 255, 255]
+    assert coverage(out) == expected
+}
+
+test "quadratic curves produce symmetric grayscale edges" {
+    let out = Outline {
+        scale: 1.0, left: 0.0, top: -2.0, width: 4, height: 2,
+        deltas: Vec.filled(12, 0.0f32),
+    }
+    text.font.OutlineSink.move_to(mut out, 0.0, 0.0)
+    text.font.OutlineSink.quad_to(mut out, 2.0, 2.0, 4.0, 0.0)
+    text.font.OutlineSink.close(mut out)
+    let pixels = coverage(out)
+    for i in 0..4 { assert pixels[i] == 0 }
+    assert pixels[4] == pixels[7] && pixels[5] == pixels[6]
+    assert pixels[4] > 0 && pixels[4] < pixels[5] && pixels[5] < 255
+}

@@ -1,0 +1,115 @@
+namespace clox_engine
+
+test "dynamic selectors, insertion, removal and retained references use the same preorder" {
+    let doc = parse_local(r#"<main id=box><p id=old>One</p><button id=go>Go</button></main>
+      <input id=field aria-label=Field><script>
+      const box = document.querySelector('main');
+      const old = box.querySelector('P#old');
+      const go = document.getElementById('go');
+      const status = document.createElement('div');
+      status.id = 'status';
+      status.setAttribute('class', 'note msg');
+      status.textContent = 'Two';
+      box.insertBefore(status, go);
+      const list = box.querySelectorAll('P, .note, #status');
+      document.title = list.length + ':' + list[0].textContent + list[1].textContent;
+      go.addEventListener('click', e => {
+        old.remove();
+        box.appendChild(go);
+        status.classList.remove('note');
+        status.classList.add('active');
+        setTimeout(() => { document.title = status.textContent + go.id; }, 1);
+        document.title = box.querySelector('div.msg.active').textContent + e.currentTarget.id;
+      });
+    </script>"#)?
+    assert doc.title == "2:OneTwo" && doc.nodes[4].id == "status"
+    assert doc.fields[0].node == 8 && doc.labels[0].node == 8
+    let changes = run_task(mut doc, .Event { node: 6, event: .Click }, 10)?
+    assert changes.restyle && changes.remap(2) == 0 && changes.remap(6) == 4
+    assert doc.nodes[2].classes == "msg active"
+    assert doc.fields[0].node == 6 && doc.labels[0].node == 6
+    assert doc.title == "Twogo" && listens(doc, 4, .Click)
+    doc.nodes[3].text = "Now"
+    let _ = run_task(mut doc, .Timer, 11)?
+    assert doc.title == "Nowgo"
+}
+
+test "delegated key and click handlers preserve target, order, cancellation and propagation" {
+    let doc = parse_local(r#"<main id=m><button id=b>Go</button></main><script>
+      const main = document.querySelector('main');
+      const b = document.querySelector('button');
+      b.addEventListener('click', (event) => {
+        document.title = event.type + event.target.id;
+        event.stopPropagation();
+      });
+      b.addEventListener('click', () => { document.title += '!'; });
+      main.addEventListener('click', () => { document.title = 'bubble'; });
+      main.addEventListener('keydown', e => {
+        e.preventDefault();
+        document.title = e.key + e.target.id + e.currentTarget.id + e.defaultPrevented;
+      });
+      main.addEventListener('focus', () => { document.title = 'focus'; });
+    </script>"#)?
+    assert listens(doc, 2, .Keydown) && !listens(doc, 2, .Focus)
+    assert dispatch(mut doc, 2, .Click)? && doc.title == "clickb!"
+    let changes = run_task(mut doc, .Key { node: 2, key: "Enter" }, 0)?
+    assert changes.prevented && doc.title == "Enterbmtrue"
+}
+
+test "form handlers observe staged checks and multi-line values with style changes" {
+    let doc = parse_local(r#"<form><input id=a type=radio name=grp checked>
+      <input id=b type=radio name=grp><textarea id=t style="padding:2px"></textarea></form>
+      <script>
+        const a = document.getElementById('a');
+        const b = document.getElementById('b');
+        const t = document.querySelector('textarea');
+        document.querySelector('form').addEventListener('change', event => {
+          event.target.checked = true;
+          t.value = 'one\ntwo';
+          t.style.color = 'red';
+          t.style.fontSize = '18px';
+          t.style.color = 'blue';
+          document.title = t.style.color + a.checked + b.checked;
+        });
+      </script>"#)?
+    let changes = run_task(mut doc, .Event { node: 3, event: .Change }, 0)?
+    assert changes.restyle && doc.title == "bluefalsetrue"
+    assert !doc.checked(2) && doc.checked(3) && doc.nodes[4].text == "one\ntwo"
+    let styles = compute_page_styles(doc)?
+    assert styles[4].color == 0x0000ffff && styles[4].padding == 2 && styles[4].face.size == 18
+}
+
+test "tree replacement removes nested listeners and rolls back failed tasks" {
+    let doc = parse_local(r#"<div id=d><button>Go</button></div><script>
+        const d = document.querySelector('div');
+        const b = document.querySelector('button');
+        b.addEventListener('click', () => {
+          d.textContent = 'new';
+          d.className = 'changed';
+          d.style.width = 'bad';
+        });
+        d.addEventListener('mouseup', () => { d.textContent = 'done'; });
+    </script>"#)?
+    assert (try dispatch(mut doc, 2, .Click)) is .Err(.UnsupportedCss)
+    assert doc.nodes.len() == 4 && doc.nodes[1].classes.is_empty() && doc.nodes[3].text == "Go"
+    assert listens(doc, 2, .Click)
+    assert dispatch(mut doc, 2, .Mouseup)?
+    assert doc.nodes.len() == 3 && doc.nodes[2].text == "done"
+    assert !listens(doc, 2, .Click)
+}
+
+test "a select with a missing option clears its value during the same callback" {
+    let doc = parse_local(r#"<select required><option value=a>Alpha</option><option value=b>Beta</option></select>
+        <script>
+          const field = document.querySelector('select');
+          field.value = 'b';
+          field.addEventListener('change', e => {
+            e.target.value = 'unknown';
+            document.title = '[' + field.value + ']';
+          });
+        </script>"#)?
+    assert doc.nodes[1].text == "b" && doc.caption(1) == "Beta"
+    assert dispatch(mut doc, 1, .Change)?
+    assert doc.nodes[1].text.is_empty() && doc.caption(1).is_empty()
+    assert doc.invalid_field(0) == 1 && doc.title == "[]"
+}

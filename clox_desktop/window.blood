@@ -1,0 +1,281 @@
+namespace clox_desktop
+
+// SDL3 uses the same 128-byte, eight-byte-aligned event union on both
+// x86-64 targets. The common keyboard and pointer fields start at byte 24.
+@repr(C)
+priv struct NativeEvent {
+    kind: u32 = 0,
+    reserved: u32 = 0,
+    timestamp: u64 = 0,
+    window: u32 = 0,
+    device: u32 = 0,
+    detail: u32 = 0,
+    value: u32 = 0,
+    flags: u32 = 0,
+    pad: u32 = 0,
+    remaining: [u64; 11] = [0u64; 11],
+}
+
+@derive(Copy)
+@repr(C)
+struct AudioSpec {
+    format: u32,
+    channels: i32,
+    freq: i32,
+}
+
+pub extern service Sdl {
+    fn audio_init(flags: u32) -> bool = "SDL_InitSubSystem"
+    fn audio_open(device: u32, mut spec: AudioSpec, callback: u64, data: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn audio_put(stream: u64, @ptr bytes: [u8], len: i32) -> bool = "SDL_PutAudioStreamData"
+    fn audio_flush(stream: u64) -> bool = "SDL_FlushAudioStream"
+    fn audio_resume(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn audio_pause(stream: u64) -> bool = "SDL_PauseAudioStreamDevice"
+    fn audio_queued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn audio_destroy(stream: u64) = "SDL_DestroyAudioStream"
+    fn access_begin() -> bool = "clox_access_begin"
+    fn access_node(parent: u32, role: AccessRole, name: [u8], value: [u8],
+                   focused: bool, selected: bool, enabled: bool, anchor: u32, caret: u32) = "clox_access_node"
+    fn access_end() = "clox_access_end"
+    fn access_pump() -> bool = "clox_access_pump"
+    fn access_stop() = "clox_access_stop"
+    fn access_active(active: bool) = "clox_access_active"
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn hint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint"
+    fn driver() -> u64 = "SDL_GetCurrentVideoDriver"
+    fn base_path() -> u64 = "SDL_GetBasePath"
+    fn quit() = "SDL_Quit"
+    fn error() -> u64 = "SDL_GetError"
+    fn create(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy(window: u64) = "SDL_DestroyWindow"
+    fn size(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn pixel_size(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSizeInPixels"
+    fn primary_display() -> u32 = "SDL_GetPrimaryDisplay"
+    fn content_scale(display: u32) -> f32 = "SDL_GetDisplayContentScale"
+    fn display_scale(window: u64) -> f32 = "SDL_GetWindowDisplayScale"
+    fn input(window: u64) -> bool = "SDL_StartTextInput"
+    fn wait(mut event: NativeEvent) -> bool = "SDL_WaitEvent"
+    fn wait_timeout(mut event: NativeEvent, timeout_ms: i32) -> bool = "SDL_WaitEventTimeout"
+    fn register_events(count: i32) -> u32 = "SDL_RegisterEvents"
+    fn surface(window: u64) -> u64 = "SDL_GetWindowSurface"
+    fn wrap(w: i32, h: i32, format: u32, @ptr pixels: [u8], pitch: i32) -> u64 = "SDL_CreateSurfaceFrom"
+    fn blend(surface: u64, mode: u32) -> bool = "SDL_SetSurfaceBlendMode"
+    fn blit(src: u64, src_rect: u64, dst: u64, dst_rect: u64, mode: i32) -> bool = "SDL_BlitSurfaceScaled"
+    fn release(surface: u64) = "SDL_DestroySurface"
+    fn update(window: u64) -> bool = "SDL_UpdateWindowSurface"
+    fn copy(@ptr mut bytes: [u8], ptr: u64, size: u64) -> u64 = "SDL_memcpy"
+    fn length(ptr: u64, max: u64) -> u64 = "SDL_strnlen"
+    fn clipboard() -> u64 = "SDL_GetClipboardText"
+    fn set_clipboard(value: std.ffi.CStr) -> bool = "SDL_SetClipboardText"
+    fn free(ptr: u64) = "SDL_free"
+}
+
+shareable extern service SdlWake {
+    fn push_event(mut event: NativeEvent) -> bool = "SDL_PushEvent"
+}
+
+pub enum Event {
+    Quit,
+    Poll,
+    Ready(u32),
+    Resize { width: u64, height: u64 },
+    Redraw,
+    Down { x: u64, y: u64 },
+    Up { x: u64, y: u64 },
+    Motion { x: u64, y: u64 },
+    Wheel { delta: i64 },
+    Key { key: u32, ctrl: bool, shift: bool, alt: bool },
+    Text { value: str },
+}
+
+pub linear struct Window {
+    priv handle: u64,
+    ready_event: u32,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub density: f32 = 1.0,
+    priv scale_x: f32 = 1.0,
+    priv scale_y: f32 = 1.0,
+}
+
+// Copy while SDL owns the text. Event strings expire on the next input pump.
+fn sdl_string(ptr: u64) -> str needs { Sdl } {
+    if ptr == 0 { return "" }
+    let length = Sdl.length(ptr, 1048577)
+    if length == 0 || length > 1048576 { return "" }
+    let bytes = Vec.filled(length, 0u8)
+    let _ = Sdl.copy(mut bytes, ptr, length)
+    bytes.into_str() ?? ""
+}
+
+pub fn window_error() -> str needs { Sdl } { sdl_string(Sdl.error()) }
+
+pub fn get_clipboard() -> str needs { Sdl } {
+    let ptr = Sdl.clipboard()
+    defer Sdl.free(ptr)
+    sdl_string(ptr)
+}
+
+pub fn set_clipboard(value: str) -> bool needs { Sdl } {
+    provide { std.mem.Arena } {
+        let .Ok(text) = try std.ffi.CStr.from_str(value) else { return false }
+        Sdl.set_clipboard(text)
+    }
+}
+
+priv fn display_density(scale: f32) -> f32 {
+    if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 }
+}
+
+// Windows and X11 use device pixels for input, Wayland uses surface units.
+// Derive both the CSS viewport and pointer mapping from the measured surface.
+priv fn viewport_axis(pixels: i32, units: i32, density: f32) -> (u64, f32) {
+    let css = (pixels.to_f32() / density).round().clamp(1.0, 4096.0)
+    (css.to_u64(), css / units.to_f32())
+}
+
+priv fn Window.measure(mut window: Window) -> bool needs { Sdl } {
+    let width = 0i32
+    let height = 0i32
+    let px = 0i32
+    let py = 0i32
+    if !Sdl.size(window.handle, mut width, mut height)
+            || !Sdl.pixel_size(window.handle, mut px, mut py)
+            || width <= 0 || height <= 0 || px <= 0 || py <= 0 {
+        return false
+    }
+    window.density = display_density(Sdl.display_scale(window.handle))
+    let (w, sx) = viewport_axis(px, width, window.density)
+    let (h, sy) = viewport_axis(py, height, window.density)
+    window.width = w
+    window.height = h
+    window.scale_x = sx
+    window.scale_y = sy
+    true
+}
+
+pub fn open_window(width: u64, height: u64) -> Option<Window> needs { Sdl } {
+    if width == 0 || width > 4096 || height == 0 || height > 4096 { return .None }
+    if !Sdl.init(0x20) { return .None } // SDL_INIT_VIDEO
+    // X11 can present directly. Leave the Wayland choice to SDL. Version 3.4
+    // needs a texture-backed surface and newer versions can use shared memory.
+    if sdl_string(Sdl.driver()) == "x11" {
+        let _ = Sdl.hint(c"SDL_FRAMEBUFFER_ACCELERATION", c"0")
+    }
+    // SDL's content scale maps CSS sizes to native window coordinates.
+    let content = display_density(Sdl.content_scale(Sdl.primary_display()))
+    let w = (width.to_f32() * content).round().to_i32()
+    let h = (height.to_f32() * content).round().to_i32()
+    // SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+    let handle = Sdl.create(c"Clox", w, h, 0x2020)
+    if handle == 0 {
+        Sdl.quit()
+        return .None
+    }
+    let window = Window { handle, ready_event: Sdl.register_events(1) }
+    if !window.measure() || !Sdl.input(handle) {
+        window.close()
+        return .None
+    }
+    .Some(move window)
+}
+
+pub fn Window.close(move window: Window) needs { Sdl } {
+    let Window { handle, .. } = move window
+    Sdl.destroy(handle)
+    Sdl.quit()
+}
+
+pub fn Window.present(window: Window, pixels: [u8], width: u64, height: u64) -> bool needs { Sdl } {
+    if width == 0 || width > 4096 || height == 0 || height > 4096
+            || pixels.len() != width * height * 4 {
+        return false
+    }
+    // Window surfaces expire on resize. The source surface borrows the
+    // caller's opaque RGBA bytes until the synchronous blit completes.
+    let target = Sdl.surface(window.handle)
+    if target == 0 { return false }
+    let rgba32 = 0x16762004u32 // SDL_PIXELFORMAT_ABGR8888 on little-endian CPUs
+    let source = Sdl.wrap(width.to_i32(), height.to_i32(), rgba32, pixels, (width * 4).to_i32())
+    if source == 0 { return false }
+    defer Sdl.release(source)
+    Sdl.blend(source, 0) && Sdl.blit(source, 0, target, 0, 0) && Sdl.update(window.handle)
+}
+
+priv fn coordinate(bits: u32, scale: f32, extent: u64) -> u64 {
+    let pos = std.f32.from_bits(bits) * scale
+    if !pos.is_finite() || pos < 0.0 { return 0 }
+    pos.clamp(0.0, (extent - 1).to_f32()).to_u64()
+}
+
+// SDL_PushEvent is thread-safe. SDL_UserEvent.code overlaps the device field.
+// Only the wake-up token crosses the queue. The task owns the actual reply.
+fn wake_window(kind: u32, token: u32) needs { SdlWake } {
+    if kind == 0 { return }
+    let event = NativeEvent { kind, device: token }
+    let _ = SdlWake.push_event(mut event)
+}
+
+// Recompute the wait after ignored SDL events so mouse motion or window
+// notifications cannot postpone an absolute deadline.
+pub fn Window.next(mut window: Window, loading: bool, deadline: Option<u64>) -> Event needs { Sdl, std.sys.Clock } {
+    let event = NativeEvent {}
+    let ignored = false
+    loop {
+        let timeout = if pump_accessibility() { 16i32 } else if loading { 100i32 } else { -1i32 }
+        if deadline is .Some(due) {
+            let delay = std.u64.saturating_sub(due, std.sys.Clock.now() / 1_000_000)
+            // Offer a queued input event first, but never drain an unbounded
+            // stream of unrelated window notifications ahead of a due timer.
+            if delay == 0 && ignored { return .Poll }
+            let wait = std.num.min(delay, 2147483647u64).to_i32()
+            if timeout < 0 || wait < timeout { timeout = wait }
+        }
+        if timeout >= 0 {
+            if !Sdl.wait_timeout(mut event, timeout) { return .Poll }
+        } else if !Sdl.wait(mut event) {
+            return .Quit
+        }
+        if event.kind == window.ready_event && event.kind != 0 { return .Ready(event.device) }
+        ignored = true
+        match event.kind {
+            0x100 | 0x210 => return .Quit,
+            0x204 => return .Redraw,
+            0x20e | 0x20f => accessibility_active(event.kind == 0x20e),
+            0x206 | 0x207 | 0x213 | 0x214 => {
+                let w = window.width
+                let h = window.height
+                let density = window.density
+                if !window.measure() { continue }
+                if window.width != w || window.height != h {
+                    return .Resize { width: window.width, height: window.height }
+                }
+                if window.density != density || event.kind == 0x207 { return .Redraw }
+            },
+            0x300 => return .Key {
+                key: event.value, ctrl: (event.flags & 0xc0) != 0,
+                shift: (event.flags & 3) != 0, alt: (event.flags & 0x300) != 0,
+            },
+            0x303 => {
+                let ptr = event.detail.to_u64() | (event.value.to_u64() << 32)
+                return .Text { value: sdl_string(ptr) }
+            },
+            0x400 | 0x401 | 0x402 => {
+                if event.kind != 0x400 && (event.detail & 255) != 1 { continue }
+                let x = coordinate(event.value, window.scale_x, window.width)
+                let y = coordinate(event.flags, window.scale_y, window.height)
+                if event.kind == 0x401 { return .Down { x, y } }
+                if event.kind == 0x402 { return .Up { x, y } }
+                return .Motion { x, y }
+            },
+            0x403 => {
+                let ticks = std.f32.from_bits(event.value)
+                if !ticks.is_finite() { continue }
+                let step = if event.flags == 1 { 48.0f32 } else { -48.0f32 }
+                let delta = (ticks.clamp(-100.0, 100.0) * step).round().to_i64()
+                if delta != 0 { return .Wheel { delta } }
+            },
+            _ => {},
+        }
+    }
+}

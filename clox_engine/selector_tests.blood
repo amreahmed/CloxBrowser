@@ -1,0 +1,65 @@
+namespace clox_engine
+
+test "querySelector matches the first element with CSS tag, class and ID rules" {
+    let doc = parse_local(r#"<p class="Hotter hot">Before</p>
+      <p class="a&#9;Hot b" id="Pass-1">First</p>
+      <p class="Hot" id="Pass-1">Second</p>
+      <script>
+        document.querySelector(' .Hot ').textContent = document.querySelector('P').textContent + '!';
+        document.title = document.querySelector('#Pass-1').textContent;
+      </script>"#)?
+    assert doc.title == "Before!"
+    assert doc.nodes[2].text == "Before" && doc.nodes[4].text == doc.title
+    assert doc.nodes[6].text == "Second"
+}
+
+test "querySelector listeners on anonymous controls survive text insertion" {
+    let html = r#"<p></p><input value="Nadia"><button class="run">Board</button><script>
+      document.querySelector('input').addEventListener('input', () => {
+        document.querySelector('p').textContent = document.querySelector('input').value
+      });
+      document.querySelector('.run').addEventListener('click', () => {
+        document.querySelector('input').value = 'Welcome ' + document.querySelector('p').textContent;
+        document.title = document.querySelector('input').value
+      });
+    </script>"#
+    let doc = parse_local(html)?
+    assert dispatch(mut doc, 2, .Input)?
+    assert doc.nodes[2].text == "Nadia"
+    assert listens(doc, 3, .Input) && listens(doc, 4, .Click)
+    assert dispatch(mut doc, 4, .Click)?
+    assert doc.title == "Welcome Nadia" && doc.nodes[3].text == doc.title
+    let web = read_web(html)?
+    assert web.events is .None
+}
+
+test "querySelector rejects unsupported and missing matches without partial writes" {
+    let doc = parse("<title>Safe</title><p class='Mark' id='A'>Old</p><p id='3'>A</p>")?
+    for selector in ["", ".", "#", ".mark", "#a", "#3", "p.mark", "p, ", "p p", "[href]", "p:hover", "p > *"] {
+        let program = "document.title='Edit';document.querySelector('$selector').textContent='Changed';"
+        assert (try run_script(mut doc, program)) is .Err(.UnsupportedScript)
+        assert doc.title == "Safe" && doc.nodes[2].text == "Old"
+    }
+    run_script(mut doc, "document.title=document.getElementById('3').textContent;")?
+    assert doc.title == "A"
+}
+
+test "querySelector and getElementById charge one shared node budget" {
+    let html = "<p id=a class=b></p>"
+    html.push("<br>".repeat(32766))
+    let doc = parse(html)?
+    let program = "document.title=document.getElementById('a').textContent;".repeat(32)
+    program.push("document.title=document.querySelector('.b').textContent;")
+    assert (try run_script(mut doc, program)) is .Err(.Limit)
+}
+
+test "querySelector bounds class scans across scripts and resets the budget on each tick" {
+    let long_class = "x".repeat(MAX_INPUT_BYTES / 2)
+    let html = "<p class='$long_class'></p><p class='match'>Ready</p>"
+    let read = "document.title=document.querySelector('.match').textContent;"
+    assert (try parse_local("$html<script>$read</script><script>$read</script>")) is .Err(.Limit)
+    let doc = parse_local("$html<script>setInterval(() => { $read }, 20)</script>")?
+    let _ = run_task(mut doc, .Timer, 20)?
+    let _ = run_task(mut doc, .Timer, 40)?
+    assert doc.title == "Ready" && next_deadline(doc) == .Some(60)
+}

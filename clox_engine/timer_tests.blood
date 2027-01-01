@@ -1,0 +1,182 @@
+namespace clox_engine
+
+test "only local documents run timers, in due and registration order, after load" {
+    let source = r#"<title>Start</title><p>Before</p><script>
+      clearTimeout(1);
+      setTimeout(() => {document.title = document.title + 'A'}, 20);
+      setTimeout(() => {document.title = document.title + 'B'}, 20);
+      setTimeout(() => {document.title = document.title + 'C'}, 5);
+      setTimeout(() => {document.querySelector('p').textContent = document.title});
+      document.title = 'Ready';
+    </script>"#
+    assert next_deadline(read_web(source)?) is .None
+    let doc = parse_local(source)?
+    assert doc.title == "Ready" && doc.nodes[2].text == "Before"
+    assert next_deadline(doc) == .Some(0)
+    let first = run_task(mut doc, .Timer, 0)?
+    assert first.nodes.len() == 1 && first.nodes[0] == 1 && doc.nodes[2].text == "Ready"
+    assert next_deadline(doc) == .Some(5)
+    assert !run_task(mut doc, .Timer, 4)?.title
+    for i in 0..3 { assert run_task(mut doc, .Timer, 20)?.title }
+    assert doc.title == "ReadyCAB" && doc.events is .None
+}
+
+test "intervals coalesce missed ticks and share cancellation IDs with timeouts" {
+    let doc = parse_local(r#"<script>
+      let ticks = 0;
+      const interval = setInterval(() => {ticks = ticks + 1; document.title = ticks}, -1);
+      const cancelled = setTimeout(() => {document.title = 'Unexpected'}, 1);
+      clearInterval(cancelled);
+      setTimeout(() => {clearTimeout(interval); document.title = 'Done ' + ticks}, 500);
+    </script>"#)?
+    assert next_deadline(doc) == .Some(16)
+    let _ = run_task(mut doc, .Timer, 420)?
+    assert doc.title == "1" && next_deadline(doc) == .Some(436)
+    let _ = run_task(mut doc, .Timer, 900)?
+    assert doc.title == "2" && next_deadline(doc) == .Some(500)
+    let _ = run_task(mut doc, .Timer, 900)?
+    assert doc.title == "Done 2" && next_deadline(doc) is .None
+}
+
+test "an earlier stop at the same deadline runs before a requeued interval" {
+    let doc = parse_local(r#"<script>
+      let ticks = 0;
+      const pulse = setInterval(() => {ticks = ticks + 1}, 20);
+      setTimeout(() => {clearInterval(pulse); document.title = 'Done ' + ticks}, 40);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 20)?
+    let _ = run_task(mut doc, .Timer, 40)?
+    assert doc.title == "Done 1" && next_deadline(doc) is .None
+}
+
+test "events schedule timers relative to dispatch and preserve separate callback locals" {
+    let doc = parse_local(r#"<button>Start</button><script>
+      let handle = 0;
+      let count = 0;
+      document.querySelector('button').addEventListener('click', () => {
+        const delay = 12;
+        clearTimeout(handle);
+        handle = setTimeout(() => {
+          const delay = 3;
+          document.title = 'Count ' + count;
+          setTimeout(() => {document.title = 'Later'}, delay);
+        }, delay + 2);
+        count = count + 1;
+        document.title = 'Wait ' + delay;
+      });
+    </script>"#)?
+    let click = ScriptTask.Event { node: 1, event: .Click }
+    let _ = run_task(mut doc, click, 900)?
+    assert doc.title == "Wait 12" && next_deadline(doc) == .Some(914)
+    let _ = run_task(mut doc, click, 910)?
+    assert next_deadline(doc) == .Some(924)
+    let _ = run_task(mut doc, .Timer, 924)?
+    assert doc.title == "Count 2" && next_deadline(doc) == .Some(927)
+    let _ = run_task(mut doc, .Timer, 927)?
+    assert doc.title == "Later" && next_deadline(doc) is .None
+    assert listens(doc, 1, .Click)
+}
+
+test "a failed timer rolls back state, queued edits and cancellation, then retires" {
+    let doc = parse_local(r#"<title>Safe</title><script>
+      let count = 1;
+      const next = setTimeout(() => {document.title = count}, 30);
+      setInterval(() => {
+        count = 2;
+        document.title = 'Bad';
+        clearTimeout(next);
+        setTimeout(() => {document.title = 'Bad'}, 1);
+        const failure = missing;
+      }, 20);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 20)) is .Err(.UnsupportedScript)
+    assert doc.title == "Safe" && next_deadline(doc) == .Some(30)
+    let _ = run_task(mut doc, .Timer, 30)?
+    assert doc.title == "1" && doc.events is .None
+}
+
+test "timers share their caller's locals across ticks and nested callbacks without modifying globals" {
+    let doc = parse_local(r#"<button>Start</button><script>
+      const name = 'global';
+      document.querySelector('button').addEventListener('click', () => {
+        let name = 'local';
+        const every = setInterval(() => {name = name + '!'; document.title = name}, 20);
+        setTimeout(() => {
+          clearInterval(every);
+          const suffix = ' done';
+          setTimeout(() => {document.title = name + suffix}, 1);
+        }, 50);
+        name = 'Boarding';
+      });
+      setTimeout(() => {document.title = name}, 60);
+    </script>"#)?
+    assert !dispatch(mut doc, 1, .Click)?
+    for time in [20u64, 40u64, 50u64, 51u64] { let _ = run_task(mut doc, .Timer, time)? }
+    assert doc.title == "Boarding!! done" && next_deadline(doc) == .Some(60)
+    let .Some(state) = doc.events else { assert false; return }
+    assert state.get().scopes.is_empty()
+    let _ = run_task(mut doc, .Timer, 60)?
+    assert doc.title == "global" && next_deadline(doc) is .None
+}
+
+test "sibling closures see rolled back local writes and separate invocations keep separate values" {
+    let doc = parse_local(r#"<button>Start</button><script>
+      let n = 0;
+      document.querySelector('button').addEventListener('click', () => {
+        n = n + 1;
+        let copy = n;
+        const label = 'Trip ';
+        setTimeout(() => {copy = 99; label = 'wrong'}, 1);
+        setTimeout(() => {document.title = document.title + label + copy}, 2);
+      });
+    </script>"#)?
+    for i in 0..2 { assert !dispatch(mut doc, 1, .Click)? }
+    for i in 0..2 { assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript) }
+    for i in 0..2 { let _ = run_task(mut doc, .Timer, 2)? }
+    assert doc.title == "Trip 1Trip 2" && next_deadline(doc) is .None
+}
+
+test "repeated captures are bounded and cancellation releases their storage" {
+    let value = "x".repeat(140000)
+    let doc = parse_local("<p>$value</p><button>Run</button><button id=clear>Clear</button>
+    <script>
+      let timer = 0;
+      document.querySelector('button').addEventListener('click', () => {
+        const text = document.querySelector('p').textContent;
+        timer = setTimeout(() => {document.title = text}, 20);
+      });
+      document.querySelector('#clear').addEventListener('click', () => {clearTimeout(timer)});
+    </script>")?
+    assert !dispatch(mut doc, 3, .Click)?
+    assert (try dispatch(mut doc, 3, .Click)) is .Err(.Limit)
+    assert !dispatch(mut doc, 5, .Click)? && next_deadline(doc) is .None
+    assert !dispatch(mut doc, 3, .Click)?
+    let _ = run_task(mut doc, .Timer, 20)?
+    assert doc.title == value
+}
+
+test "timer syntax, nesting, delay, retained source and queue size are bounded" {
+    for bad in [
+        "setTimeout('code', 1)", "setTimeout(x => {}, 1)", "setInterval(() => 1, 1)",
+        "setInterval(() => { alert(1) }, 100)", "setTimeout(() => {}, 'late')",
+        "clearTimeout()", "clearInterval('id')", "let setTimeout=0",
+    ] {
+        assert (try parse_local("<script>$bad</script>")) is .Err(.UnsupportedScript)
+    }
+    let deep = "setTimeout(() => {".repeat(5)
+    deep.push("}, 1)".repeat(5))
+    let over = "setTimeout(() => {}, 0);".repeat(65)
+    for bad in [deep, over, "setTimeout(() => {}, 2147483648)"] {
+        assert (try parse_local("<script>$bad</script>")) is .Err(.Limit)
+    }
+    let padding = " ".repeat(9000)
+    let doc = parse_local("<button id=b>Save</button><script>
+        document.getElementById('b').addEventListener('click', () => {
+          setTimeout(() => { /*$padding*/ }, 100);
+        });
+    </script>")?
+    for i in 0..7 { assert !dispatch(mut doc, 1, .Click)? }
+    assert (try dispatch(mut doc, 1, .Click)) is .Err(.Limit)
+    for i in 0..7 { let _ = run_task(mut doc, .Timer, 100)? }
+    assert next_deadline(doc) is .None
+}

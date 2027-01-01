@@ -1,0 +1,82 @@
+namespace clox_render
+
+test "same-height wrapped updates preserve the following control and all visible rows" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse_local("<p style='width:140px'>A long message about the boat. 12</p><input value='ok'>")?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_editable(doc, styles, fonts, 320, 300, 0, 0, 0)?
+        doc.nodes[2].text = "A long message about the boat. 13"
+        assert clox_engine.refresh_text(mut page, doc, styles, fonts, 1)
+        assert page.dirty_bottom - page.dirty_top > fonts.line_height(styles[1].face)
+        let fresh = clox_engine.layout_editable(doc, styles, fonts, 320, 300, 0, 0, 0)?
+        assert fresh.items == page.items && fresh.controls == page.controls
+        page.scroll_to(doc, styles, fonts, 12, page.dirty_top + 4, 0, 0)?
+        assert !clox_engine.refresh_text(mut page, doc, styles, fonts, 1)
+    }
+}
+
+test "incremental page text matches fresh shaping, field ranges and scrolling" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse_local(r#"<body style="margin:3px">
+            <main style="width:320px;padding:4px">
+                <input><p id="status" style="margin:0">Ready</p>
+                <div dir="rtl" id="count" style="padding:5px;background:#def">سلام</div>
+                <input value="Ferry"><a href="next">Continue</a>
+            </main></body>"#)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_editable(doc, styles, fonts, 400, 220, 0, 0, 0)?
+        let status = clox_engine.element_by_id(doc, "status") ?? 0
+        let count = clox_engine.element_by_id(doc, "count") ?? 0
+        let field = page.controls[1].node
+        for text in ["17   passengers aboard", "office", "سلمى 22", "A"] {
+            for node in [status, count] {
+                doc.nodes[node + 1].text = text.clone()
+                assert clox_engine.refresh_text(mut page, doc, styles, fonts, node)
+            }
+            doc.nodes[field].text = text.clone()
+            clox_engine.refresh_input(mut page, doc, styles, fonts, field, 0)
+            let fresh = clox_engine.layout_editable(doc, styles, fonts, 400, 220, 0, 0, 0)?
+            assert page.content_height == fresh.content_height && page.items == fresh.items
+            assert page.controls == fresh.controls && page.links == fresh.links
+        }
+        let top = page.controls[0].y + page.controls[0].height + 8
+        page.scroll_to(doc, styles, fonts, 24, top, 0, 0)?
+        doc.nodes[status + 1].text = "On time"
+        assert clox_engine.refresh_text(mut page, doc, styles, fonts, status)
+        let clipped = clox_engine.layout_editable(doc, styles, fonts, 400, 24, top, 0, 0)?
+        assert page.items == clipped.items && page.controls == clipped.controls
+    }
+}
+
+test "incremental page text requests reflow without changing ambiguous or resized blocks" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse_local(r#"<p id="status">OK</p>
+            <button id="button">Start</button><a href="next" id="link">Go</a>
+            <div id="fixed" style="height:24px">A</div>
+            <div id="multi">A<br>B</div><div style="height:600px"></div>
+            <div id="hidden">Off screen</div>"#)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_editable(doc, styles, fonts, 120, 340, 0, 0, 0)?
+        let before = clox_engine.layout_editable(doc, styles, fonts, 120, 340, 0, 0, 0)?
+        for id in ["button", "link", "fixed", "multi", "hidden"] {
+            let node = clox_engine.element_by_id(doc, id) ?? 0
+            assert !clox_engine.refresh_text(mut page, doc, styles, fonts, node)
+        }
+        let status = clox_engine.element_by_id(doc, "status") ?? 0
+        for text in ["", "    ", "Now boarding at the gate across the road"] {
+            doc.nodes[status + 1].text = text.clone()
+            assert !clox_engine.refresh_text(mut page, doc, styles, fonts, status)
+        }
+        assert page.content_height == before.content_height && page.items == before.items
+        assert page.controls == before.controls && page.links == before.links
+        let wrapped = clox_engine.layout_editable(doc, styles, fonts, 120, 340, 0, 0, 0)?
+        doc.nodes[status + 1].text = "OK"
+        assert !clox_engine.refresh_text(mut wrapped, doc, styles, fonts, status)
+    }
+}

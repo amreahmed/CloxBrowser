@@ -1,0 +1,265 @@
+namespace clox_engine
+
+priv fn active_document(source: str) -> Document fails { RenderError } {
+    finish_web(prepare_web(source)?, [], WebStorage {})?
+}
+
+test "active web resources follow markup order and preserve script boundaries" {
+    let page = prepare_web(r#"<!doctype html><html><head>
+        <title> Test &amp; script </title><link rel=icon href="data:abc">
+        <link rel=Stylesheet href="theme.css?v=1&amp;t=2">
+        <style>h1 { color: blue; border: none }</style>
+        <script>let count = 1; // inline </script>
+        <script type="text/javascript" src="/increment.js">ignored</script>
+        <script type="application/json">{"a":1}</script>
+        </head><body id="page"><h1 id="output" style="padding:2px">Before</h1>
+        <script>document.getElementById("output").textContent = "Count " + count;</script>
+        <p>One &amp; two &mdash; <b>three</b>.</p></body></html>"#)?
+    assert page.resources.len() == 2
+    assert !page.resources[0].script && page.resources[0].href == "theme.css?v=1&t=2"
+    assert page.resources[1].script && page.resources[1].href == "/increment.js"
+    let doc = finish_web(move page, ["h1 {color: red}", "count = count + 1;"], WebStorage {})?
+    assert doc.title == "Test & script" && doc.nodes[1].id == "page"
+    assert doc.nodes[3].text == "Count 2" && doc.nodes[5].text == "One & two — three."
+    assert doc.css == "h1 {color: red}\nh1 { color: blue; border: none }"
+    let styles = web_styles(doc)?
+    assert styles[2].color == 0x0000ffff && styles[2].padding == 2
+}
+
+test "active web discovery suppresses embedded markup and unsupported resource policies" {
+    let page = prepare_web(r#"
+        <!-- <script src="comment"></script> -->
+        <template><script src="template"></script></template>
+        <iframe><script src="/iframe"></script></iframe>
+        <textarea><link rel="stylesheet" href="/field"></textarea>
+        <script src="javascript&colon;forbidden"></script>
+        <script integrity="hash" src="/requires-integrity"></script>
+        <script type="module" src="/module"></script>
+        <link media="print" rel="stylesheet" href="/print.css">
+        <a href="file:///tmp/">Blocked</a><a href="/next">Next</a>
+        <script src="unterminated">"#)?
+    assert page.resources.is_empty()
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert doc.nodes[2].text.contains("/field")
+    assert doc.nodes[3].href.is_empty() && doc.nodes[5].href == "/next"
+    for source in [
+        "<script src='/early'></script><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'\">",
+        "<meta HTTP-EQUIV='content-security&#45;policy'><script src='/late'></script>",
+        "<base href='/change'><link rel='stylesheet' href='a.css'>",
+    ] {
+        assert (try prepare_web(source)) is .Err(.UnsupportedHtml)
+    }
+}
+
+test "active web budgets cap discovery and require matching response slots" {
+    let page = prepare_web("<script src='/s.js'></script>".repeat(16))?
+    assert page.resources.len() == 8
+    assert (try finish_web(move page, [], WebStorage {})) is .Err(.InvalidHtml)
+    assert (try prepare_web("x".repeat(MAX_WEB_BYTES + 1))) is .Err(.Limit)
+    let doc = finish_web(prepare_web("<p>Static</p><script src='/large'></script>")?,
+        [" ".repeat(MAX_WEB_SCRIPT_BYTES + 1)], WebStorage {})?
+    assert doc.nodes[3].text == "Static"
+    let bad = active_document("<script>document.title='wrong'; throw 'bad';</script><title>OK</title>")?
+    assert bad.title == "OK"
+}
+
+test "web scripts run up to the shared 64 KiB boundary and roll back the whole set beyond it" {
+    let first = "document.title = 'Loaded';"
+    let source = "<title>Before</title><script>$first</script><script src='main.js'></script>"
+    let last = "document.title += ' twice';"
+    let padding = " ".repeat(MAX_WEB_SCRIPT_BYTES - first.len() - last.len())
+    let exact = finish_web(prepare_web(source)?, ["$padding$last"], WebStorage {})?
+    assert exact.title == "Loaded twice"
+    let overflow = finish_web(prepare_web(source)?, ["$padding $last"], WebStorage {})?
+    assert overflow.title == "Before"
+}
+
+test "CSP filters resource discovery, inline styles and hidden attributes before scripts run" {
+    let policy = clox_core.WebPolicy {
+        inline_scripts: false, inline_styles: false, styles: false, images: false, data_images: false,
+    }
+    let page = prepare_web(r#"<title>Before</title><style>p { color:red }</style>
+        <link rel=stylesheet href="/sheet"><script>document.title = 'Inline';</script>
+        <p style="display:none" id="status">Visible</p><script src="/script"></script>
+        <img src="/picture"><video src="/video"></video><form><button>Go</button></form>"#, policy)?
+    assert page.resources.len() == 2 && page.resources[0].href == "/script" && page.resources[1].href == "/video"
+    let doc = finish_web(move page, ["document.title = document.title + ' external';", ""], WebStorage {})?
+    assert doc.title == "Before external" && doc.css.is_empty() && doc.web_forms.is_empty()
+    let status = element_by_id(doc, "status") ?? 0
+    assert status != 0 && doc.nodes[status].inline_style.is_empty()
+    assert !Resource { href: "/", script: true, media: true }.permitted(policy)
+    assert !Resource { href: "/", script: false, media: true, image: true }.permitted(policy)
+    assert !Resource { href: "/", script: false }.permitted(policy)
+}
+
+test "CSP blocks dynamic evaluation, worker creation and script-written inline styles" {
+    let policy = clox_core.WebPolicy { eval_strings: false, data_workers: false, inline_styles: false }
+    for script in [
+        "let value = eval('42');", "let worker = new Worker('data:text/javascript,');",
+        "document.getElementById('p').setAttribute('style', 'color:red');",
+    ] {
+        let source = "<title>Before</title><p id='p'>OK</p><script>$script document.title = 'Ran';</script>"
+        let active = active_document(source)?
+        assert active.title == "Ran"
+        let doc = finish_web(prepare_web(source, policy)?, [], WebStorage {})?
+        assert doc.title == "Before" && next_deadline(doc) is .None
+    }
+}
+
+test "active web posts only named successful controls in order with UTF-8 form encoding" {
+    let doc = active_document(r#"<form id="f" method="post" action="/send?a=1&amp;b=2">
+        <input type="hidden" name="token" value="abc+2">
+        <input name="name" value="Mira &amp; علي" required><input value="unused">
+        <input name="pick" value="one" type="radio"><input name="pick" value="two" type="radio" checked>
+        <input type="checkbox" name="box" checked><input type="checkbox" name="off">
+        <input type="hidden" name="key" value="~?*"><input name="skip" disabled>
+        <textarea name="memo">first&#10;next&#13;line</textarea>
+        <select name="boat"><option>Hi<option selected value="8:30">Morning</select>
+        <button id="send" name="ok" value="true">Send</button>
+        <button name="later" value="false">Later</button></form><form><input name="other"></form>"#)?
+    let form = element_by_id(doc, "f") ?? 0
+    let button = element_by_id(doc, "send") ?? 0
+    assert form != 0 && button != 0
+    let post = submission(doc, form, button)?
+    assert post.post && post.action == "/send?a=1&b=2"
+    assert post.data == "token=abc%2B2&name=Mira+%26+%D8%B9%D9%84%D9%8A&pick=two&box=on&key=%7E%3F*&memo=first%0D%0Anext%0D%0Aline&boat=8%3A30&ok=true"
+    assert submission(doc, form, 0)?.data == post.data
+    assert (try submission(doc, form, doc.nodes.len() - 1)) is .Err(.InvalidHtml)
+}
+
+test "active web forms remap on script insertions and preserve cancellation and validation" {
+    let doc = active_document(r#"<p id="status"></p>
+        <form action="/search" id="form"><input id="q" name="q" required type="search">
+        <input id="go" type="submit" name="go" value="Go"></form>
+        <script>document.getElementById("status").textContent="Ready";
+        document.getElementById("form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            document.getElementById("status").remove();
+        });</script>"#)?
+    let form = element_by_id(doc, "form") ?? 0
+    assert form == 4 && (try submission(doc, form, 0)) is .Err(.InvalidHtml)
+    let q = element_by_id(doc, "q") ?? 0
+    assert q != 0
+    doc.nodes[q].text = "x=y"
+    let start = submission(doc, form, q)?
+    assert !start.post && start.action == "/search" && start.data == "q=x%3Dy&go=Go"
+    let changes = run_task(mut doc, .Event { node: form, event: .Submit }, 0)?
+    assert changes.prevented && changes.remap(form) == 2
+    assert submission(doc, 2, 0)?.action == "/search"
+}
+
+test "active web forms refuse unhandled targets and scripted cancellation failures" {
+    for attrs in [
+        "action='file:///etc/'", "action='javascript&colon;bad'", "enctype='multipart/form-data'",
+        "method='dialog'", "target='_blank'", "onsubmit='return false'",
+    ] {
+        let doc = active_document("<form $attrs><button>Send</button></form>")?
+        assert (try submission(doc, 2, 3)) is .Err(.UnsupportedHtml)
+    }
+    let doc = active_document("<form><button>Send</button></form><script>throw 'bad'</script>")?
+    assert (try submission(doc, 2, 3)) is .Err(.UnsupportedHtml)
+    assert (try prepare_web("<form><input type=password></form>")) is .Err(.UnsupportedHtml)
+    assert (try prepare_web("<form><button formaction='/else'>Go</button></form>")) is .Err(.UnsupportedHtml)
+}
+
+test "missing scripts disable form navigation while missing styles leave it available" {
+    let form = "<form><button>Send</button></form>"
+    let page = prepare_web("$form<script src='/cancel.js'></script>")?
+    let doc = finish_web(move page, [""], WebStorage {})?
+    assert (try submission(doc, 2, 3)) is .Err(.UnsupportedHtml)
+    for tag in ["<script type=module src='submit.js'></script>", "<script integrity='hash' src='check.js'></script>"] {
+        let incomplete = active_document("$form$tag")?
+        assert (try submission(incomplete, 2, 3)) is .Err(.UnsupportedHtml)
+    }
+    let styled = prepare_web("$form<link rel=stylesheet href='page.css'>")?
+    let plain = finish_web(move styled, [""], WebStorage {})?
+    assert (try submission(plain, 2, 3)) is .Ok(_)
+}
+
+test "oversized inline scripts allow only the typed query via Enter or the first submit button" {
+    let pad = " ".repeat(MAX_INPUT_BYTES)
+    let source = r#"<title>Search</title><script>document.title='Wrong';</script>
+        <form method=get action="/search"><input type=hidden name=q value="wrong">
+        <input type=search name=q><input type=submit name=go value=Search>
+        <button name=other>Surprise</button><input type=hidden name=extra value=bad></form>"#
+    let doc = active_document("$source<script>$pad</script><script>document.title='Wrong';</script>")?
+    assert doc.title == "Search" && doc.web_forms[0].hidden.is_empty()
+    let q = doc.fields[0].node
+    assert doc.invalid_field(2) == q
+    assert (try submission(doc, 2, q)) is .Err(.InvalidHtml)
+    doc.nodes[q].text = "A & علي"
+    let get = submission(doc, 2, q)?
+    assert !get.post && !get.password && get.action == "/search"
+    assert get.data == "q=A+%26+%D8%B9%D9%84%D9%8A"
+    assert submission(doc, 2, doc.fields[1].node)?.data == get.data
+    assert (try submission(doc, 2, doc.fields[2].node)) is .Err(.UnsupportedHtml)
+    assert (try submission(doc, 2, 0)) is .Err(.UnsupportedHtml)
+}
+
+test "query-only navigation requires simple markup and solely oversized inline scripts" {
+    let half = " ".repeat(MAX_WEB_SCRIPT_BYTES / 2)
+    let scripts = "<script>$half</script><script>$half </script>"
+    let search = "<form action='/search'><input name=q></form>"
+    let good = active_document("$search$scripts")?
+    good.nodes[3].text = "words"
+    assert submission(good, 2, 3)?.data == "q=words"
+    for form in [
+        "<form action='/search' method=post><input name=q></form>",
+        "<form action='//other.example/search'><input name=q></form>",
+        "<form action='/search' onsubmit='return false'><input name=q></form>",
+        "<form action='/search'><input name=q onkeydown='return false'></form>",
+        "<form action='/search'><input name=q value=filled></form>",
+        "<form action='/search'><input name=q type=email></form>",
+        "<form action='/search'><input name=q><input name=other></form>",
+        "<form action='/search'><input name=q><button onclick='stop()'>Go</button></form>",
+        "$search<form></form>", "$search<script type=module>run()</script>",
+    ] {
+        let doc = active_document("$form$scripts")?
+        doc.nodes[3].text = "typed"
+        assert (try submission(doc, 2, 3)) is .Err(.UnsupportedHtml)
+    }
+    for external in ["", "document.title = 'Test';"] {
+        let page = prepare_web("$search$scripts<script src='other.js'></script>")?
+        let doc = finish_web(move page, [external.clone()], WebStorage {})?
+        doc.nodes[3].text = "typed"
+        assert (try submission(doc, 2, 3)) is .Err(.UnsupportedHtml)
+    }
+    let failed = active_document("$search<script>throw 'bad'</script>")?
+    failed.nodes[3].text = "typed"
+    assert (try submission(failed, 2, 3)) is .Err(.UnsupportedHtml)
+}
+
+test "password fields require POST and protect typed keys and values from scripts" {
+    for source in [
+        "<input type=password>",
+        "<form method=get><input type=password></form>",
+        "<form method=post action='HTTP://example.org/'><input type=password></form>",
+    ] {
+        assert (try prepare_web(source)) is .Err(.UnsupportedHtml)
+    }
+    assert !prepare_web("<input>")?.has_password()
+    let page = prepare_web(r#"<form method=post action='/session'>
+        <input type=PASSWORD name=p required></form>
+        <script>const form = document.querySelector("form");
+        form.addEventListener("keydown", e => { document.title = e.key + ":" + e.target.value; });
+        </script>"#)?
+    assert page.has_password()
+    let doc = finish_web(move page, [], WebStorage {})?
+    let field = doc.fields[0].node
+    assert doc.control_kind(field) == .Password && doc.invalid_field(2) == field
+    doc.nodes[field].text = "aé +"
+    assert doc.caption(field).is_empty()
+    let _ = run_task(mut doc, .Key { node: field, key: "a" }, 0)?
+    assert doc.title == "Unidentified:"
+    let post = submission(doc, 2, field)?
+    assert post.post && post.password && post.data == "p=a%C3%A9+%2B"
+}
+
+test "password fields moved by scripts cannot join GET submissions" {
+    let doc = active_document(r#"<form method=post><input type=password name=p></form><form id=f></form>
+        <script>document.getElementById('f').appendChild(document.querySelector('input'));</script>"#)?
+    let field = doc.fields[0].node
+    let form = element_by_id(doc, "f") ?? 0
+    assert doc.form_owner(field) == form && form != 0
+    assert (try submission(doc, form, field)) is .Err(.UnsupportedHtml)
+}

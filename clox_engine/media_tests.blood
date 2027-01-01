@@ -1,0 +1,51 @@
+namespace clox_engine
+
+priv const STRIP: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAD0lEQVR4nGP4z8DwHwgbABB5A359Y87XAAAAAElFTkSuQmCC"
+
+test "linked image preserves intrinsic aspect ratio and blends clipped RGBA at device scale" {
+    let doc = parse_local("<a href='test.html'><img width='4' src='${STRIP}' alt='Strip'></a>")?
+    assert doc.media.len() == 1 && doc.media[0].width == 2 && doc.media[0].height == 1
+    let styles = compute_styles(doc)?
+    let layout = layout(doc, styles, 12, 12)?
+    assert layout.items.len() == 1
+    assert layout.links.len() == 1 && layout.links[0].node == 1
+    assert layout.items[0] is .Image { width: 4, height: 2, link: 1, .. }
+    let canvas = Canvas.scaled(12, 12, 2.0)?
+    let fonts = Fonts.new()
+    canvas.page(layout.items, mut fonts, 1, 1, Selection {}, doc.media)?
+    assert canvas.pixels[1] == 255
+    assert canvas.pixels[193] == 0 && canvas.pixels[192] == 255
+    assert canvas.pixels[208] == 127 && canvas.pixels[209] == 255
+    assert canvas.pixels[385] == 255
+}
+
+test "deferred media never displaces scripts and retains its target through DOM insertion" {
+    let page = prepare_web("<body><p id='state'></p><img src='/picture.png' alt='Strip'><script src='/update.js'></script>")?
+    assert page.resources.len() == 2 && page.resources[0].script && page.resources[1].media
+    let doc = finish_web(move page, ["document.getElementById('state').textContent = 'Ready';", STRIP], WebStorage {})?
+    assert doc.media.len() == 1 && doc.nodes[doc.media[0].node].tag == "img"
+    assert doc.nodes[3].text == "Ready"
+}
+
+test "invalid media retains alt text and bounded PCM can be activated by keyboard" {
+    let doc = parse_local(r#"<img src="data:image/png;base64,AAAA" alt="Missing picture">
+        <audio controls src="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAAAAAQID"></audio>"#)?
+    assert doc.nodes[2].text == "Missing picture"
+    assert doc.media.len() == 1 && doc.media[0].rate == 8000
+    assert doc.media[0].bytes.len() == 4 && doc.media[0].bits == 8
+    let page = layout(doc, compute_styles(doc)?, 320, 120)?
+    assert page.controls.len() == 1 && page.controls[0].node == doc.media[0].node
+    assert doc.control_kind(page.controls[0].node) == .Button
+    assert !doc.media[0].valid("video")
+    assert decode_media("data:audio/wav;base64,UklGRg==", "audio", 1, 4096) is .None
+    assert decode_media(STRIP, "img", 1, 4) is .None
+}
+
+test "audio controls get a visible button and an audio element without controls takes no space" {
+    let doc = parse_local("<audio style='height:50px'></audio><audio controls></audio>")?
+    let styles = compute_page_styles(doc)?
+    let page = layout(doc, styles, 320, 120)?
+    assert page.controls.len() == 1 && page.controls[0].node == 2
+    assert page.controls[0].y == styles[2].margin_top && styles[2].padding == 8
+    assert styles[2].background != 0 && styles[2].background != styles[2].color
+}

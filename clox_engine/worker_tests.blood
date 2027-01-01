@@ -1,0 +1,129 @@
+namespace clox_engine
+
+test "worker accepts a base64 script and rejects malformed base64 and non-UTF8" {
+    let doc = parse_local(r#"<script>
+        const w = new Worker("data:application/javascript;base64,cG9zdE1lc3NhZ2UoNDIp");
+        w.onmessage = e => document.title = e.data;
+    </script>"#)?
+    for i in 0..2 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "42"
+    for data in ["invalid!", "/w=="] {
+        let source = "<script>let w = new Worker('data:text/javascript;base64,$data');</script>"
+        assert (try parse_local(source)) is .Err(.UnsupportedScript)
+    }
+}
+
+test "worker retains private bindings and delivers replies asynchronously in order" {
+    let doc = parse_local(r#"<script>
+        let total = 40;
+        const worker = new Worker("data:text/javascript,let total=0; self.onmessage=e=>{total+=e.data;postMessage(total)}");
+        worker.onmessage = (event) => { document.title += event.data + ' '; };
+        worker.postMessage(2);
+        worker.postMessage(3);
+        document.title = total + ' ';
+    </script>"#)?
+    assert doc.title == "40 "
+    for i in 0..3 {
+        let _ = run_task(mut doc, .Timer, 0)?
+        assert doc.title == "40 "
+    }
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == "40 2 "
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == "40 2 5 "
+    assert next_deadline(doc) is .None
+}
+
+test "worker termination drops queued replies and never evaluates message text" {
+    let doc = parse_local(r#"<script>
+        const w = new Worker("data:text/javascript,onmessage%3De%3D%3Eself.postMessage(e.data)");
+        w.onmessage = e => { document.title = e.data; w.terminate(); };
+        w.postMessage("document.title = 'no'");
+        w.postMessage('late');
+    </script>"#)?
+    for i in 0..4 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "document.title = 'no'"
+    assert next_deadline(doc) is .None
+}
+
+test "web worker snapshots array and object graphs on send and on reply" {
+    let page = prepare_web(r#"<p id=out>Pending</p><button id=send>Send</button><script>
+        const out = document.getElementById('out');
+        const w = new Worker("data:text/javascript,onmessage=e=>{let x=e.data; x.items[0]++; postMessage(x); x.items[0]=88;}");
+        const items = [41, 3];
+        const request = {items: items, alias: items};
+        request.self = request;
+        w.onmessage = e => {
+            const reply = e.data;
+            if (reply.self === reply && reply.alias === reply.items && reply.items !== items) {
+                out.textContent = reply.items[0] + '/' + reply.items.length + '/' + items[0];
+            }
+        };
+        document.getElementById('send').addEventListener('click', () => {
+            w.postMessage(request);
+            items[0] = 10;
+        });
+    </script>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert next_deadline(doc) == .Some(0)
+    let _ = run_task(mut doc, .Timer, 1)?
+    let button = element_by_id(doc, "send") ?? 0
+    for expected in ["42/2/10", "11/2/10"] {
+        let _ = run_task(mut doc, .Event { node: button, event: .Click }, 12)?
+        let _ = run_task(mut doc, .Timer, 12)?
+        let _ = run_task(mut doc, .Timer, 12)?
+        assert doc.nodes[3].text == expected
+        assert next_deadline(doc) is .None
+    }
+}
+
+test "worker message budgets include nested payloads and reject realm handles" {
+    let worker = "const w = new Worker('data:text/javascript,');"
+    for item in ["w", "document.body", "function(){}"] {
+        let source = "<body><script>$worker w.postMessage({nodes:[$item]});</script></body>"
+        assert (try parse_local(source)) is .Err(.UnsupportedScript)
+    }
+    let text = "x".repeat(9000)
+    let source = "<script>$worker let t='$text'; w.postMessage([t,t]);</script>"
+    assert (try parse_local(source)) is .Err(.Limit)
+    let repeated = "w.postMessage({value:t});".repeat(8)
+    assert (try parse_local("<script>$worker let t='$text'; $repeated</script>")) is .Err(.Limit)
+}
+
+test "worker clone errors are catchable and leave later messages deliverable" {
+    let doc = parse_local(r#"<body><script>
+        const w = new Worker("data:text/javascript,onmessage=function(event){postMessage(event.data+1);}");
+        w.onmessage = function(e) { document.title += e.data; };
+        try { w.postMessage([document.body]); }
+        catch (e) { if (e instanceof DOMException) document.title = e.name; }
+        w.postMessage(41);
+    </script></body>"#)?
+    assert doc.title == "DataCloneError"
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "DataCloneError42" && next_deadline(doc) is .None
+}
+
+test "failed worker startup retires just that worker's queued and future requests" {
+    let doc = parse_local(r#"<script>
+        const broken = new Worker("data:text/javascript,document.title='unavailable'");
+        broken.postMessage(1);
+        const good = new Worker("data:text/javascript,postMessage('ready')");
+        good.onmessage = () => { document.title = 'ready'; broken.postMessage(2); };
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 0)) is .Err(.UnsupportedScript)
+    for i in 0..2 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "ready" && next_deadline(doc) is .None
+}
+
+test "worker isolates DOM storage timers and nested workers from its global scope" {
+    for source in [
+        "document.title='no'", "onmessage=e=>{localStorage.clear()}", "setTimeout(()=>{},0)",
+        "let nested=new Worker('data:text/javascript,')", "eval('document.title')",
+    ] {
+        let doc = parse_local("<script>let w = new Worker(\"data:text/javascript,$source\");</script>")?
+        assert (try run_task(mut doc, .Timer, 0)) is .Err(.UnsupportedScript)
+        assert doc.title.is_empty() && next_deadline(doc) is .None
+    }
+    assert (try parse_local("<script>const w = new Worker('https://example.org/a.js');</script>")) is .Err(.UnsupportedScript)
+    assert (try parse_local("<script>for (let n=0; n<5; n++) { const w = new Worker('data:text/javascript,'); }</script>")) is .Err(.Limit)
+}

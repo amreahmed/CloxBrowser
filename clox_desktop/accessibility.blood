@@ -1,0 +1,227 @@
+namespace clox_desktop
+
+// The native adapters translate these roles and UTF-8 offsets to OS units.
+@repr(u32)
+@derive(Copy, Eq)
+pub enum AccessRole {
+    Application, Frame, TabList, Tab, Toolbar, Button, Entry, Document, Link, Heading, Text, Status,
+    Checkbox, Radio, Select, Textarea, Password,
+}
+
+struct Accessible {
+    parent: u32,
+    role: AccessRole,
+    name: str,
+    value: str = "",
+    focused: bool = false,
+    selected: bool = false,
+    checked: bool = false,
+    enabled: bool = true,
+    anchor: u64 = 0,
+    caret: u64 = 0,
+}
+
+// Preorder lets a nested link or heading collect all its text in one pass.
+priv fn descendant_text(doc: clox_engine.Document, index: u64) -> str {
+    let text = ""
+    for child in index + 1..doc.nodes.len() {
+        let node = doc.nodes[child]
+        if node.parent < index { break }
+        if node.tag != "#text" { continue }
+        let words = node.text.trim_view()
+        if words.is_empty() { continue }
+        if !text.is_empty() { text.push(" ") }
+        text.push(words)
+    }
+    text
+}
+
+// Resolve references against the current DOM, including script edits.
+priv fn names(doc: clox_engine.Document) -> Map<u64, str> {
+    let result: Map<u64, str> = Map.new()
+    if doc.labels.is_empty() { return result }
+    let ids: Map<str, u64> = Map.new()
+    for index in 1..doc.nodes.len() {
+        let id = doc.nodes[index].id
+        if !id.is_empty() && ids.get_view(id) is .None { ids.insert(id.clone(), index) }
+    }
+    let budget = clox_engine.MAX_INPUT_BYTES
+    for label in doc.labels {
+        let name = ""
+        let offset = 0u64
+        while offset < label.labelled_by.len() && name.len() < budget {
+            let (start, end) = std.text.next_word(label.labelled_by, offset)
+            if start == label.labelled_by.len() { break }
+            offset = end
+            let .Some(target) = ids.get_view(label.labelled_by[start..end]) else { continue }
+            let text = descendant_text(doc, target)
+            if text.is_empty() { continue }
+            if !name.is_empty() { name.push(" ") }
+            name.push(text)
+        }
+        if name.is_empty() { name = label.name.clone() }
+        if name.is_empty() { continue }
+        budget -= std.num.min(budget, name.len())
+        result.insert(label.node, move name)
+    }
+    result
+}
+
+priv fn Browser.page_accessibility(b: Browser, mut tree: Vec<Accessible>) {
+    let tab = b.tabs[b.active]
+    let doc = tab.page.doc
+    let page = tree.len().to_u32()
+    let focus = b.chrome == .None && !b.address.editing
+    let text = tab.page_text(false)
+    tree.push(Accessible {
+        parent: 1, role: .Document, name: tab.page.title.clone(), value: move text.value,
+        focused: focus && tab.focused_link == 0, anchor: text.anchor, caret: text.caret,
+    })
+    let labels = names(doc)
+    let target = 0u64
+    for index in 1..doc.nodes.len() {
+        let node = doc.nodes[index]
+        if node.tag == "h1" || node.tag == "h2" || node.tag == "h3" ||
+                node.tag == "h4" || node.tag == "h5" || node.tag == "h6" {
+            tree.push(Accessible { parent: page, role: .Heading, name: descendant_text(doc, index) })
+        }
+        if target >= b.layout.links.len() || b.layout.links[target].node != index { continue }
+        target += 1
+        let role: AccessRole = if node.tag == "a" { .Link } else {
+            match doc.control_kind(index) {
+                .Button | .Submit => .Button,
+                .Text => .Entry,
+                .Password => .Password,
+                .Textarea => .Textarea,
+                .Checkbox => .Checkbox,
+                .Radio => .Radio,
+                .Select => .Select,
+            }
+        }
+        let name = if labels.get_view(index) is .Some(label) { label.to_owned() }
+            else if node.is_value() { node.id.clone() }
+            else { descendant_text(doc, index) }
+        let current = tab.focused_link == index
+        let item = Accessible { parent: page, role, name, focused: focus && current }
+        if role == .Checkbox || role == .Radio {
+            item.checked = doc.checked(index)
+        } else if role == .Select {
+            item.value = doc.caption(index).to_owned()
+        } else if role == .Entry || role == .Textarea {
+            item.value = node.text.clone()
+            if current {
+                item.anchor = tab.selection.anchor & 0xffffffff
+                item.caret = tab.selection.focus & 0xffffffff
+            }
+        }
+        tree.push(move item)
+    }
+}
+
+fn Browser.accessibility(b: Browser) -> Vec<Accessible> {
+    let tree: Vec<Accessible> = []
+    let tab = b.tabs[b.active]
+    tree.push(Accessible { parent: 0, role: .Application, name: "Clox" })
+    tree.push(Accessible { parent: 0, role: .Frame, name: "${tab.page.title} — Clox" })
+    tree.push(Accessible { parent: 1, role: .TabList, name: "Tabs" })
+    for index in 0..b.tabs.len() {
+        let title = b.tabs[index].page.title
+        let selected = index == b.active
+        let label = if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None {
+            "Sleeping: $title"
+        } else if b.tabs[index].memory.keep_awake { "Keep awake: $title" } else { title.clone() }
+        let parent = tree.len().to_u32()
+        tree.push(Accessible { parent: 2, role: .Tab, name: move label, selected,
+            focused: selected && b.chrome == .Tab })
+        tree.push(Accessible { parent, role: .Button, name: "Close $title",
+            focused: selected && b.chrome == .Close })
+    }
+    tree.push(Accessible { parent: 2, role: .Button, name: "New tab", focused: b.chrome == .New })
+    let parent = tree.len().to_u32()
+    let toolbar = if b.private_mode { "Private navigation" } else { "Navigation" }
+    tree.push(Accessible { parent: 1, role: .Toolbar, name: toolbar })
+    tree.push(Accessible { parent, role: .Button, name: "Back",
+        enabled: b.can_focus(.Back), focused: b.chrome == .Back })
+    tree.push(Accessible { parent, role: .Button, name: "Forward",
+        enabled: b.can_focus(.Forward), focused: b.chrome == .Forward })
+    tree.push(Accessible { parent, role: .Button, name: "Reload", focused: b.chrome == .Reload })
+    tree.push(Accessible { parent, role: .Entry, name: "Address", value: b.address.value.clone(),
+        focused: b.address.editing, anchor: b.address.anchor, caret: b.address.caret })
+    if b.saver_button() {
+        let button = tree.len().to_u32()
+        tree.push(Accessible { parent, role: .Button, name: "Memory saver", focused: b.chrome == .Memory })
+        if b.chrome == .MemoryPanel {
+            let first = b.saver_first()
+            for row in first..first + b.saver_rows() {
+                tree.push(Accessible { parent: button, role: .Button, name: b.saver_label(row),
+                    focused: row == b.saver.panel_row })
+            }
+        }
+    }
+    b.page_accessibility(mut tree)
+    if !b.notice.is_empty() {
+        tree.push(Accessible { parent: 1, role: .Status, name: b.notice.clone() })
+    } else if tab.pending is .Some(request) {
+        tree.push(Accessible { parent: 1, role: .Status, name: "Loading ${request.url}" })
+    }
+    tree
+}
+
+fn Browser.publish_accessibility(b: Browser) needs { Sdl } {
+    if !Sdl.access_begin() { return }
+    for node in b.accessibility() {
+        // Only tabs use selected. The same native flag carries checked for toggles.
+        let marked = node.selected || node.checked
+        Sdl.access_node(node.parent, node.role, node.name, node.value, node.focused, marked,
+                        node.enabled, node.anchor.to_u32(), node.caret.to_u32())
+    }
+    Sdl.access_end()
+}
+
+fn stop_accessibility() needs { Sdl } { Sdl.access_stop() }
+
+fn pump_accessibility() -> bool needs { Sdl } { Sdl.access_pump() }
+
+fn accessibility_active(active: bool) needs { Sdl } { Sdl.access_active(active) }
+
+test "accessible controls expose checked values, option captions and multiline text" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(640, 520)
+        let doc = clox_engine.parse_local(r#"<form>
+            <input type=checkbox id=alerts checked aria-label="Alerts">
+            <input type=radio id=pickup>
+            <select id=city><option value=c>Cairo</option><option value=g>Giza</option></select>
+            <textarea id=notes>First&#10;Second</textarea>
+            <button>Send</button></form>"#)?
+        let page = make_page("form.html", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        for changed in [false, true] {
+            if changed {
+                for key in [32u32, 32u32, 0x40000051u32] {
+                    b.move_focus(false)?
+                    assert b.handle(.Key { key, ctrl: false, shift: false, alt: false })?
+                }
+                b.move_focus(false)?
+            }
+            let fields = 0u64
+            for item in b.accessibility() {
+                if item.role == .Checkbox {
+                    assert item.name == "Alerts" && item.checked != changed && !item.selected
+                } else if item.role == .Radio {
+                    assert item.name == "pickup" && item.checked == changed
+                } else if item.role == .Select {
+                    let expected = if changed { "Giza" } else { "Cairo" }
+                    assert item.name == "city" && item.value == expected
+                } else if item.role == .Textarea {
+                    assert item.name == "notes" && item.value == "First\nSecond"
+                    assert item.focused == changed
+                    if changed { assert item.anchor == 0 && item.caret == item.value.len() }
+                } else if item.name == "Send" {
+                    assert item.role == .Button
+                } else { continue }
+                fields += 1
+            }
+            assert fields == 5
+        }
+    }
+}

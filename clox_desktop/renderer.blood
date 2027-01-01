@@ -1,0 +1,269 @@
+namespace clox_desktop
+
+// Only inert presentation data crosses back into the UI process. The
+// renderer keeps its DOM, author CSS, form targets and script state.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WebView {
+    media: Vec<EncodedMedia> = [],
+    nodes: Vec<clox_engine.Node>,
+    labels: Vec<clox_engine.Label>,
+    fields: Vec<clox_engine.FormControl>,
+    styles: Vec<clox_engine.Style>,
+    title: str,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+struct RenderMode {
+    secure: bool,
+    policy: clox_core.WebPolicy,
+}
+
+@derive(std.Json)
+struct RenderInput {
+    bodies: Vec<str>,
+    storage: clox_engine.WebStorage,
+}
+
+@derive(std.Json)
+struct FieldEdit {
+    node: u64,
+    text: str,
+    checked: bool,
+}
+
+@derive(std.Json)
+struct RenderTask {
+    node: u64 = 0,
+    event: Option<clox_engine.DomEvent> = .None,
+    key: str = "",
+    elapsed: u64,
+    submitter: u64 = 0,
+    fields: Vec<FieldEdit> = [],
+    storage: clox_engine.WebStorage,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Update {
+    view_data: Option<WebView> = .None,
+    reader: bool = false,
+    failed: bool = false,
+    changes: clox_engine.Changes = clox_engine.Changes {},
+    events: Vec<clox_engine.DomEvent> = [],
+    deadline: Option<u64> = .None,
+    submission: Option<clox_engine.Submission> = .None,
+    form_too_large: bool = false,
+    storage: clox_engine.WebStorage,
+}
+
+fn WebView.has_password(snapshot: WebView) -> bool {
+    for field in snapshot.fields {
+        if field.kind == .Password { return true }
+    }
+    false
+}
+
+fn WebView.valid(snapshot: WebView) -> bool {
+    let count = snapshot.nodes.len()
+    if count == 0 || count > 32768 || count != snapshot.styles.len()
+            || snapshot.nodes[0].tag != "#document" || snapshot.nodes[0].parent != 0
+            || snapshot.fields.len() > 64 || snapshot.labels.len() > count { return false }
+    // Verify preorder and depth before layout, focus, selection or AT-SPI can
+    // walk a parent chain. No renderer-supplied font stack indexes are allowed.
+    let path: Vec<u64> = [0]
+    let values = 0u64
+    for i in 0..count {
+        let node = snapshot.nodes[i]
+        let style = snapshot.styles[i]
+        if !style.valid_flow() || !style.generic_font() || style.face.size == 0 || style.face.size > 128 ||
+                style.scale < 1 || style.scale > 4 || style.width > 16384 || style.height > 16384 ||
+                style.margin > 16384 || style.padding > 16384 || style.margin_top > 16384 ||
+                style.margin_bottom > 16384 { return false }
+        if !node.classes.is_empty() || !node.inline_style.is_empty()
+                || node.href.len() > 8192 || (!node.href.is_empty() && node.tag != "a") { return false }
+        if i == 0 { continue }
+        if node.parent >= i { return false }
+        while path.len() > 1 && path[path.len() - 1] != node.parent { let _ = path.pop() ?? return false }
+        if path[path.len() - 1] != node.parent { return false }
+        if node.tag == "#text" || node.tag == "br" { continue }
+        if path.len() > 128 { return false }
+        if node.is_value() {
+            if node.text.len() > clox_engine.MAX_FIELD_BYTES { return false }
+            values += 1
+        } else { path.push(i) }
+    }
+    for label in snapshot.labels {
+        if label.node == 0 || label.node >= count { return false }
+    }
+    let previous = 0u64
+    for field in snapshot.fields {
+        if field.node <= previous || field.node >= count || field.choices.len() > 256 { return false }
+        previous = field.node
+        let node = snapshot.nodes[field.node]
+        let expected = match field.kind {
+            .Textarea => "textarea", .Select => "select", .Button | .Submit => "button", _ => "input",
+        }
+        if node.tag != expected { return false }
+        if node.is_value() { values -= 1 }
+    }
+    values == 0
+}
+
+fn Update.valid(update: Update) -> bool {
+    if update.events.len() > 10 || !clox_engine.valid_items(update.storage.local)
+            || !clox_engine.valid_items(update.storage.session) { return false }
+    if update.view_data is .Some(snapshot) {
+        if !snapshot.valid() { return false }
+        if update.reader && (snapshot.nodes.len() < 2 || snapshot.nodes[1].tag != "body"
+                || !snapshot.fields.is_empty() || !update.events.is_empty() || update.deadline is .Some(_)) {
+            return false
+        }
+    }
+    true
+}
+
+// Media moves once during navigation. Later snapshots reuse the validated
+// buffers, with the same index map used for focus and form controls.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct EncodedMedia {
+    node: u64,
+    width: u64,
+    height: u64,
+    rate: u32,
+    channels: u16,
+    bits: u16,
+    delays: Vec<u32>,
+    data: str,
+}
+
+fn WebView.document(move snapshot: WebView) -> clox_engine.Document fails { clox_engine.RenderError } {
+    let doc = clox_engine.Document {
+        nodes: move snapshot.nodes, labels: move snapshot.labels, fields: move snapshot.fields,
+        title: move snapshot.title, css: "",
+    }
+    if snapshot.media.len() > 64 { fail .Limit }
+    let remaining = clox_engine.MAX_MEDIA_BYTES
+    for item in move snapshot.media {
+        if item.node >= doc.nodes.len() || doc.media_for(item.node) is .Some(_) { fail .InvalidHtml }
+        let bytes = std.enc.base64_decode_vec(item.data, .Standard) ?? fail .InvalidHtml
+        if bytes.len() > remaining { fail .Limit }
+        remaining -= bytes.len()
+        let decoded = clox_engine.Media {
+            node: item.node, width: item.width, height: item.height, rate: item.rate,
+            channels: item.channels, bits: item.bits, delays: move item.delays, bytes: move bytes,
+        }
+        if !decoded.valid(doc.nodes[decoded.node].tag) { fail .InvalidHtml }
+        doc.media.push(move decoded)
+    }
+    doc
+}
+
+priv fn snapshot(doc: clox_engine.Document) -> WebView fails { clox_engine.RenderError } {
+    let nodes = doc.nodes.clone()
+    for i in 0..nodes.len() {
+        nodes[i].inline_style = ""
+        nodes[i].classes = ""
+    }
+    WebView {
+        nodes: move nodes, labels: doc.labels.clone(), fields: doc.fields.clone(),
+        title: doc.title.clone(), styles: clox_engine.web_styles(doc)?,
+    }
+}
+
+priv fn render_event(mut doc: clox_engine.Document, move task: RenderTask) -> Update
+        fails { clox_engine.RenderError } {
+    if task.fields.len() != doc.fields.len() { fail .InvalidHtml }
+    for i in 0..task.fields.len() {
+        let edit = task.fields[i]
+        if edit.node != doc.fields[i].node { fail .InvalidHtml }
+        if doc.nodes[edit.node].is_value() {
+            if edit.text.len() > clox_engine.MAX_FIELD_BYTES { fail .Limit }
+            doc.nodes[edit.node].text = edit.text.clone()
+            doc.fields[i].checked = edit.checked
+        }
+    }
+    doc.storage = move task.storage
+    let action: clox_engine.ScriptTask = if task.event is .Some(kind) {
+        if task.node == 0 || task.node >= doc.nodes.len() { fail .InvalidHtml }
+        if kind == .Keydown { .Key { node: task.node, key: task.key } }
+        else { .Event { node: task.node, event: kind } }
+    } else { .Timer }
+    let result = try clox_engine.run_task(mut doc, action, task.elapsed)
+    let update = Update {
+        events: clox_engine.event_types(doc), deadline: clox_engine.next_deadline(doc),
+        storage: doc.storage.clone(),
+    }
+    let .Ok(changes) = move result else { update.failed = true; return update }
+    if task.event is .Some(.Submit) && !changes.prevented {
+        let form = changes.remap(task.node)
+        let button = changes.remap(task.submitter)
+        let submission = try clox_engine.submission(doc, form, button)
+        update.form_too_large = submission is .Err(.Limit)
+        if move submission is .Ok(data) { update.submission = .Some(move data) }
+    }
+    if changes.title || changes.restyle || !changes.nodes.is_empty() || !changes.inserted.is_empty() {
+        update.view_data = .Some(snapshot(doc)?)
+    }
+    update.changes = move changes
+    update
+}
+
+priv fn prepare_active(mode: Option<RenderMode>, source: str) -> clox_engine.WebSource fails { clox_engine.RenderError } {
+    let active = mode ?? fail .UnsupportedHtml
+    let page = clox_engine.prepare_web(source, active.policy)?
+    if !active.secure && page.has_password() { fail .UnsupportedHtml }
+    page
+}
+
+priv fn render_initial(mode: Option<RenderMode>) -> Option<clox_engine.Document> needs { Sandbox } {
+    let source = read_frame(0) ?? return .None
+    let prepared = try prepare_active(mode, source)
+    let resources = if prepared is .Ok(page) { std.json.encode(page.resources) } else { "[]" }
+    if !send_frame(0, resources) { return .None }
+    let frame = read_frame(0) ?? return .None
+    let input = std.json.decode<RenderInput>(frame) ?? return .None
+    let reader = prepared is .Err(_)
+    let doc = if move prepared is .Ok(page) {
+        clox_engine.finish_web(move page, input.bodies, move input.storage) ?? return .None
+    } else {
+        read_document(source) ?? return .None
+    }
+    let initial = snapshot(doc) ?? return .None
+    for item in doc.media {
+        initial.media.push(EncodedMedia {
+            node: item.node, width: item.width, height: item.height, rate: item.rate,
+            channels: item.channels, bits: item.bits, delays: item.delays.clone(),
+            data: std.enc.base64_str(item.bytes, .Standard),
+        })
+    }
+    let first = Update {
+        view_data: .Some(move initial), reader, storage: doc.storage.clone(),
+        events: clox_engine.event_types(doc), deadline: clox_engine.next_deadline(doc),
+    }
+    if !send_frame(0, std.json.encode(first)) { return .None }
+    .Some(move doc)
+}
+
+// The renderer handles one navigation only. It cannot nominate an origin,
+// request a new navigation, or access any file, socket or trusted UI service.
+fn renderer_loop() -> u8 needs { Sandbox } {
+    if !secure_renderer() { return 1 }
+    let frame = read_frame(0) ?? return 1
+    let mode: Option<RenderMode> = if frame == "reader" {
+        .None
+    } else {
+        .Some(std.json.decode<RenderMode>(frame) ?? return 1)
+    }
+    let doc = render_initial(mode) ?? return 1
+    if doc.fields.is_empty() && clox_engine.event_types(doc).is_empty()
+            && clox_engine.next_deadline(doc) is .None { return 0 }
+    loop {
+        let message = read_frame(0) ?? return 0
+        let task = std.json.decode<RenderTask>(message) ?? return 1
+        let result = render_event(mut doc, move task) ?? return 1
+        if !send_frame(0, std.json.encode(result)) { return 1 }
+    }
+}

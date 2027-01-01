@@ -1,0 +1,93 @@
+namespace clox_engine
+
+@derive(std.Json, Eq)
+pub struct StorageItem {
+    pub key: str,
+    pub value: str,
+}
+
+// Only the browser knows the origin. A renderer gets two bounded lists for
+// its current document and has no capability to choose a different site.
+@derive(std.Json, Eq)
+pub struct WebStorage {
+    pub local: Vec<StorageItem> = [],
+    pub session: Vec<StorageItem> = [],
+}
+
+pub fn valid_items(items: [StorageItem]) -> bool {
+    if items.len > 64 { return false }
+    let bytes = 0u64
+    for i in 0..items.len {
+        bytes += items[i].key.len() + items[i].value.len()
+        if bytes > 16384 { return false }
+        for j in 0..i {
+            if items[i].key == items[j].key { return false }
+        }
+    }
+    true
+}
+
+priv fn storage_method(mut items: Vec<StorageItem>, method: str, move key: str, move value: str)
+        -> ScriptValue fails { RenderError } {
+    if method == "clear" {
+        items.clear()
+        return .Undefined
+    }
+    if method == "key" {
+        let index = std.num.parse_u64(key) ?? return .Null
+        if index >= items.len() { return .Null }
+        return .Text(items[index].key.clone())
+    }
+    for i in 0..items.len() {
+        if items[i].key != key { continue }
+        if method == "getItem" { return .Text(items[i].value.clone()) }
+        let _ = items.try_remove(i)
+        if method == "setItem" {
+            items.insert(i, StorageItem { key, value }) ?? fail .Limit
+            if !valid_items(items) { fail .Limit }
+        }
+        return .Undefined
+    }
+    if method == "getItem" { return .Null }
+    if method == "setItem" {
+        items.push(StorageItem { key, value })
+        if !valid_items(items) { fail .Limit }
+    }
+    .Undefined
+}
+
+// Stage changes with this script invocation, including reads after writes.
+// A callback which fails before DOM commit cannot publish any storage edits.
+fn Script.storage_call(mut s: Script, doc: Document, local: bool) -> ScriptValue fails { RenderError } {
+    if s.worker_id is .Some(_) { fail .UnsupportedScript }
+    if !s.take('.')? { fail .UnsupportedScript }
+    let method = s.name()?
+    if method != "length" && !s.take('(')? { fail .UnsupportedScript }
+    let key = ""
+    let value = ""
+    match method {
+        "length" | "clear" => {},
+        "key" | "getItem" | "removeItem" | "setItem" => {
+            key = s.expression(doc)?.as_text()
+            if method == "setItem" {
+                if !s.take(',')? { fail .UnsupportedScript }
+                value = s.expression(doc)?.as_text()
+            }
+        },
+        _ => fail .UnsupportedScript,
+    }
+    if method != "length" && !s.take(')')? { fail .UnsupportedScript }
+    if s.skipping() { return .Undefined }
+    if s.storage is .None { s.storage = .Some(doc.storage.clone()) }
+    let data = s.storage.take() ?? fail .UnsupportedScript
+    let result = if method == "length" {
+        let count = if local { data.local.len() } else { data.session.len() }
+        ScriptValue.Number(count.to_i64())
+    } else if local {
+        storage_method(mut data.local, method, move key, move value)?
+    } else {
+        storage_method(mut data.session, method, move key, move value)?
+    }
+    s.storage = .Some(move data)
+    result
+}

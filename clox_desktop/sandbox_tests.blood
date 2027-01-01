@@ -1,0 +1,26 @@
+namespace clox_desktop
+
+test "sandbox frame headers count bytes and reject oversized input before allocation" {
+    for size in [0u64, 1, 255, 256, 65536, FRAME_LIMIT] {
+        let .Some(header) = frame_header(size) else { assert false; return }
+        let .Some(actual) = frame_size(header) else { assert false; return }
+        assert actual == size
+    }
+    assert frame_size([0, 128, 0, 0]) is .Some(8388608)
+    assert frame_size([0, 128, 0, 1]) is .None
+    assert frame_size([255, 255, 255, 255]) is .None
+    assert frame_header(FRAME_LIMIT + 1) is .None
+    assert frame_header(4294967296) is .None
+}
+
+test "sandbox ignores unavailable handles and keeps the child channel out of the browser" {
+    provide { Sandbox } {
+        for id in [0u64, 0xffffffffffffffff] {
+            assert !renderer_alive(id)
+            assert !send_frame(id, "payload")
+            assert read_frame(id) is .None
+            stop_renderer(id)
+            stop_renderer(id)
+        }
+    }
+}

@@ -1,0 +1,841 @@
+namespace clox_engine
+
+priv const MAX_SCRIPT_BYTES: u64 = 16384
+const OPERAND_BYTES: u64 = 262144
+
+@derive(Copy, Eq, std.Json)
+pub enum DomEvent { Click, Input, Change, Submit, Focus, Blur, Keydown, Mousedown, Mouseup, Invalid }
+
+priv struct Listener {
+    node: u64,
+    event: DomEvent,
+    param: str,
+    body: str,
+}
+
+pub struct EventState {
+    priv bindings: Map<str, Binding>,
+    priv objects: Vec<ScriptObject> = [],
+    priv workers: Vec<Worker> = [],
+    priv listeners: Vec<Listener>,
+    priv text_bytes: u64 = 0,
+    priv timers: Vec<Timer> = [],
+    priv scopes: Vec<TimerScope> = [],
+    priv next_id: i64 = 1,
+}
+
+@derive(Copy)
+pub enum ScriptTask {
+    Event { node: u64, event: DomEvent },
+    Key { node: u64, key: view str },
+    Timer,
+}
+
+// Changes use pre-task indices. Text-only edits need just the list of
+// insertions. Reordered trees carry the complete old-to-new index map.
+@derive(std.Json)
+pub struct Changes {
+    pub nodes: Vec<u64> = [],
+    pub inserted: Vec<u64> = [],
+    pub title: bool = false,
+    pub restyle: bool = false,
+    pub prevented: bool = false,
+    wrote: bool = false,
+    mapping: Vec<u64> = [],
+}
+
+pub fn Changes.remap(changes: Changes, node: u64) -> u64 {
+    if !changes.mapping.is_empty() {
+        return if node < changes.mapping.len() { changes.mapping[node] } else { 0 }
+    }
+    let result = node
+    for parent in changes.inserted {
+        if parent < node { result += 1 }
+    }
+    result
+}
+
+pub fn element_by_id(doc: Document, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for index in 1..doc.nodes.len() {
+        if doc.nodes[index].id == id { return .Some(index) }
+    }
+    .None
+}
+
+// Inline local scripts and each dispatch stage all writes before committing.
+enum ScriptValue {
+    Number(i64), Decimal(f64), NaN, Text(str), Boolean(bool), Null, Undefined,
+    ErrorType(str),
+    Element(u64), Elements(Vec<u64>), Event,
+    Function { id: u64, self_name: str, params: Vec<str>, body: str },
+    Object(u64),
+}
+
+struct ScriptObject {
+    props: Map<str, ScriptValue>,
+    worker_id: Option<u64> = .None,
+    exception: str = "",
+    boxed: Option<ScriptValue> = .None,
+    free: bool = false,
+    length: Option<u64> = .None,
+}
+
+@derive(Copy, Eq)
+enum ScriptMode { Load, CheckBody, Dispatch }
+
+struct EventContext {
+    target: u64 = 0,
+    current: u64 = 0,
+    kind: DomEvent = .Click,
+    key: str = "",
+    prevented: bool = false,
+    stopped: bool = false,
+}
+
+struct Binding {
+    constant: bool,
+    variable: bool = false,
+    value: ScriptValue,
+}
+
+struct Script {
+    source: str,
+    at: u64 = 0,
+    mode: ScriptMode = .Load,
+    globals: view Map<str, Binding>,
+    scopes: view Vec<TimerScope>,
+    scope: i64 = 0,
+    bindings: Map<str, Binding>,
+    locals: Map<str, Binding>,
+    blocks: Vec<Map<str, Binding>> = [],
+    captured: Map<str, Binding> = Map.new(),
+    objects: Vec<ScriptObject> = [],
+    workers: Vec<Worker> = [],
+    worker_id: Option<u64> = .None,
+    worker_handler: Option<MessageHandler> = .None,
+    skip_effects: bool = false,
+    nesting: u64 = 0,
+    calls: u64 = 0,
+    functions: u64 = 0,
+    returned: Option<ScriptValue> = .None,
+    thrown: Option<ScriptValue> = .None,
+    terms: u64 = 0,
+    writes: Map<u64, str>,
+    storage: Option<WebStorage> = .None,
+    dom: DomEdits = DomEdits {},
+    event: EventContext = EventContext {},
+    listeners: Vec<Listener>,
+    timers: TimerEdits = TimerEdits {},
+    now_ms: u64 = 0,
+    depth: u64 = 0,
+    statements: u64 = 0,
+    bytes_left: u64 = OPERAND_BYTES,
+    node_budget: u64 = 1048576,
+    class_bytes_left: u64 = MAX_INPUT_BYTES,
+}
+
+fn Script.skipping(s: Script) -> bool {
+    s.skip_effects || s.mode == .CheckBody || s.returned is .Some(_) || s.thrown is .Some(_)
+}
+
+fn Script.skip(mut s: Script) fails { RenderError } {
+    loop {
+        s.at = s.source.skip_bytes(s.at, std.text.is_ascii_space)
+        if s.at < s.source.len() && (s.source.byte(s.at) >= 128 || s.source.byte(s.at) == 11 || s.source.byte(s.at) == 12) {
+            let ch = std.text.decode_char(s.source, s.at)
+            if ch.c == 11 || ch.c == 12 || ch.c == 0xfeff || (ch.c >= 128 && std.text.is_whitespace(ch.c)) {
+                s.at += ch.len
+                continue
+            }
+        }
+        if s.source.matches_at(s.at, "//") {
+            s.at = s.source.skip_bytes(s.at) { c => c != '\n' && c != '\r' }
+        } else if s.source.matches_at(s.at, "/*") {
+            let end = s.source.find_from("*/", s.at + 2) ?? fail .UnsupportedScript
+            s.at = end + 2
+        } else {
+            return
+        }
+    }
+}
+
+fn Script.take(mut s: Script, byte: u8) -> bool fails { RenderError } {
+    s.skip()?
+    if s.at == s.source.len() || s.source.byte(s.at) != byte { return false }
+    s.at += 1
+    true
+}
+
+// Enter on the 'u', leave at the byte following the escape.
+priv fn Script.unicode_escape(mut s: Script) -> u32 fails { RenderError } {
+    s.at += 1
+    let braces = s.source.matches_at(s.at, "{")
+    if braces { s.at += 1 }
+    let end = if braces { s.source.find_from("}", s.at) ?? fail .ScriptSyntax } else { s.at + 4 }
+    if end > s.source.len() || end == s.at || end - s.at > 6 { fail .ScriptSyntax }
+    for i in s.at..end {
+        if std.enc.hex_nibble(s.source.byte(i)) is .None { fail .ScriptSyntax }
+    }
+    let code = std.num.parse_u64_radix(s.source[s.at..end], 16) ?? fail .ScriptSyntax
+    if code > 0x10ffff { fail .ScriptSyntax }
+    s.at = if braces { end + 1 } else { end }
+    code.to_u32()
+}
+
+fn Script.name(mut s: Script) -> str fails { RenderError } {
+    s.skip()?
+    let start = s.at
+    s.at = s.source.skip_bytes(start) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '$' }
+    if s.source.matches_at(s.at, "\\u") {
+        let name = s.source[start..s.at].clone()
+        while s.source.matches_at(s.at, "\\u") {
+            s.at += 1
+            let code = s.unicode_escape()?
+            if code > 127 { fail .UnsupportedScript }
+            let b = code.to_u8()
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' { fail .ScriptSyntax }
+            name.push_scalar(code)
+            let next = s.at
+            s.at = s.source.skip_bytes(next) { c => std.text.is_ascii_alnum(c) || c == '_' || c == '$' }
+            name.push(s.source[next..s.at])
+        }
+        if reserved_name(name) || std.text.is_ascii_digit(name.byte(0)) { fail .ScriptSyntax }
+        return name
+    }
+    if s.at == start || std.text.is_ascii_digit(s.source.byte(start)) { fail .UnsupportedScript }
+    s.source[start..s.at].clone()
+}
+
+fn Script.quoted(mut s: Script) -> str fails { RenderError } {
+    s.skip()?
+    if s.at == s.source.len() { fail .UnsupportedScript }
+    let quote = s.source.byte(s.at)
+    if quote != '"' && quote != '\'' { fail .UnsupportedScript }
+    s.at += 1
+    let value = ""
+    let _ = s.string_part(quote, mut value)?
+    value
+}
+
+// A template can pause at an interpolation. Resume after the expression
+// parser consumes its closing brace, without skipping literal whitespace.
+fn Script.string_part(mut s: Script, quote: u8, mut value: str) -> bool fails { RenderError } {
+    while s.at < s.source.len() {
+        let c = s.source.byte(s.at)
+        if c == quote {
+            s.at += 1
+            return true
+        }
+        if quote == '`' && c == '$' && s.source.matches_at(s.at + 1, "{") {
+            s.at += 2
+            return false
+        }
+        if c == '\r' || c == '\n' {
+            if quote != '`' { fail .UnsupportedScript }
+            s.at += 1
+            if c == '\r' && s.source.matches_at(s.at, "\n") { s.at += 1 }
+            value.push("\n")
+            continue
+        }
+        if c == '\\' {
+            s.at += 1
+            if s.at == s.source.len() { fail .UnsupportedScript }
+            let escaped = s.source.byte(s.at)
+            if escaped == '\r' || escaped == '\n' {
+                s.at += 1
+                if escaped == '\r' && s.source.matches_at(s.at, "\n") { s.at += 1 }
+                continue
+            }
+            if escaped == 'u' {
+                let code = s.unicode_escape()?
+                if code >= 0xd800 && code <= 0xdbff && s.source.matches_at(s.at, "\\u") {
+                    s.at += 1
+                    let low = s.unicode_escape()?
+                    if low < 0xdc00 || low > 0xdfff { fail .UnsupportedScript }
+                    code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00)
+                }
+                if code >= 0xd800 && code <= 0xdfff { fail .UnsupportedScript }
+                value.push_scalar(code)
+                continue
+            }
+            let scalar = match escaped {
+                '\\' | '"' | '\'' | '/' | '`' | '$' => escaped.to_u32(),
+                'n' => 10u32,
+                'r' => 13u32,
+                't' => 9u32,
+                'b' => 8u32,
+                'f' => 12u32,
+                _ => fail .UnsupportedScript,
+            }
+            value.push_scalar(scalar)
+            s.at += 1
+        } else {
+            let ch = std.text.decode_char(s.source, s.at)
+            value.push_scalar(ch.c)
+            s.at += ch.len
+        }
+    }
+    fail .UnsupportedScript
+}
+
+priv fn has_child(doc: Document, node: u64) -> bool {
+    node + 1 < doc.nodes.len() && doc.nodes[node + 1].parent == node
+}
+
+fn Script.binding(s: Script, name: str) -> view Binding fails { RenderError } {
+    if s.block_index(name) is .Some(i) { return s.blocks[i].get_view(name) ?? fail .UnsupportedScript }
+    if s.locals.get_view(name) is .Some(local) { return local }
+    if capture_index(s.scopes, s.scope, name) is .Some(i) {
+        if s.captured.get_view(name) is .Some(pending) { return pending }
+        return s.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript
+    }
+    if s.bindings.get_view(name) is .Some(pending) { return pending }
+    if s.globals.get_view(name) is .Some(global) { return global }
+    fail .UnsupportedScript
+}
+
+fn reserved_name(name: str) -> bool {
+    match name {
+        "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval" | "undefined" | "NaN" => true,
+        "document" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" |
+        "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" |
+        "false" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" |
+        "let" | "new" | "null" | "return" | "super" | "switch" | "this" | "throw" | "true" |
+        "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" => true,
+        _ => false,
+    }
+}
+
+priv fn DomEvent.bubbles(event: DomEvent) -> bool {
+    event != .Focus && event != .Blur && event != .Invalid
+}
+
+fn DomEvent.name(event: DomEvent) -> str {
+    match event {
+        .Click => "click", .Input => "input", .Change => "change", .Submit => "submit",
+        .Focus => "focus", .Blur => "blur", .Keydown => "keydown", .Mousedown => "mousedown",
+        .Mouseup => "mouseup", .Invalid => "invalid",
+    }
+}
+
+fn Script.listen(mut s: Script, doc: Document, node: u64) fails { RenderError } {
+    if s.mode != .Load || !s.take('(')? { fail .UnsupportedScript }
+    if s.listeners.len() >= 64 { fail .Limit }
+    let event: DomEvent = match s.quoted()? {
+        "click" => .Click, "input" => .Input, "change" => .Change, "submit" => .Submit,
+        "focus" => .Focus, "blur" => .Blur, "keydown" => .Keydown, "mousedown" => .Mousedown,
+        "mouseup" => .Mouseup, "invalid" => .Invalid,
+        _ => fail .UnsupportedScript,
+    }
+    if !s.take(',')? { fail .UnsupportedScript }
+    let parenthesized = s.take('(')?
+    let param = ""
+    if !parenthesized || !s.take(')')? {
+        param = s.name()?
+        if reserved_name(param) || (parenthesized && !s.take(')')?) { fail .UnsupportedScript }
+    }
+    let body = s.callback(doc)?
+    if !s.take(')')? { fail .UnsupportedScript }
+    if !s.skipping() { s.listeners.push(Listener { node, event, param: move param, body: move body }) }
+}
+
+fn Script.callback(mut s: Script, doc: Document) -> str fails { RenderError } {
+    s.skip()?
+    if !s.source.matches_at(s.at, "=>") { fail .UnsupportedScript }
+    s.at += 2
+    if !s.take('{')? { fail .UnsupportedScript }
+    // Parse with the same grammar and limits, deferring reads until dispatch.
+    let start = s.at
+    let mode = s.mode
+    let outer = std.mem.take(mut s.locals)
+    s.mode = .CheckBody
+    s.execute(doc)?
+    s.locals = move outer
+    s.mode = mode
+    let end = s.at
+    if !s.take('}')? { fail .UnsupportedScript }
+    if mode == .CheckBody { "" } else { s.source[start..end].clone() }
+}
+
+fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue fails { RenderError } {
+    if s.worker_id is .Some(_) { fail .UnsupportedScript }
+    if s.depth >= 4 { fail .Limit }
+    s.depth += 1
+    if !s.take('(')? || !s.take('(')? || !s.take(')')? { fail .UnsupportedScript }
+    let body = s.callback(doc)?
+    let delay = if s.take(',')? { s.expression(doc)? } else { ScriptValue.Number(0) }
+    if !s.take(')')? { fail .UnsupportedScript }
+    s.depth -= 1
+    if s.skipping() { return .Number(0) }
+    let .Number(ms) = delay else { fail .UnsupportedScript }
+    let id = s.timers.next_id
+    if id > 2147483647 || ms > 2147483647 { fail .Limit }
+    s.timers.next_id += 1
+    let minimum = if repeating { 16i64 } else { 0i64 }
+    let duration = std.num.max(ms, minimum).to_u64()
+    s.timers.added.push(Timer {
+        id, scope: -1, due_ms: std.u64.saturating_add(s.now_ms, duration),
+        period_ms: if repeating { duration } else { 0 }, body: move body,
+    })
+    .Number(id)
+}
+
+fn Script.statement(mut s: Script, doc: Document) fails { RenderError } {
+    s.skip()?
+    let start = s.at
+    if start < s.source.len() {
+        let b = s.source.byte(start)
+        if b == '(' || b == '"' || b == '\'' || b == '`' || std.text.is_ascii_digit(b) {
+            let _ = s.expression(doc)?
+            return
+        }
+    }
+    let first = s.name()?
+    if s.worker_id is .Some(id) && (first == "onmessage" || first == "self") {
+        if first == "self" && !s.take('.')? { fail .UnsupportedScript }
+        let method = if first == "self" { s.name()? } else { first }
+        if method == "onmessage" {
+            let handler = s.message_handler(doc)?
+            if !s.skipping() { s.worker_handler = .Some(move handler) }
+        } else if method == "postMessage" && s.take('(')? {
+            s.post_message(doc, id, true)?
+        } else { fail .UnsupportedScript }
+        return
+    }
+    if first == "localStorage" || first == "sessionStorage" {
+        let _ = s.storage_call(doc, first == "localStorage")?
+        return
+    }
+    if first == "setTimeout" || first == "setInterval" {
+        let _ = s.schedule(doc, first == "setInterval")?
+        return
+    }
+    if first == "clearTimeout" || first == "clearInterval" {
+        if s.worker_id is .Some(_) { fail .UnsupportedScript }
+        if !s.take('(')? { fail .UnsupportedScript }
+        let id = s.expression(doc)?
+        if !s.take(')')? { fail .UnsupportedScript }
+        if s.skipping() { return }
+        let .Number(number) = id else { fail .UnsupportedScript }
+        if number > 0 && number < s.timers.next_id { s.timers.cleared.push(number) }
+        return
+    }
+    s.skip()?
+    if first == "navigator" || s.source.matches_at(s.at, "(") || s.source.matches_at(s.at, "==")
+            || s.source.matches_at(s.at, "?")
+            || s.source.matches_at(s.at, "!=") || s.source.matches_at(s.at, ";")
+            || s.source.matches_at(s.at, "}") || s.at == s.source.len() {
+        s.at = start
+        let _ = s.expression(doc)?
+        return
+    }
+    if first == "document" || s.starts_dom(first)? { return s.dom_statement(doc, first)? }
+    s.assignment(doc, move first)?
+}
+
+fn Script.execute(mut s: Script, doc: Document) fails { RenderError } {
+    if s.mode != .CheckBody { s.returned = .None }
+    let start = s.timers.capture_start()
+    let outer = std.mem.take(mut s.blocks)
+    s.statements_until(doc, s.mode == .CheckBody)?
+    if s.mode != .CheckBody && s.calls == 0 && s.thrown is .Some(_) { fail .UnsupportedScript }
+    s.blocks = move outer
+    let locals = std.mem.take(mut s.locals)
+    s.close_scope(start, move locals, s.scope)?
+}
+
+/// Parse without evaluating a program. Only a diagnosed syntax error is
+/// distinct from unsupported grammar, resource limits and runtime failures.
+pub fn check_script_syntax(source: str) fails { RenderError } {
+    if source.len() > MAX_SCRIPT_BYTES { fail .Limit }
+    let empty: Map<str, Binding> = Map.new()
+    let scopes: Vec<TimerScope> = []
+    let s = Script {
+        source: source.clone(), globals: empty, scopes, bindings: Map.new(), locals: Map.new(),
+        writes: Map.new(), listeners: [], skip_effects: true,
+    }
+    s.execute(Document { nodes: [], css: "" })?
+}
+
+// The fast path touches just the changed properties. Tree edits first
+// validate every prospective parent, size and byte count, then publish the
+// new preorder and index map together. A failed task leaves the live DOM alone.
+priv fn Node.retained_bytes(node: Node) -> u64 {
+    let bytes = node.id.len() + node.classes.len() + node.inline_style.len() + node.href.len()
+    if node.tag == "#text" { bytes += node.text.len() }
+    bytes
+}
+
+priv fn commit_tree(mut doc: Document, mut state: EventState, move dom: DomEdits,
+                    move writes: Map<u64, str>) -> Changes fails { RenderError } {
+    let changes = Changes { wrote: true, restyle: true }
+    let depth: Vec<u64> = Vec.with_capacity(dom.order.len())
+    for i in 0..dom.order.len() {
+        changes.mapping.push(0)
+        depth.push(0)
+    }
+    let bytes = if writes.get_view(0) is .Some(title) { title.len() } else { doc.title.len() }
+    let size = 1u64
+    while size < dom.order.len() {
+        let key = dom.order[size]
+        let node = dom.node(doc, key)
+        if node.parent == DETACHED { break }
+        if size >= 32768 { fail .Limit }
+        if node.parent != 0 && changes.mapping[node.parent] == 0 { fail .UnsupportedScript }
+        depth[key] = depth[node.parent] + 1
+        if depth[key] > 128 && node.tag != "#text" && node.tag != "br" { fail .Limit }
+        changes.mapping[key] = size
+        bytes += node.retained_bytes()
+        size += 1
+    }
+    if bytes > MAX_INPUT_BYTES + OPERAND_BYTES { fail .Limit }
+    state.text_bytes = bytes
+    for (id, checked) in dom.checked { doc.set_checked(id, checked) }
+    let nodes: Vec<Node> = Vec.with_capacity(size)
+    for i in 0..size {
+        let key = dom.order[i]
+        let empty = Node { parent: 0, tag: "" }
+        let node = if dom.nodes.contains(key) {
+            dom.nodes.take_or(key, move empty)
+        } else { std.mem.replace(mut doc.nodes[key], move empty) }
+        node.parent = changes.mapping[node.parent]
+        if key != 0 && writes.get_view(key) is .Some(text) { node.text = text.to_owned() }
+        nodes.push(move node)
+    }
+    if writes.get_view(0) is .Some(title) {
+        changes.title = doc.title != title
+        doc.title = title.to_owned()
+    }
+    doc.nodes = move nodes
+    for (id, lang) in move dom.languages.into_entries() { doc.languages.insert(id, move lang) }
+    doc.remap_languages(changes)
+    doc.remap_media(changes)
+    for i in 0..doc.labels.len() { doc.labels[i].node = changes.remap(doc.labels[i].node) }
+    doc.labels.retain { label => label.node != 0 }
+    for i in 0..doc.web_forms.len() { doc.web_forms[i].node = changes.remap(doc.web_forms[i].node) }
+    doc.web_forms.retain { form => form.node != 0 }
+    for i in 0..doc.fields.len() { doc.fields[i].node = changes.remap(doc.fields[i].node) }
+    doc.fields.retain { field => field.node != 0 }
+    doc.fields.sort_by { a, b => a.node.cmp(b.node) }
+    doc.normalize_radios()
+    changes
+}
+
+priv fn ScriptValue.remapped(move value: ScriptValue, changes: Changes) -> ScriptValue {
+    match move value {
+        .Element(key) => {
+            let id = changes.remap(key)
+            if id == 0 && key != 0 { ScriptValue.Null } else { ScriptValue.Element(id) }
+        },
+        .Elements(nodes) => {
+            let mapped: Vec<u64> = []
+            for key in nodes {
+                let id = changes.remap(key)
+                if id != 0 { mapped.push(id) }
+            }
+            .Elements(move mapped)
+        },
+        other => other,
+    }
+}
+
+priv fn remap_bindings(mut bindings: Map<str, Binding>, changes: Changes) {
+    let entries = std.mem.take(mut bindings).into_entries()
+    for (name, binding) in move entries {
+        let constant = binding.constant
+        let variable = binding.variable
+        let value = binding.value.remapped(changes)
+        bindings.insert(move name, Binding { constant, variable, value: move value })
+    }
+}
+
+priv fn EventState.remap(mut state: EventState, changes: Changes) {
+    if changes.inserted.is_empty() && changes.mapping.is_empty() { return }
+    state.listeners.retain { listener => listener.node == 0 || changes.remap(listener.node) != 0 }
+    for i in 0..state.listeners.len() {
+        state.listeners[i].node = changes.remap(state.listeners[i].node)
+    }
+    for i in 0..state.objects.len() {
+        let entries = std.mem.take(mut state.objects[i].props).into_entries()
+        for (name, item) in move entries {
+            state.objects[i].props.insert(move name, item.remapped(changes))
+        }
+    }
+    remap_bindings(mut state.bindings, changes)
+    for i in 0..state.scopes.len() { remap_bindings(mut state.scopes[i].bindings, changes) }
+}
+
+priv fn commit(mut doc: Document, mut state: EventState, move writes: Map<u64, str>, move dom: DomEdits)
+        -> Changes fails { RenderError } {
+    if !dom.order.is_empty() { return commit_tree(mut doc, mut state, move dom, move writes)? }
+    let changes = Changes {
+        wrote: !writes.is_empty() || !dom.nodes.is_empty() || !dom.checked.is_empty(),
+        restyle: !dom.nodes.is_empty() || !dom.checked.is_empty(),
+    }
+    let size = doc.nodes.len()
+    let bytes = state.text_bytes
+    for key in dom.nodes.keys_view() {
+        bytes -= doc.nodes[key].retained_bytes()
+        bytes += dom.node(doc, key).retained_bytes()
+    }
+    for node in writes.keys_view() {
+        if node != 0 && doc.nodes[node].is_value() { continue }
+        if node == 0 {
+            bytes -= doc.title.len()
+        } else if has_child(doc, node) {
+            bytes -= doc.nodes[node + 1].text.len()
+        } else {
+            size += 1
+        }
+        if writes.get_view(node) is .Some(text) { bytes += text.len() }
+    }
+    if size > 32768 || bytes > MAX_INPUT_BYTES + OPERAND_BYTES { fail .Limit }
+    state.text_bytes = bytes
+    for (key, node) in move dom.nodes.into_entries() { doc.nodes[key] = move node }
+    for (key, checked) in dom.checked { doc.set_checked(key, checked) }
+    // Visit only written nodes, right to left so insertions keep indices valid.
+    let targets = writes.into_entries()
+    targets.sort_by { a, b => b.0.cmp(a.0) }
+    for (node, text) in move targets {
+        if node == 0 {
+            changes.title = doc.title != text
+            doc.title = move text
+        } else if doc.nodes[node].is_value() {
+            if doc.nodes[node].text != text { changes.nodes.push(node) }
+            doc.nodes[node].text = move text
+        } else if has_child(doc, node) {
+            if doc.nodes[node + 1].text != text {
+                changes.nodes.push(node)
+                // Text can change the first strong character of a dir=auto ancestor.
+                let ancestor = node
+                while ancestor != 0 {
+                    if doc.nodes[ancestor].auto_dir { changes.restyle = true; break }
+                    if doc.nodes[ancestor].rtl is .Some(_) { break }
+                    ancestor = doc.nodes[ancestor].parent
+                }
+            }
+            doc.nodes[node + 1].text = move text
+        } else {
+            changes.inserted.push(node)
+            let child = Node { parent: node, tag: "#text", text: move text }
+            doc.nodes.insert(node + 1, move child) ?? fail .UnsupportedScript
+            for i in node + 2..doc.nodes.len() {
+                if doc.nodes[i].parent > node { doc.nodes[i].parent += 1 }
+            }
+            for i in 0..doc.fields.len() {
+                if doc.fields[i].node > node { doc.fields[i].node += 1 }
+            }
+            for i in 0..doc.labels.len() {
+                if doc.labels[i].node > node { doc.labels[i].node += 1 }
+            }
+            for i in 0..doc.web_forms.len() {
+                if doc.web_forms[i].node > node { doc.web_forms[i].node += 1 }
+            }
+        }
+    }
+    if !changes.inserted.is_empty() { doc.remap_media(changes) }
+    changes
+}
+
+fn Document.remap_languages(mut doc: Document, changes: Changes) {
+    if doc.languages.is_empty() { return }
+    let entries = std.mem.take(mut doc.languages).into_entries()
+    for (id, lang) in move entries {
+        let current = changes.remap(id)
+        if current != 0 { doc.languages.insert(current, move lang) }
+    }
+}
+
+// Independent source ranges keep comments and tokens inside their script
+// element. Bindings, pending writes and all budgets span the whole document.
+priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError } {
+    let empty: Map<str, Binding> = Map.new()
+    let scopes: Vec<TimerScope> = []
+    let s = Script {
+        source: "", globals: empty, scopes, bindings: Map.new(), locals: Map.new(),
+        writes: Map.new(), listeners: [],
+    }
+    for source in sources {
+        s.source = source.to_owned()
+        s.at = 0
+        s.execute(doc)?
+    }
+    let state = EventState {
+        bindings: Map.new(), listeners: [], text_bytes: doc.title.len(),
+    }
+    let live = live_scopes(state, s.timers)
+    s.validate_bindings(live)?
+    state.listeners = move s.listeners
+    state.bindings = move s.bindings
+    state.objects = move s.objects
+    state.workers = move s.workers
+    for node in doc.nodes {
+        state.text_bytes += node.retained_bytes()
+    }
+    validate_timers(s.timers, state.timers)?
+    let changes = commit(mut doc, mut state, move s.writes, move s.dom)?
+    if !changes.inserted.is_empty() { doc.remap_languages(changes) }
+    if move s.storage is .Some(data) { doc.storage = move data }
+    apply_timers(move s.timers, mut state, live, false)
+    state.remap(changes)
+    if !state.listeners.is_empty() || !state.timers.is_empty() { doc.events = .Some(Box.new(move state)) }
+}
+
+priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask, now_ms: u64)
+        -> Changes fails { RenderError } {
+    let s = Script {
+        source: "", mode: .Dispatch, globals: state.bindings, scopes: state.scopes, bindings: Map.new(),
+        locals: Map.new(), writes: Map.new(), listeners: [],
+        now_ms, timers: TimerEdits { next_id: state.next_id }, objects: state.objects.clone(),
+        workers: state.workers.clone(),
+    }
+    match task {
+        .Event { node, event } => s.dispatch_event(doc, state.listeners, node, event, "")?,
+        .Key { node, key } => s.dispatch_event(doc, state.listeners, node, .Keydown, key.to_owned())?,
+        .Timer => {
+            let timer = state.timers[0]
+            if timer.period_ms == 0 { s.timers.cleared.push(timer.id) }
+            s.scope = timer.scope
+            if timer.message is .Some(message) {
+                s.deliver_message(doc, message)?
+            } else {
+                s.source = timer.body.clone()
+                s.execute(doc)?
+            }
+        },
+    }
+    validate_timers(s.timers, state.timers)?
+    let live = live_scopes(state, s.timers)
+    s.validate_bindings(live)?
+    let scope = s.scope
+    let prevented = s.event.prevented
+    let dom = move s.dom
+    let writes = move s.writes
+    let pending = move s.bindings
+    let captured = move s.captured
+    let objects = move s.objects
+    let timers = move s.timers
+    let changes = commit(mut doc, mut state, move writes, move dom)?
+    if !changes.inserted.is_empty() { doc.remap_languages(changes) }
+    if move s.storage is .Some(data) { doc.storage = move data }
+    changes.prevented = prevented
+    state.objects = move objects
+    state.workers = move s.workers
+    for (name, binding) in move pending.into_entries() {
+        state.bindings.insert(move name, move binding)
+    }
+    for (name, binding) in move captured.into_entries() {
+        if capture_index(state.scopes, scope, name) is .Some(i) {
+            state.scopes[i].bindings.insert(move name, move binding)
+        }
+    }
+    if task is .Timer {
+        // Missed periods coalesce into this tick, including after a tab switch.
+        let period = state.timers[0].period_ms
+        state.timers[0].due_ms = std.u64.saturating_add(now_ms, period)
+    }
+    apply_timers(move timers, mut state, live, task is .Timer)
+    state.remap(changes)
+    changes
+}
+
+// The propagation path belongs to the pre-dispatch tree, even if a handler
+// moves its target. stopPropagation still lets other listeners on this node run.
+fn Script.dispatch_event(mut s: Script, doc: Document, listeners: [Listener], target: u64,
+                         event: DomEvent, move key: str) fails { RenderError } {
+    if target >= doc.nodes.len() { return }
+    if event == .Keydown && doc.control_kind(target) == .Password { key = "Unidentified" }
+    s.event = EventContext { target, kind: event, key: move key }
+    let node = target
+    loop {
+        s.event.current = node
+        for listener in listeners {
+            if listener.node != node || listener.event != event { continue }
+            s.source = listener.body.clone()
+            s.at = 0
+            if !listener.param.is_empty() {
+                s.locals.insert(listener.param.clone(), Binding { constant: false, value: .Event })
+            }
+            s.execute(doc)?
+        }
+        if node == 0 || s.event.stopped || !event.bubbles() { return }
+        node = doc.nodes[node].parent
+    }
+}
+
+pub fn listens(doc: Document, node: u64, event: DomEvent) -> bool {
+    let .Some(boxed) = doc.events else { return false }
+    if node >= doc.nodes.len() { return false }
+    let current = node
+    loop {
+        for listener in boxed.get().listeners {
+            if listener.node == current && listener.event == event { return true }
+        }
+        if current == 0 || !event.bubbles() { return false }
+        current = doc.nodes[current].parent
+    }
+}
+
+// The browser can skip events that have no listeners anywhere in the page.
+// Listener bodies and interpreter state never leave the process.
+pub fn event_types(doc: Document) -> Vec<DomEvent> {
+    let types: Vec<DomEvent> = []
+    if doc.events is .Some(boxed) {
+        for listener in boxed.get().listeners {
+            if !types.contains(listener.event) { types.push(listener.event) }
+        }
+    }
+    types
+}
+
+pub fn Changes.valid_for(changes: Changes, before: [Node], after: [Node]) -> bool {
+    if changes.inserted.len() > 256 || changes.nodes.len() > 256
+            || changes.mapping.len() > DETACHED { return false }
+    if !changes.mapping.is_empty() && changes.mapping[0] != 0 { return false }
+    for i in 1..before.len {
+        let next = changes.remap(i)
+        if next >= after.len || (next != 0 && before[i].tag != after[next].tag) { return false }
+    }
+    true
+}
+
+pub fn dispatch(mut doc: Document, node: u64, event: DomEvent) -> bool fails { RenderError } {
+    run_task(mut doc, .Event { node, event }, 0)?.wrote
+}
+
+/// Time is monotonic milliseconds since the local document opened. The host
+/// supplies it, so parsing and rendering still require no clock capability.
+pub fn run_task(mut doc: Document, task: ScriptTask, now_ms: u64) -> Changes fails { RenderError } {
+    if task is .Timer {
+        let .Some(due) = next_deadline(doc) else { return Changes {} }
+        if due > now_ms { return Changes {} }
+    }
+    let .Some(boxed) = doc.events.take() else { return Changes {} }
+    let state = boxed.take()
+    let result = try dispatch_task(mut doc, mut state, task, now_ms)
+    // Retire a failed interval so it cannot keep waking the UI to fail again.
+    if task is .Timer && result is .Err(_) {
+        let removed = state.timers.try_remove(0)
+        // A worker that failed to start cannot handle queued or future messages.
+        if removed is .Some(timer) && timer.message is .Some(message) && message.kind == .Start {
+            state.workers[message.id] = Worker { active: false }
+            state.prune_worker_messages()
+        }
+        let live = live_scopes(state, TimerEdits {})
+        state.scopes.retain { scope => live.contains(scope.id) }
+    }
+    if !state.listeners.is_empty() || !state.timers.is_empty() {
+        boxed.set(move state)
+        doc.events = .Some(move boxed)
+    }
+    match result {
+        .Ok(changed) => changed,
+        .Err(error) => fail error,
+    }
+}
+
+fn run_script(mut doc: Document, source: str) fails { RenderError } {
+    if source.len() > MAX_SCRIPT_BYTES { fail .Limit }
+    run_scripts(mut doc, [source])?
+}

@@ -1,0 +1,223 @@
+namespace clox_engine
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Submission {
+    pub action: str,
+    pub post: bool,
+    pub data: str,
+    pub password: bool = false,
+}
+
+// Keep nonvisual data in the renderer. Hidden fields never become editable,
+// selectable or accessible controls in the desktop snapshot.
+struct WebForm {
+    node: u64,
+    action: str,
+    post: bool,
+    supported: bool,
+    search_candidate: bool,
+    query_only: bool = false,
+    controls: u64 = 0,
+    hidden: Vec<HiddenValue> = [],
+}
+
+struct HiddenValue {
+    before: u64,
+    name: str,
+    value: str,
+}
+
+priv fn WebTag.has_handler(tag: WebTag) -> bool {
+    for (name, _) in tag.attributes {
+        if name.starts_with("on") { return true }
+    }
+    false
+}
+
+priv fn web_form(tag: WebTag, id: u64) -> WebForm {
+    let action = web_href(tag.raw("action"))
+    let method = tag.keyword("method")
+    let encoding = tag.keyword("enctype")
+    let target = tag.keyword("target")
+    let supported = (tag.raw("action").trim_view().is_empty() || !action.is_empty())
+        && (method.is_empty() || method == "get" || method == "post")
+        && (encoding.is_empty() || encoding == "application/x-www-form-urlencoded")
+        && (target.is_empty() || target == "_self") && !tag.has("onsubmit")
+    let search_candidate = supported && method != "post" && action == "/search" && !tag.has_handler()
+    WebForm { node: id, action: move action, post: method == "post", supported, search_candidate }
+}
+
+// The broker checks the canonical origin and scheme after resolving the URL.
+// Reject explicit downgrades and URL-based submission before offering a field.
+priv fn WebForm.allows_password(form: WebForm) -> bool {
+    form.supported && form.post && !std.text.ascii_lower_str(form.action).starts_with("http:")
+}
+
+fn Document.web_control(mut doc: Document, tag: WebTag, form: u64, id: u64, source: str,
+                             mut at: u64, mut node: Node) -> bool fails { RenderError } {
+    if tag.has("form") || tag.has("formaction") || tag.has("formtarget") || tag.has("formmethod")
+            || tag.has("formenctype") || tag.has("readonly") || tag.has("multiple") { fail .UnsupportedHtml }
+    if tag.has("disabled") {
+        if tag.name != "input" { let _ = head_text(source, mut at, tag.name) }
+        return false
+    }
+    let kind = tag.keyword("type")
+    let name = tag.value("name")
+    let value = tag.value("value")
+    if name.len() > MAX_FIELD_BYTES || value.len() > MAX_FIELD_BYTES { fail .Limit }
+    if form != 0 {
+        let index = doc.web_forms.len() - 1
+        if doc.web_forms[index].node != form { fail .InvalidHtml }
+        if tag.has("onclick") || tag.has("onchange") { doc.web_forms[index].supported = false }
+        if tag.has_handler() { doc.web_forms[index].search_candidate = false }
+        if tag.name == "input" && kind == "hidden" {
+            if doc.web_forms[index].hidden.len() >= 64 { fail .Limit }
+            let before = doc.web_forms[index].controls
+            doc.web_forms[index].hidden.push(HiddenValue { before, name: move name, value: move value })
+            return false
+        }
+        if tag.name == "input" && kind != "" && kind != "text" && kind != "search" && kind != "submit" {
+            doc.web_forms[index].search_candidate = false
+        }
+        doc.web_forms[index].controls += 1
+    }
+    if doc.fields.len() >= 64 { fail .Limit }
+    let field = FormControl { node: id, name: move name, required: tag.has("required") }
+    if node.tag == "input" {
+        field.kind = match kind {
+            "hidden" => return false,
+            "text" | "" | "search" | "email" | "tel" | "url" => .Text,
+            "password" => {
+                if form == 0 || !doc.web_forms[doc.web_forms.len() - 1].allows_password() {
+                    fail .UnsupportedHtml
+                }
+                .Password
+            },
+            "checkbox" => .Checkbox,
+            "radio" => .Radio,
+            "submit" => {
+                node.tag = "button"
+                if form == 0 { .Button } else { .Submit }
+            },
+            _ => fail .UnsupportedHtml,
+        }
+        field.has_value = tag.has("value")
+        field.checked = tag.has("checked")
+        check_field(value)?
+        node.text = move value
+    } else if node.tag == "button" {
+        if kind != "" && kind != "button" && kind != "submit" { fail .UnsupportedHtml }
+        field.kind = if form == 0 || kind == "button" { .Button } else { .Submit }
+        node.text = move value
+    }
+    if field.kind == .Button || field.kind == .Submit { field.required = false }
+    read_control(source, mut at, mut node, mut field)?
+    doc.fields.push(move field)
+    true
+}
+
+// When the entire inline script set was skipped, allow a single initially
+// blank search box followed only by submit buttons. No script can edit it.
+fn Document.simple_search(doc: Document) -> bool {
+    if doc.web_forms.len() != 1 || doc.fields.is_empty() { return false }
+    let form = doc.web_forms[0]
+    if !form.search_candidate || form.controls != doc.fields.len() { return false }
+    let query = doc.fields[0]
+    if query.kind != .Text || query.name != "q" || !doc.nodes[query.node].text.is_empty() { return false }
+    for i in 1..doc.fields.len() {
+        if doc.fields[i].kind != .Submit { return false }
+    }
+    true
+}
+
+priv fn encode_form_part(mut data: str, value: str) {
+    // HTML form entry names and values normalize all line endings to CRLF.
+    let start = 0u64
+    let at = 0u64
+    while at < value.len() {
+        if value.byte(at) != 10 && value.byte(at) != 13 {
+            at += 1
+            continue
+        }
+        std.enc.push_percent(mut data, value[start..at], .Form)
+        data.push("%0D%0A")
+        at += if value.matches_at(at, "\r\n") { 2 } else { 1 }
+        start = at
+    }
+    std.enc.push_percent(mut data, value[start..], .Form)
+}
+
+priv fn append_pair(mut data: str, name: str, value: str) fails { RenderError } {
+    if name.is_empty() { return }
+    if !data.is_empty() { data.push("&") }
+    encode_form_part(mut data, name)
+    data.push("=")
+    encode_form_part(mut data, value)
+    if data.len() > 65536 { fail .Limit }
+}
+
+priv fn WebForm.serialize(form: WebForm, doc: Document, submitter: u64) -> Submission fails { RenderError } {
+    if !form.supported { fail .UnsupportedHtml }
+    if form.query_only {
+        let query = doc.fields[0].node
+        if submitter != query && (doc.fields.len() < 2 || submitter != doc.fields[1].node) {
+            fail .UnsupportedHtml
+        }
+        let value = doc.nodes[query].text
+        if value.trim_view().is_empty() { fail .InvalidHtml }
+        let data = ""
+        append_pair(mut data, "q", value)?
+        return Submission { action: form.action.clone(), post: false, data }
+    }
+    let button = submitter
+    if button == 0 || doc.control_kind(button) != .Submit {
+        button = 0
+        for field in doc.fields {
+            if field.kind == .Submit && doc.form_owner(field.node) == form.node {
+                button = field.node
+                break
+            }
+        }
+    }
+    let data = ""
+    let password = false
+    let position = 0u64
+    let hidden = 0u64
+    for field in doc.fields {
+        if doc.form_owner(field.node) != form.node { continue }
+        if field.kind == .Password {
+            if !form.allows_password() { fail .UnsupportedHtml }
+            password = true
+        }
+        while hidden < form.hidden.len() && form.hidden[hidden].before == position {
+            let item = form.hidden[hidden]
+            append_pair(mut data, item.name, item.value)?
+            hidden += 1
+        }
+        position += 1
+        if field.kind == .Button || (field.kind == .Submit && field.node != button) { continue }
+        if (field.kind == .Radio || field.kind == .Checkbox) && !field.checked { continue }
+        append_pair(mut data, field.name, doc.nodes[field.node].text)?
+    }
+    while hidden < form.hidden.len() {
+        let item = form.hidden[hidden]
+        append_pair(mut data, item.name, item.value)?
+        hidden += 1
+    }
+    Submission { action: form.action.clone(), post: form.post, data, password }
+}
+
+/// Called only after an uncancelled submit event. The broker rechecks the
+/// action URL against the committed document origin before issuing a request.
+pub fn submission(doc: Document, form: u64, submitter: u64) -> Submission fails { RenderError } {
+    if form == 0 || form >= doc.nodes.len() || doc.nodes[form].tag != "form" { fail .InvalidHtml }
+    if submitter >= doc.nodes.len() || (submitter != 0 && doc.form_owner(submitter) != form) {
+        fail .InvalidHtml
+    }
+    if doc.invalid_field(form) != 0 { fail .InvalidHtml }
+    for target in doc.web_forms {
+        if target.node == form { return target.serialize(doc, submitter)? }
+    }
+    fail .UnsupportedHtml
+}

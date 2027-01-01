@@ -1,0 +1,217 @@
+namespace clox_engine
+
+// Comma-separated groups match in document order. Each step describes one
+// compound selector and its relation to the previous step.
+priv enum SelectorTest {
+    Tag(str), Id(str), Class(str),
+    Attr { name: str, value: str, exists: bool, contains: bool, insensitive: bool },
+}
+
+priv struct SelectorStep {
+    tests: Vec<SelectorTest> = [],
+    direct: bool = false,
+}
+
+priv struct SelectorGroup {
+    steps: Vec<SelectorStep> = [],
+}
+
+priv fn attr_test(raw: str) -> SelectorTest fails { RenderError } {
+    let pos = raw.find("=") ?? raw.len()
+    let exists = pos == raw.len()
+    let contains = !exists && pos != 0 && raw.byte(pos - 1) == '*'
+    let end = if contains { pos - 1 } else { pos }
+    let name = std.text.ascii_lower_str(raw[..end].trim())
+    if name.is_empty() || (name.skip_bytes(0) { c => std.text.is_ascii_alnum(c) || c == '-' }) != name.len() {
+        fail .UnsupportedScript
+    }
+    let insensitive = false
+    let value = ""
+    if !exists {
+        let data = raw[pos + 1..].trim()
+        if data.len() >= 2 && std.text.eq_ignore_ascii_case(data[data.len() - 2..], " i") {
+            insensitive = true
+            data = data[..data.len() - 2].trim()
+        }
+        if data.is_empty() { fail .UnsupportedScript }
+        let first = data.byte(0)
+        if first == '"' || first == '\'' {
+            if data.len() < 2 || data.byte(data.len() - 1) != first { fail .UnsupportedScript }
+            value = data[1..data.len() - 1].clone()
+        } else {
+            value = move data
+        }
+    }
+    .Attr { name: move name, value: move value, exists, contains, insensitive }
+}
+
+priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError } {
+    if source.len() > 4096 { fail .Limit }
+    let groups: Vec<SelectorGroup> = []
+    let at = source.skip_bytes(0, std.text.is_ascii_space)
+    let count = 0u64
+    loop {
+        let group = SelectorGroup {}
+        loop {
+            let step = SelectorStep {}
+            if !group.steps.is_empty() && source.matches_at(at, ">") {
+                step.direct = true
+                at = source.skip_bytes(at + 1, std.text.is_ascii_space)
+            }
+            let start = at
+            if source.matches_at(at, "*") { at += 1 }
+            while at < source.len() {
+                let c = source.byte(at)
+                if std.text.is_ascii_space(c) || c == '>' || c == ',' { break }
+                count += 1
+                if count > 64 { fail .Limit }
+                if c == '[' {
+                    let end = source.find_from("]", at + 1) ?? fail .UnsupportedScript
+                    step.tests.push(attr_test(source[at + 1..end])?)
+                    at = end + 1
+                    continue
+                }
+                if at != start && c != '#' && c != '.' { fail .UnsupportedScript }
+                let begin = at
+                if c == '#' || c == '.' { at += 1 }
+                if source.matches_at(at, "-") && (at + 1 == source.len() || std.text.is_ascii_digit(source.byte(at + 1))) {
+                    fail .ScriptSyntax
+                }
+                at = source.skip_bytes(at) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+                if begin == at { fail .UnsupportedScript }
+                let .Ok(parsed) = try simple_selector(source[begin..at]) else { fail .UnsupportedScript }
+                let term: SelectorTest = match parsed {
+                    .Class(name) => .Class(name.to_owned()),
+                    .Id(name) => .Id(name.to_owned()),
+                    .Tag(name) => .Tag(name.to_owned()),
+                }
+                step.tests.push(move term)
+            }
+            if at == start { fail .UnsupportedScript }
+            group.steps.push(move step)
+            if group.steps.len() > 16 { fail .Limit }
+            at = source.skip_bytes(at, std.text.is_ascii_space)
+            if at == source.len() || source.matches_at(at, ",") { break }
+        }
+        groups.push(move group)
+        if groups.len() > 16 { fail .Limit }
+        if at == source.len() { break }
+        at = source.skip_bytes(at + 1, std.text.is_ascii_space)
+    }
+    groups
+}
+
+fn DomEdits.attribute(dom: DomEdits, doc: Document, key: u64, name: str) -> Option<view str> {
+    let node = dom.node(doc, key)
+    match name {
+        "lang" => {
+            if dom.languages.get_view(key) is .Some(lang) { return .Some(lang) }
+            return doc.languages.get_view(key)
+        },
+        "id" if !node.id.is_empty() => return .Some(node.id),
+        "class" if !node.classes.is_empty() => return .Some(node.classes),
+        "style" if !node.inline_style.is_empty() => return .Some(node.inline_style),
+        "href" if !node.href.is_empty() => return .Some(node.href),
+        "name" => {
+            for field in doc.fields {
+                if field.node == key && !field.name.is_empty() { return .Some(field.name) }
+            }
+        },
+        "title" => {
+            for label in doc.labels {
+                if label.node == key && label.title is .Some(title) { return .Some(title) }
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+fn Script.scan_bytes(mut s: Script, bytes: u64) fails { RenderError } {
+    if bytes > s.class_bytes_left { fail .Limit }
+    s.class_bytes_left -= bytes
+}
+
+priv fn Script.test_step(mut s: Script, doc: Document, id: u64, step: SelectorStep)
+        -> bool fails { RenderError } {
+    for term in step.tests {
+        match term {
+            .Tag(tag) => {
+                if !std.text.eq_ignore_ascii_case(s.dom.node(doc, id).tag, tag) { return false }
+            },
+            .Id(name) => { if s.dom.node(doc, id).id != name { return false } },
+            .Class(name) => {
+                let bytes = s.dom.node(doc, id).classes.len()
+                if bytes < name.len() { return false }
+                s.scan_bytes(bytes)?
+                if !has_class(s.dom.node(doc, id).classes, name) { return false }
+            },
+            .Attr { name, value, exists, contains, insensitive } => {
+                if name == "title" { s.visit(doc.labels.len())? }
+                let .Some(raw) = s.dom.attribute(doc, id, name) else { return false }
+                if exists { continue }
+                if contains {
+                    if value.is_empty() { return false }
+                    if insensitive {
+                        if !std.text.ascii_lower_str(raw.to_owned()).contains(std.text.ascii_lower_str(value)) {
+                            return false
+                        }
+                    } else if !raw.contains(value) { return false }
+                } else if insensitive {
+                    if !std.text.eq_ignore_ascii_case(raw, value) { return false }
+                } else if raw != value { return false }
+            },
+        }
+    }
+    true
+}
+
+priv fn Script.match_group(mut s: Script, doc: Document, id: u64, group: SelectorGroup)
+        -> bool fails { RenderError } {
+    let index = group.steps.len() - 1
+    if !s.test_step(doc, id, group.steps[index])? { return false }
+    let current = id
+    while index > 0 {
+        let direct = group.steps[index].direct
+        index -= 1
+        loop {
+            s.visit(1)?
+            current = s.dom.node(doc, current).parent
+            if current == 0 || current == DETACHED { return false }
+            if s.test_step(doc, current, group.steps[index])? { break }
+            if direct { return false }
+        }
+    }
+    true
+}
+
+fn Script.query(mut s: Script, doc: Document, root: u64, method: str, argument: str)
+        -> ScriptValue fails { RenderError } {
+    let by_id = method == "getElementById"
+    let all = method == "querySelectorAll"
+    let groups: Vec<SelectorGroup> = if by_id { [] } else {
+        match try parse_selectors(argument) {
+            .Ok(parsed) => parsed,
+            .Err(.ScriptSyntax) => return s.raise("DOMException", "SyntaxError")?,
+            .Err(error) => fail error,
+        }
+    }
+    let start = s.position(root)?
+    let end = s.subtree_end(doc, start)?
+    let nodes: Vec<u64> = []
+    for i in start + 1..end {
+        let key = s.dom.index(i)
+        if s.dom.node(doc, key).tag == "#text" { continue }
+        if by_id {
+            if !argument.is_empty() && s.dom.node(doc, key).id == argument { return .Element(key) }
+            continue
+        }
+        for group in groups {
+            if !s.match_group(doc, key, group)? { continue }
+            if !all { return .Element(key) }
+            nodes.push(key)
+            break
+        }
+    }
+    if all { .Elements(move nodes) } else { .Null }
+}

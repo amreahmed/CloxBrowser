@@ -1,0 +1,172 @@
+namespace clox_engine
+
+@derive(Copy, Eq, std.Json)
+enum Display { Block, Flex, Grid, Hidden }
+@derive(Copy, Eq, std.Json)
+enum Axis { Row, Reverse, Column }
+@derive(Copy, Eq, std.Json)
+enum Justify { Start, End, Center, Between, Around, Evenly }
+@derive(Copy, Eq, std.Json)
+enum Align { Start, End, Center, Stretch }
+@derive(Copy, Eq, std.Json)
+enum TextAlign { Start, End, Center, Left, Right }
+@derive(Copy, Eq, std.Json)
+enum Leading { Normal, Pixels(u16), Hundredths(u16) }
+@derive(Copy, Eq, std.Json)
+enum Track { Pixels(u16), Fraction(u16) }
+
+// Retain a container description only on nodes which establish one.
+@derive(std.Json)
+struct Container {
+    display: Display = .Block,
+    axis: Axis = .Row,
+    wrap: bool = false,
+    justify: Justify = .Start,
+    align: Align = .Stretch,
+    row_gap: u16 = 0,
+    column_gap: u16 = 0,
+    tracks: Vec<Track> = [],
+}
+
+pub fn Style.valid_flow(style: Style) -> bool {
+    if style.basis is .Some(n) && n > 16384 { return false }
+    if style.leading is .Pixels(n) && (n == 0 || n > 16384) { return false }
+    if style.leading is .Hundredths(n) && (n == 0 || n > 1000) { return false }
+    let .Some(container) = style.container else { return true }
+    if container.row_gap > 16384 || container.column_gap > 16384 ||
+            container.tracks.len() > 64 || container.display == .Block { return false }
+    for track in container.tracks {
+        if track is .Pixels(px) && px > 16384 { return false }
+        if track is .Fraction(fr) && fr == 0 { return false }
+    }
+    true
+}
+
+priv fn css_number(raw: str) -> u16 fails { RenderError } {
+    if raw.is_empty() { fail .InvalidCss }
+    for i in 0..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) { fail .UnsupportedCss }
+    }
+    let n = std.num.parse_u64(raw) ?? fail .Limit
+    if n > 65535 { fail .Limit }
+    n.to_u16()
+}
+
+priv fn css_leading(value: str) -> Leading fails { RenderError } {
+    if value == "normal" { return .Normal }
+    if value.ends_with("px") {
+        let px = css_pixels(value)?
+        if px == 0 { fail .UnsupportedCss }
+        return .Pixels(px)
+    }
+    let dot = value.find(".") ?? value.len()
+    let whole = if dot == 0 { 0u64 } else { css_number(value[..dot])?.to_u64() }
+    let ratio = whole * 100
+    if dot < value.len() {
+        let fraction: view str = value[dot + 1..]
+        if fraction.len() > 2 { fail .UnsupportedCss }
+        ratio += css_number(fraction)?.to_u64() * (if fraction.len() == 1 { 10u64 } else { 1u64 })
+    }
+    if ratio == 0 || ratio > 1000 { fail .UnsupportedCss }
+    .Hundredths(ratio.to_u16())
+}
+
+priv fn css_track(value: str) -> Track fails { RenderError } {
+    if value.ends_with("fr") {
+        let n = css_number(value[..value.len() - 2])?
+        if n == 0 { fail .UnsupportedCss }
+        return .Fraction(n)
+    }
+    .Pixels(css_pixels(value)?)
+}
+
+priv fn css_tracks(value: str) -> Vec<Track> fails { RenderError } {
+    if value == "none" { return [] }
+    if value.starts_with("repeat(") && value.ends_with(")") {
+        let comma = value.find(",") ?? fail .InvalidCss
+        let n = css_number(value[7..comma].trim_view())?
+        if n == 0 || n > 64 { fail .Limit }
+        let track = css_track(value[comma + 1..value.len() - 1].trim_view())?
+        return Vec.filled(n.to_u64(), track)
+    }
+    let tracks: Vec<Track> = []
+    let at = 0u64
+    while at < value.len() {
+        if tracks.len() == 64 { fail .Limit }
+        let end = value.skip_bytes(at) { b => !std.text.is_ascii_space(b) }
+        tracks.push(css_track(value[at..end])?)
+        at = value.skip_bytes(end, std.text.is_ascii_space)
+    }
+    tracks
+}
+
+priv fn css_basis(value: str) -> Option<u16> fails { RenderError } {
+    if value == "auto" { return .None }
+    if value == "0%" { return .Some(0) }
+    .Some(css_pixels(value)?)
+}
+
+priv fn css_flex(value: str, mut d: Declarations) fails { RenderError } {
+    d.grow = .Some(0)
+    d.shrink = .Some(value != "none")
+    d.basis = .Some(.None)
+    if value == "none" || value == "initial" { return }
+    if value == "auto" { d.grow = .Some(1); return }
+    let end = value.skip_bytes(0, std.text.is_ascii_digit)
+    d.grow = .Some(css_number(value[..end])?)
+    d.basis = .Some(.Some(0))
+    if end == value.len() { return }
+    if !std.text.is_ascii_space(value.byte(end)) { fail .UnsupportedCss }
+    let rest = value[end..].trim_view()
+    if rest.starts_with("1 ") || rest.starts_with("0 ") || rest == "0" || rest == "1" {
+        d.shrink = .Some(rest.byte(0) == '1')
+        if rest.len() > 1 { d.basis = .Some(css_basis(rest[1..].trim_view())?) }
+    } else {
+        d.basis = .Some(css_basis(rest)?)
+    }
+}
+
+priv fn flow_declaration(key: str, value: str, mut d: Declarations) fails { RenderError } {
+    match key {
+        "display" => d.display = .Some(match value {
+            "block" => .Block, "grid" => .Grid, "flex" => .Flex, "none" => .Hidden,
+            _ => fail .UnsupportedCss,
+        }),
+        "grid-template-columns" => d.tracks = .Some(css_tracks(value)?),
+        "gap" => {
+            let end = value.skip_bytes(0) { b => !std.text.is_ascii_space(b) }
+            d.row_gap = .Some(css_pixels(value[..end])?)
+            d.column_gap = if end == value.len() { d.row_gap } else { .Some(css_pixels(value[end..].trim_view())?) }
+        },
+        "row-gap" => d.row_gap = .Some(css_pixels(value)?),
+        "column-gap" => d.column_gap = .Some(css_pixels(value)?),
+        "flex-direction" => d.axis = .Some(match value {
+            "row" => .Row, "row-reverse" => .Reverse, "column" => .Column,
+            _ => fail .UnsupportedCss,
+        }),
+        "flex-wrap" => d.wrap = .Some(match value {
+            "wrap" => true, "nowrap" => false, _ => fail .UnsupportedCss,
+        }),
+        "flex" => css_flex(value, mut d)?,
+        "flex-grow" => d.grow = .Some(css_number(value)?),
+        "flex-basis" => d.basis = .Some(css_basis(value)?),
+        "flex-shrink" => d.shrink = .Some(match value {
+            "0" => false, "1" => true, _ => fail .UnsupportedCss,
+        }),
+        "justify-content" => d.justify = .Some(match value {
+            "flex-start" | "start" | "normal" => .Start, "flex-end" | "end" => .End,
+            "center" => .Center, "space-between" => .Between, "space-around" => .Around,
+            "space-evenly" => .Evenly, _ => fail .UnsupportedCss,
+        }),
+        "align-items" => d.align = .Some(match value {
+            "flex-start" | "start" => .Start, "flex-end" | "end" => .End,
+            "center" => .Center, "stretch" | "normal" => .Stretch, _ => fail .UnsupportedCss,
+        }),
+        "text-align" => d.text_align = .Some(match value {
+            "left" => .Left, "right" => .Right, "start" => .Start, "end" => .End, "center" => .Center,
+            _ => fail .UnsupportedCss,
+        }),
+        "line-height" => d.leading = .Some(css_leading(value)?),
+        _ => fail .UnsupportedCss,
+    }
+}

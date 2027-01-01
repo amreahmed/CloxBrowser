@@ -1,0 +1,142 @@
+name: Clox native checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: blood-0.0.28-linux-x86_64.tar.gz
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - os: windows-2025
+            archive: blood-0.0.28-windows-x86_64.zip
+            sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - name: Preserve LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Verify and unpack Blood 0.0.28
+        shell: pwsh
+        run: |
+          $archive = "${{ matrix.archive }}"
+          $package = Join-Path $env:RUNNER_TEMP $archive
+          $tools = Join-Path $env:RUNNER_TEMP blood
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive" -OutFile $package
+          if ((Get-FileHash $package -Algorithm SHA256).Hash -ne "${{ matrix.sha256 }}") {
+            throw 'Blood archive checksum mismatch'
+          }
+          New-Item -ItemType Directory -Path $tools | Out-Null
+          tar -xf $package -C $tools
+          if ($LASTEXITCODE -ne 0) { throw 'Blood extraction failed' }
+          if ($IsWindows) { $tools = Join-Path $tools bin }
+          $tools >> $env:GITHUB_PATH
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+      - name: Install Linux window, accessibility and display test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config patchelf fonts-liberation2 fonts-dejavu-core \
+            libatk1.0-dev libatk-bridge2.0-dev libglib2.0-dev libwayland-dev libxkbcommon-dev \
+            libdecor-0-dev libegl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev libxrender-dev \
+            sway wtype wl-clipboard grim python3-pil ffmpeg
+      - name: Build and exercise the packaged Linux browser under headless Wayland
+        if: runner.os == 'Linux'
+        run: |
+          python3 packaging/build-linux.py
+          ln -s "$PWD/build/lib/libSDL3.so.0" "$RUNNER_TEMP/libSDL3.so"
+          LIBRARY_PATH="$RUNNER_TEMP" LD_LIBRARY_PATH="$PWD/build/lib" \
+            blood --frozen test clox_desktop --engine native
+          python3 -B benchmarks/display.py
+          python3 -B benchmarks/timers.py
+          python3 -B benchmarks/restore.py
+          /usr/bin/python3 -B benchmarks/media.py
+          python3 -B benchmarks/sandbox.py
+          python3 -B benchmarks/transport.py
+          python3 -B benchmarks/online.py
+          tar -czf build/clox-linux-x64.tar.gz -C build clox-browser lib/libSDL3.so.0 lib/SDL-LICENSE.txt \
+            lib/LICENSE.aws-lc lib/NOTICE.aws-lc -C .. fixtures/*.html
+      - name: Verify and unpack SDL for Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP SDL3.zip
+          Invoke-WebRequest 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-VC.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b') {
+            throw 'SDL archive checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+      - name: Build and check Windows desktop, both renderers and comparison prototype
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          if ($IsWindows) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+            Get-Command clang.exe, lld-link.exe
+            $sdl = Join-Path $env:RUNNER_TEMP SDL3-3.4.22
+            $env:LIB = "$sdl\lib\x64;$env:LIB"
+            $env:PATH = "$sdl\lib\x64;$env:PATH"
+            blood --frozen test clox_desktop --engine native
+            $desktop = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\clox-windows-x64"
+            blood --frozen build clox_desktop.main --release --opt 1 --lto off -o "$desktop\clox-browser.exe"
+            Copy-Item "$sdl\lib\x64\SDL3.dll" $desktop
+            Copy-Item "$sdl\LICENSE.txt" "$desktop\SDL-LICENSE.txt"
+            Copy-Item packaging\*.aws-lc $desktop
+            New-Item -ItemType Directory -Path "$desktop\fixtures" | Out-Null
+            Copy-Item fixtures\*.html "$desktop\fixtures"
+            cl.exe /nologo /std:c11 /Fobuild\windows-sandbox.obj /Febuild\windows-sandbox.exe packaging\windows-sandbox.c advapi32.lib ole32.lib
+            icacls.exe $desktop /grant '*S-1-15-2-2:(OI)(CI)(RX)' /T
+            & ./build/windows-sandbox.exe "$desktop\clox-browser.exe"
+            cl.exe /nologo /std:c11 /Fobuild\windows-smoke.obj /Febuild\windows-smoke.exe packaging\windows-smoke.c user32.lib shcore.lib oleacc.lib oleaut32.lib ole32.lib uuid.lib
+            $probe = (Resolve-Path build\windows-smoke.exe).Path
+            Push-Location $desktop
+            try { & $probe } finally { Pop-Location }
+            node packaging/windows-online.mjs $probe $desktop
+            Compress-Archive "$desktop\*" build\clox-windows-x64.zip
+          }
+          blood --frozen test clox_net --engine native
+          $suffix = if ($IsWindows) { '.exe' } else { '' }
+          blood --frozen build clox_render.main --release --opt 1 --lto off -o "build/clox-render$suffix"
+          blood --frozen build clox_render.bench.main --release --opt 1 --lto off -o "build/clox-bench$suffix"
+          & "./build/clox-render$suffix" fixtures/first-light.html build/first-light.png 640 450
+          foreach ($count in 1, 100, 1000) {
+            & "./build/clox-bench$suffix" $count > "build/render-$count.jsonl"
+          }
+          node packaging/check.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            build/clox-linux-x64.tar.gz
+            build/clox-windows-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renderer-${{ matrix.os }}
+          path: |
+            build/first-light.png
+            build/render-*.jsonl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rank-${{ matrix.os }}
+          path: build/rank.json
+          if-no-files-found: error

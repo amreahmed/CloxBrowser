@@ -1,0 +1,68 @@
+namespace clox_host
+
+priv const MAX_BYTES: u64 = 262144
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Request {
+    v: u32,
+    id: u32,
+    epoch: u32,
+    kind: str,
+    threshold: u32,
+    tabs: Vec<clox_core.Tab>,
+}
+
+@derive(std.Json)
+priv struct Reply {
+    v: u32,
+    id: u32,
+    epoch: u32,
+    candidates: Vec<clox_core.Candidate>,
+}
+
+/// Read just this field, leaving any pipelined messages in the pipe.
+priv fn read_exact(mut buffer: std.bytes.Bytes, length: u64) -> bool
+        needs { std.sys.Stdio } fails { std.sys.IoError } {
+    buffer.clear()
+    while buffer.len() < length {
+        let left = length - buffer.len()
+        if std.sys.Stdio.read_in_max(mut buffer, left)? == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio }
+        fails { std.sys.IoError, std.json.Bad, clox_core.InvalidBatch } {
+    let frame = std.bytes.Bytes.new()
+    while read_exact(mut frame, 4)? {
+        // The native byte order of both supported x64 platforms is little-endian.
+        let size = std.bytes.load_u32_le(frame, 0).to_u64()
+        if size == 0 || size > MAX_BYTES || !read_exact(mut frame, size)? {
+            return 1
+        }
+        let request: Request = std.json.decode_bytes(frame)?
+        if request.v != 1 || request.kind != "rankSleep" {
+            return 1
+        }
+        let candidates = clox_core.rank_sleep(request.tabs, request.threshold)?
+        let body = std.json.encode(Reply {
+            v: request.v, id: request.id, epoch: request.epoch, candidates,
+        })
+        if body.len() > MAX_BYTES {
+            return 1
+        }
+        frame.clear()
+        frame.push_u32_le(body.len().to_u32())
+        frame.push_str(body)
+        std.sys.Stdio.write_out_no_sigpipe(frame)?
+    }
+    // EOF between frames is a normal disconnect. A short header is an error.
+    if frame.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    serve() ?? 1
+}
