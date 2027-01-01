@@ -33,6 +33,8 @@ Phase 6 focuses on completing these tasks and comparing pages with Chrome. Deskt
 
 ## Inside the browser
 
+The workspace contains seven Blood packages. GitHub’s language chart currently omits `.blood` files. Start with the desktop entry point and follow a web page through the broker and parser. [Workspace](workspace.blood) · [Main loop](clox_desktop/main.blood) · [Broker](clox_desktop/broker.blood) · [Web parser](clox_engine/web.blood)
+
 The desktop process handles navigation, network requests, layout and painting. A sandboxed Clox process parses web pages and runs supported scripts. SDL3 handles windows, input, audio and presentation. Native adapters provide process isolation and accessibility. Blood’s TLS provider uses AWS-LC for cryptography. [Engine](clox_engine/) · [Network](clox_net/) · [Desktop](clox_desktop/) · [Dependencies](REPORT.md#packages-and-dependencies)
 
 To report a broken page, include its public URL, your OS, the commit you tested, the steps you took and what you expected to see. A small HTML example that reproduces the issue helps us add a regression test. [Open an issue](https://github.com/amreahmed/CloxBrowser/issues/new)

@@ -5,6 +5,7 @@ permissions:
 
 jobs:
   native:
+    name: Native checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:

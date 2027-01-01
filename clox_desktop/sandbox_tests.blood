@@ -1,6 +1,11 @@
 namespace clox_desktop
 
-test "sandbox frame headers count bytes and reject oversized input before allocation" {
+test "sandbox frames count UTF-8 bytes and reject oversized input and writes to the child channel" {
+    let payload = "م".repeat(128)
+    let .Some(encoded) = frame_header(payload.len()) else { assert false; return }
+    assert encoded == [0u8, 0, 1, 0]
+    // Channel zero is reserved for the renderer. The browser cannot write to it.
+    provide { Sandbox } { assert !send_frame(0, payload) }
     for size in [0u64, 1, 255, 256, 65536, FRAME_LIMIT] {
         let .Some(header) = frame_header(size) else { assert false; return }
         let .Some(actual) = frame_size(header) else { assert false; return }

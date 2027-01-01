@@ -4,6 +4,14 @@ test "the maximum network document fits one source frame and the web parser" {
     assert clox_net.MAX_DOCUMENT_BYTES == clox_engine.MAX_WEB_BYTES
     assert clox_net.MAX_DOCUMENT_BYTES <= FRAME_LIMIT
     assert fetch_message(.TooLarge).contains("4 MiB")
+    let title = "<title>At the limit</title>"
+    let source = " ".repeat(clox_net.MAX_DOCUMENT_BYTES - title.len())
+    source.push(title)
+    let .Some(header) = frame_header(source.len()) else { assert false; return }
+    let .Some(size) = frame_size(header) else { assert false; return }
+    assert size == clox_net.MAX_DOCUMENT_BYTES
+    let doc = clox_engine.finish_web(clox_engine.prepare_web(source)?, [], clox_engine.WebStorage {})?
+    assert doc.title == "At the limit"
 }
 
 test "oversized form data reports the form limit" {
