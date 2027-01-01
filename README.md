@@ -6,7 +6,13 @@ Clox is an experimental desktop web browser for Linux and Windows. Its HTML pars
 
 ![Clox rendering a local ferry office page with English and Arabic text](docs/images/clox-harbour.png)
 
-## Try it on Linux
+## Try Clox
+
+Sign in to GitHub, open a successful run on `main` and download the `desktop-ubuntu-24.04` or `desktop-windows-2025` artifact. Extract the ZIP and the package inside it into a dedicated folder. Run `./clox-browser` on Linux or `clox-browser.exe` on Windows. Windows needs the Visual C++ runtime and read and execute permissions for the sandbox. [Download builds](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) · [Setup](REPORT.md#try-it) · [Windows permissions](REPORT.md#windows-verification)
+
+Press **Ctrl+L** to enter a URL. For a local demo, open **Check ferry capacity** on the start page and choose **Board a group**. A worker updates the remaining seats from 24 to 22. [Controls and examples](REPORT.md#try-it)
+
+### Build from source on Linux
 
 Install Blood 0.0.28 and the Linux build dependencies, then run these commands from the project root. The build downloads and verifies a pinned SDL3 archive. [Blood binaries](https://github.com/anomalyco/blood/releases/tag/v0.0.28) · [Prerequisites and tests](REPORT.md#reproduce-on-linux)
 
@@ -16,8 +22,6 @@ python3 packaging/build-linux.py
 ./build/clox-browser --private https://example.com/
 ```
 
-Press **Ctrl+L** to enter a URL. For a local demo, open `fixtures/worker.html` and choose **Board a group**. A worker updates the remaining seats from 24 to 22. [Controls and examples](REPORT.md#try-it) · [Windows setup](REPORT.md#windows-verification)
-
 ## What works on the web
 
 Clox can run scripts, submit forms and load same-origin resources on supported pages. Reader mode shows text and links when a page needs features or security policies the engine cannot handle yet. These checks used a signed-out Linux session.
@@ -25,9 +29,11 @@ Clox can run scripts, submit forms and load same-origin resources on supported p
 | Site | Observed behavior |
 | --- | --- |
 | example.com | A script creates the **Learn more** link, which opens IANA. |
-| GitHub | Reader displays public repository text, a README and issue threads. Interactive search and diff controls still need testing. |
-| Google | The homepage accepts a query. Search reaches Google’s JavaScript prompt before displaying results. |
+| GitHub | Reader displays public repositories, including this README, and issue threads. Interactive search and diff controls still need testing. |
+| Wikipedia | Reader displays the Web browser article. Following a link to the main page and going back works. Jumping to a section needs work. |
+| Google | The homepage accepts a query. Search stops at Google’s JavaScript prompt. |
 | YouTube | Reader shows the title and description from page metadata. Streaming playback is pending. |
+| Reddit | Reader found no visible text on the programming community page. |
 
 Phase 6 focuses on completing these tasks and comparing pages with Chrome. Desktop polish follows in Phase 7. [Live checks](PLAN.md#live-browsing-checks) · [Test results](REPORT.md#verification)
 

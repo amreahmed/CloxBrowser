@@ -1,12 +1,12 @@
 # Clox Browser implementation report
 
-1 January 2027 · Linux x86-64 verified · Windows x64 tested under Wine
+1 January 2027 · Linux x86-64 verified · Windows x64 tested on Windows Server 2025 and under Wine
 
 **Phase 6 focuses on everyday browsing.** The first changes expand JavaScript, CSS selectors and support for Content Security Policy. GitHub repositories and issues are readable in Reader mode. Google search results and YouTube playback are still open milestones. [Roadmap](PLAN.md#phase-6-everyday-browsing) · [Controls](#memory-saver-and-lazy-restore) · [Compatibility](#what-works-online-and-locally)
 
 [CI builds](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) · [Package checksums](#packages-and-dependencies)
 
-**Results.** In Phase 5, lazy restore cut initial memory by **65.54%** across five paired launches with 50 local articles. With 50 interactive HTTP tabs loaded, the Phase 5 Linux build used **76.7 MiB** across its UI and 50 renderers on a short, controlled workload. Phase 5 passed all 62 adapted standards cases. The updated browser passed all 247 internal tests in four Linux configurations. Windows passed local UI and online Reader checks under Wine. Native Windows acceptance is pending. [Local restore](#lazy-restore) · [HTTP comparison](#resident-http-tabs) · [Standards sample](#standards-sample) · [Verification](#verification)
+**Results.** In Phase 5, lazy restore cut initial memory by **65.54%** across five paired launches with 50 local articles. With 50 interactive HTTP tabs loaded, the Phase 5 Linux build used **76.7 MiB** across its UI and 50 renderers on a short, controlled workload. The updated browser passed all 62 adapted standards cases and all 247 internal tests in four Linux configurations. Windows Server 2025 passed AppContainer isolation, interactive HTTP, resizing, clipboard and accessibility API checks. [Local restore](#lazy-restore) · [HTTP comparison](#resident-http-tabs) · [Standards sample](#standards-sample) · [Verification](#verification)
 
 ![Memory saver in Clox showing two sleeping tabs, an interactive ferry page and the selected Field notes tab](docs/images/clox-memory.png)
 
@@ -164,17 +164,17 @@ The engine declares zero system capabilities. Blood’s pinned `text.font` and `
 
 ### Packages and dependencies
 
-Clox runs independently of Chrome, Firefox, WebKit and V8. The earlier Firefox extension and host serve as comparison tools. The Linux executable loads the bundled SDL3 via `$ORIGIN/lib` and links libc, libm, the loader, ATK, the ATK bridge, GIO, GObject and GLib. The **1,976,792-byte** renderer CLI uses libc, libm and the loader. The Linux package includes a pinned development build of SDL 3.5.3 with shared-memory Wayland presentation. Windows ships with SDL 3.4.22. Both packages link native AWS-LC cryptography through Blood’s TLS provider and include its license and notice, the SDL license and ten HTML examples. Windows also includes the MinGW and LLVM notices. C adapters also implement the OS sandbox and communication channel. [Desktop manifest](clox_desktop/package.blood) · [CLI manifest](clox_render/package.blood) · [Linux packaging](packaging/build-linux.py) · [SDL revision](https://github.com/libsdl-org/SDL/commit/5df8c828a11f51b591ae2788b594398245549874)
+Clox runs independently of Chrome, Firefox, WebKit and V8. The earlier Firefox extension and host serve as comparison tools. The Linux executable loads the bundled SDL3 via `$ORIGIN/lib` and links libc, libm, the loader, ATK, the ATK bridge, GIO, GObject and GLib. The **1,976,792-byte** renderer CLI uses libc, libm and the loader. The Linux package includes a pinned development build of SDL 3.5.3 with shared-memory Wayland presentation. Windows ships with SDL 3.4.22. Both packages link native AWS-LC cryptography through Blood’s TLS provider and include its license and notice, the SDL license and ten HTML examples. The local Windows cross-build also includes the MinGW and LLVM notices. C adapters also implement the OS sandbox and communication channel. [Desktop manifest](clox_desktop/package.blood) · [CLI manifest](clox_render/package.blood) · [Linux packaging](packaging/build-linux.py) · [SDL revision](https://github.com/libsdl-org/SDL/commit/5df8c828a11f51b591ae2788b594398245549874)
 
 The table identifies the local files used for verification. Hosted builds can produce different bytes because the build environment and archive timestamps vary.
 
 | File | Bytes | SHA-256 |
 |---|---:|---|
-| `build/clox-linux-x64.tar.gz` | 5,080,211 | `b05de71f676d6b621b33076d195b73238ddb9277faaf1a1b0d3e056c023ff9fa` |
-| `build/clox-windows-x64.zip` | 3,965,106 | `315b11cb2c0495b309fa49137e5f785c7cb65867e7170356a647387023ddc305` |
-| `build/clox-browser` | 6,773,888 | `0b2df954d9a2b7ac6fb10b3671ad4831a8cdbf4c7464ae8f20d2f9ee251f40f3` |
-| `build/windows-x64/clox-browser.exe` | 5,528,576 | `200357d46c71756f002f0ff1a6319f37bfed7e5ecbe52d86be72f09842a4ef13` |
-| `build/clox-render` | 1,976,792 | `c8298fea7ac845a9e3e88caa143cbb77db8e8be80361cc25be5e5ffdd15046d7` |
+| `build/clox-linux-x64.tar.gz` | 5,078,125 | `210d0c774786c18c5927d03bb2dcf4f1436c2786df364b2035e1a28b1cfb59b7` |
+| `build/clox-windows-x64.zip` | 3,964,383 | `3e4db1ad295772b9e8074672bd3e3912800c76aa7965b2cca24f1ae245ae2a1a` |
+| `build/clox-browser` | 6,769,792 | `b2e83e7094b916499926a0dc5342c173f2819dbb2680673c86ad30ddd417d45b` |
+| `build/windows-x64/clox-browser.exe` | 5,527,040 | `3daebede60a4cfdd0e419ec8ffa1cdcb405f9e8b1fc001367c875f59cd4d6320` |
+| `build/clox-render` | 1,976,792 | `a2608280b601fcb7a64317022eb650df418ae003b4630056b834477d045be0fe` |
 
 ## Linux performance
 
@@ -373,7 +373,7 @@ These measurements cover static local documents on one headless Linux configurat
 
 ## Standards sample
 
-**All 62 adapted cases passed in Phase 5.** The release Blood probe ran each case in a fresh process from a verified offline cache. Python checked the source digests and adapted the assertion harnesses. This pinned sample covers non-strict boolean literals, strict equality, `if` statements and five DOM selector pages. [Runner and method](benchmarks/standards.md) · [Source hashes](benchmarks/standards.lock.json) · [Phase 5 results](docs/measurements/phase5-standards.json)
+**All 62 adapted cases passed in Phase 5 and again in Phase 6.** The release Blood probe ran each case in a fresh process from a verified offline cache. Python checked the source digests and adapted the assertion harnesses. This pinned sample covers non-strict boolean literals, strict equality, `if` statements and five DOM selector pages. [Runner and method](benchmarks/standards.md) · [Source hashes](benchmarks/standards.lock.json) · [Phase 5 results](docs/measurements/phase5-standards.json)
 
 | Suite and revision | Cases | Passed | Failed | Skipped |
 |---|---:|---:|---:|---:|
@@ -397,7 +397,7 @@ python3 -B benchmarks/standards.py --output build/repeat-standards.json
 | Native, release, AddressSanitizer and UndefinedBehaviorSanitizer | **247/247 passed in each run**. 147 engine, 62 desktop, 13 renderer, 20 network and 5 tab policy tests. |
 | [Outline](clox_engine/font_tests.blood) and [typography tests](clox_render/typography_tests.blood) | Fractional edges, holes, curves, family selection, kerning, ligature carets, mixed-direction layout, scaling and clipping passed. |
 | [Keyboard](clox_desktop/focus_tests.blood) and [Orca](benchmarks/accessibility.py) | A private D-Bus and Sway session verified 15 AT-SPI focus changes, selected tabs, entry selections and carets, the updated departure caption, multiline notes and the checked bicycle state. Orca 51.2 logged the expected six announcements, including “Passenger name entry Nadia selected” and “Board passenger button”. The harness disabled audio playback. |
-| Linux package | Launched from an unrelated empty directory after extraction to a path with spaces. Verified the executable and SDL paths, the worker’s 24-to-22 update, the Memory saver panel and clean exit. The 15 Linux and 17 Windows archive files matched the built executables, libraries, notices and ten fixtures byte for byte. |
+| Linux package | Launched from an unrelated empty directory after extraction to a path with spaces. Verified the executable and SDL paths, the worker’s 24-to-22 update, the Memory saver panel and clean exit. The 15 local Linux and 17 cross-built Windows archive files matched the built executables, libraries, notices and ten fixtures byte for byte. |
 | [Fixed-font checks](clox_render/render_tests.blood) | Decoded pixels matched at two widths. The benchmark verified 21 measured frames each at 1, 100 and 1,000 blocks. |
 | [First light](docs/images/first-light.png) | All 21 repeat launches produced the same 640 × 450 PNG with 19 nodes and 170 drawing commands. |
 | [Selectors](clox_engine/selector_tests.blood) and [timers](clox_engine/timer_tests.blood) | Checked first matches, anonymous controls, resource limits, shared captures, rollback, cancellation and ordering at equal deadlines. |
@@ -412,14 +412,16 @@ python3 -B benchmarks/standards.py --output build/repeat-standards.json
 | Earlier Wayland checks | Verified local links, scrolling, resize to 390 × 580 and exact pixel restoration after Back and Forward. Dragging the heading and pressing Ctrl+C copied “The last ferry”. The manifest passed pointer activation, UTF-8 editing, drag selection, long values, tab switching, reset and reload. |
 | Live HTTPS | Phase 5 private browsing on example.com displayed translated paragraphs and the script-generated “Learn more” link. Tab and Enter opened [IANA’s example domains page](https://www.iana.org/help/example-domains). Earlier Field notes navigation to IANA and /about verified Back, Forward, URLs and selected text. |
 | Google homepage | Both `https://google.com/` and `https://www.google.com/` displayed the logo, Arabic and English text and an editable search box in a private Linux window. The response used gzip and `charset=ISO-8859-1`. Enter and the primary search button both opened `/search?q=example`. Google returned a fallback link in Reader mode. Following it opened Google’s JavaScript requirement page. The response contained no result listings. |
-| GitHub in Reader | Opened the homepage, the Git repository, its README and two VS Code issues signed out. Replaying the five documents retained 867 links in order. Using accessible labels and titles reduced empty link labels from 23 to 7. [Repository](https://github.com/git/git) · [Issue 1](https://github.com/microsoft/vscode/issues/1) · [Issue 2](https://github.com/microsoft/vscode/issues/2) |
+| GitHub in Reader | Opened the homepage, the Git repository, its README and two VS Code issues signed out. Replaying the five documents retained 867 links in order. Using accessible labels and titles reduced empty link labels from 23 to 7. A separate live check opened Clox’s own public GitHub page and found the README text. [Repository](https://github.com/git/git) · [Issue 1](https://github.com/microsoft/vscode/issues/1) · [Issue 2](https://github.com/microsoft/vscode/issues/2) |
+| Wikipedia in Reader | Read the [Web browser article](https://en.wikipedia.org/wiki/Web_browser), followed **Main page** and returned to the article with the toolbar’s Back button and with Alt+Left in separate runs. **Jump to content** changed the URL fragment but left the viewport at the top. |
+| Reddit | The [programming community](https://www.reddit.com/r/programming/) showed the empty Reader notice. No discussions were visible. |
 | YouTube in Reader | The homepage and a watch page showed labeled metadata summaries. The watch page included “Me at the zoo” and its description. Video streaming and playback remain open. [Watch page](https://www.youtube.com/watch?v=jNQXAC9IVRw) |
 | [Controlled HTTP and HTTPS sites](benchmarks/online.py) | Observed concurrent CSS and JavaScript responses, script-driven input and timer updates, GET and POST bodies, a Secure cookie, password clipboard protection and same-origin enforcement across ports. On both protocols a gzip page larger than 1 MiB submitted only `q=two+words`, omitting hidden values and button data. Blocked script loads suppressed form submission. The browser enforced a same-origin policy on a page with a 20 kB external script, a template literal, optional chaining and an external stylesheet. The rendered pixels confirmed that the permitted script and style took effect. Inline code, inline styles and a prohibited image stayed blocked. Unsupported policies and HTTP password pages opened in Reader mode. |
 | [Site data](clox_desktop/broker_tests.blood) | Checked cancelled requests, stale writes, separate origins, separate tab sessions, persistence after restart, private profile isolation, clearing site data and preservation of locked or malformed profiles. |
 | [Renderer isolation](benchmarks/sandbox.py) | Checked Linux seccomp and resource limits, active and reader messages and rejection of invalid frames. Verified image dimensions and a single media transfer across a timer update. After a forced renderer exit the page stayed visible. Ctrl+R launched a new process and restored form interaction. |
 | [Network checks](clox_net/lib_tests.blood) and [TLS probe](benchmarks/transport.py) | Checked URLs, private destinations, cookie scope, redirects, response types, decompression, limits, UTF-8 validation, byte order marks, Windows-1252 conversion and unsupported character sets. The Linux browser opened gzip documents of exactly 4 MiB after decompression in active and Reader modes. One additional byte triggered the 4 MiB notice. Accepted a temporary trusted certificate for the correct host and rejected a mismatched host and an untrusted issuer before an HTTP request reached either server. |
 | [Comparison tools](packaging/check.mjs) | 185 portable Blood tests and 9 extension tests passed. The comparison host built and passed its ranking check. |
-| [Workflow](.github/workflows/phase1.yml) | The Linux job includes the HTTP restore and playback checks. Both platform jobs build, test and package Clox. See [hosted runs](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) for each commit. |
+| [Workflow](.github/workflows/phase1.yml) | The Linux job includes the HTTP restore and playback checks. Both jobs passed at [a3782f6](https://github.com/amreahmed/CloxBrowser/actions/runs/53079434689). The extracted Linux package passed controlled HTTP and HTTPS checks from a path containing spaces. The native Windows ZIP passed integrity checks for all 15 files, including the ten HTML examples. See [hosted runs](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) for each commit. |
 
 ### Windows verification
 
@@ -434,11 +436,27 @@ The Windows x64 executable targets `x86_64-pc-windows-msvc` with Blood 0.0.28. T
 
 The extracted Windows ZIP displayed a loopback HTTP site, example.com and the Google homepage over HTTPS in Reader mode under Wine. The Google probe also verified private mode and nonempty document text. A loopback page with exactly 4 MiB of HTML loaded both uncompressed and with gzip. MSAA exposed the visible `<noscript>` text and link while the browser stayed on the requested URL. MSAA confirmed the page titles and Ctrl+L returned each exact URL. Wine could not create a low-privilege AppContainer, so the browser used its passive fallback. The executable requires `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`. [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
 
-**Native Windows isolation.** The browser creates a fresh low-privilege AppContainer with zero capabilities, one inherited pipe and a job that limits memory, CPU time, UI access and child processes. The restricted process needs read and execute access to the staged executable, SDL and their installation path. The ZIP omits NTFS permissions. The workflow grants the restricted application packages group (`S-1-15-2-2`) read and execute access on its dedicated staging directory. It runs the sandbox probe and serves the packaged manifest over loopback for a script-driven MSAA check. Native execution is pending. [Sandbox probe](packaging/windows-sandbox.c) · [Online fixture server](packaging/windows-online.mjs) · [Workflow](.github/workflows/phase1.yml)
+**Native Windows isolation.** Each navigation gets a fresh low-privilege AppContainer with zero capabilities, one inherited pipe and a job that limits memory, CPU time, UI access and child processes. The broker checks the suspended renderer’s package identity and effective permissions. It removes the temporary AppContainer profile after startup and before sending page data. Windows loads SDL on the first desktop call so the renderer can start without it.
+
+**Installation permissions.** ZIP archives omit NTFS permissions. The Windows workflow stages the browser and its dependencies in a dedicated `C:\Program Files\Clox Browser` directory and grants restricted application packages (`S-1-15-2-2`) read and execute access there. For the same setup, place the extracted files in that directory and run the following in an elevated PowerShell window.
+
+```powershell
+icacls.exe "$env:ProgramFiles\Clox Browser" /grant '*S-1-15-2-2:(OI)(CI)(RX)' /T
+```
+
+**Windows Server 2025 results.** The sandbox probe verified the renderer’s restrictions, messages and lifecycle. The online probe loaded the packaged manifest over loopback HTTP. Clicking the button ran JavaScript in the sandbox and updated the selected tab’s title. The desktop probe verified resize, focus, selection and multilingual clipboard operations at 96 DPI through MSAA and the Windows clipboard. [Sandbox probe](packaging/windows-sandbox.c) · [Online fixture server](packaging/windows-online.mjs) · [Workflow](.github/workflows/phase1.yml)
 
 In the Phase 3 checks, the Windows CLI produced 21 identical First light PNGs under Wine. With matching fonts, their SHA-256 matched Linux at `2b0a54fbc4cf3bd2fcb99640f979adc702f4abd7de6fa6b75d3d66099af808ed`. The Windows fixed-font benchmark also verified each warm-up and 21 measured frames per size for 1, 100 and 1,000 blocks.
 
-**Native acceptance remains open.** The test environment had one display and the probe explicitly skipped migration. On Windows x64, run the [workflow](.github/workflows/phase1.yml) and repeat the probe on a desktop with two different display scales. It checks the destination monitor, DPI, retained selection and F6 focus. With a Windows screen reader running, open the manifest and verify the passenger field, selected text, tab, toolbar and button announcements. Record native renderer timings and confirm the installed Windows fonts.
+**Native renderer baseline.** Windows Server 2025 passed 62 desktop tests and 185 portable Blood tests, including the authored family order check for Segoe UI. The fixed-font renderer verified every pixel in a 640 × 360 viewport. Each row reports independent medians in microseconds from 21 frames after one warm-up. The total includes all four stages. The `renderer-windows-2025` artifact includes the trials and a separate 640 × 450 TrueType render of First light. [Native run at a3782f6](https://github.com/amreahmed/CloxBrowser/actions/runs/53079434689) · [Pixel check](clox_render/benchmark.blood)
+
+| Blocks | Parse | Style | Layout | Paint | Total |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1.1 | 1.1 | 0.5 | 11.7 | 14.6 |
+| 100 | 21.8 | 11.4 | 60.0 | 176.4 | 272.9 |
+| 1,000 | 271.7 | 122.5 | 150.6 | 174.8 | 721.1 |
+
+**Remaining Windows checks.** The hosted runner had one display. Repeat the probe with two different display scales. It checks the destination monitor, DPI, retained selection and F6 focus. With a Windows screen reader running, open the manifest and verify the passenger field, selected text, tab, toolbar and button announcements.
 
 ## Reproduce on Linux
 
@@ -508,12 +526,12 @@ done > build/repeat.jsonl
 
 ## Current limits and next steps
 
-**Linux has passed the documented workloads for Phases 1 through 5.** Windows has passed Wine tests for the local UI, worker demo and web reader. Phase 6 is underway. Complete the live browsing checks and visual comparisons before Phase 7 desktop polish and release work. [Roadmap](PLAN.md#phase-6-everyday-browsing)
+**Linux has passed the documented workloads for Phases 1 through 5.** Windows Server 2025 passed the desktop, sandbox and interactive HTTP probes. Wine also covered the local worker demo and web reader. Phase 6 is underway. Complete the live browsing checks and visual comparisons before Phase 7 desktop polish and release work. [Roadmap](PLAN.md#phase-6-everyday-browsing)
 
 Local UTF-8 `.html` and `.htm` paths include simple `file:///` paths. Block layout is the default. Plain text links flow inline. Flex and Grid support the [documented subset](#layout-and-media). Unsupported markup, CSS or scripts can prevent a local page from opening. Limits include 1 MiB of input, depth 128, 32,768 nodes, 64 KiB of embedded CSS, 256 selectors and 4,096 pixels per surface axis.
 
 1. **Broaden site coverage.** Target the first unsupported JavaScript and DOM operations on each site. Add modules, promises, Fetch, CORS and support for more site policies. Compare text and layout with Chrome and expand streaming media support.
-2. **Finish Windows acceptance.** Verify native isolation, the interactive HTTP fixture, final installation permissions, monitor migration, screen reader output and renderer timings on Windows x64.
+2. **Finish Windows acceptance.** Verify the installer’s permissions, mixed-DPI monitor migration, screen reader output and live HTTPS browsing on Windows x64.
 3. **Measure longer sessions.** Repeat matched browsing flows on both platforms, including large apps, mixed origins, memory pressure, real idle intervals and wake delays under network load. Compare speed on workloads that reach the same usable state.
 4. **Before daily use.** Complete the isolation and privacy review, native cross-platform tests, packaging, signed updates and published performance comparisons in the release checklist. [Release checklist](PLAN.md#release-checklist)
 

@@ -18,7 +18,7 @@ Context.dev’s Blood Browser demonstrates an independent engine. Its JavaScript
 
 ## First milestone
 
-**Linux x86-64 verified on 31 December 2026. Windows x64 passed under Wine.** With matching fonts, the standalone renderer produced identical PNGs for the same local page across 21 launches on each target. Both fixed-font benchmarks verified every frame at 1, 100 and 1,000 blocks. The native Windows baseline is pending. [Sample image](docs/images/first-light.png) · [Measurements and reproduction](REPORT.md#linux-performance)
+**Linux x86-64 and Windows x64 passed the renderer checks.** With matching fonts, the standalone renderer produced identical PNGs for the same local page across 21 launches each on Linux and under Wine. The native Windows Server 2025 job verified the fixed-font frames at 1, 100 and 1,000 blocks. [Windows baseline](REPORT.md#windows-verification) · [Sample image](docs/images/first-light.png) · [Measurements and reproduction](REPORT.md#linux-performance)
 
 | Parallel work | Deliverable | Acceptance test |
 |---|---|---|
@@ -27,18 +27,18 @@ Context.dev’s Blood Browser demonstrates an independent engine. Its JavaScript
 | Paint | Draw rectangles and antialiased TrueType outlines into an RGBA buffer, clipped to the viewport | Verify proportional advances, grayscale edges, partial scroll clipping and fixed-font reference pixels at two widths |
 | Measurement | Record parse, style, layout and paint durations, allocation counts and bytes, estimated payload and peak process memory. Profile live heap separately | Repeat at 1, 100 and 1,000 blocks, verify output on every run and release each document |
 
-The engine uses preorder node IDs, integer CSS box dimensions, 1/64 px text advances and 0xRRGGBBAA colors. Keep the fixed 6×8 character cell for deterministic test images and the original microbenchmark. Run the Windows job and inspect the renderer tests, sample image and release measurements. [Native workflow](.github/workflows/phase1.yml)
+The engine uses preorder node IDs, integer CSS box dimensions, 1/64 px text advances and 0xRRGGBBAA colors. Keep the fixed 6×8 character cell for deterministic test images and the original microbenchmark. The native jobs publish the renderer sample image and release measurements with each successful run. [Native workflow](.github/workflows/phase1.yml)
 
 ## Second milestone
 
-**Linux acceptance passed. Native Windows acceptance remains open.** Launch `./build/clox-browser` on Linux. Ctrl+L opens the address field. F6 and Shift+F6 move between the page, tab strip and toolbar. Tab and Shift+Tab reach individual controls. Each loaded tab keeps its document, field values, focus, history and scroll position. Only the active page holds drawing commands and block geometry. Tabs share font files and a glyph cache capped at 2,048 entries and 2 MiB of mask data. [Interactive demo](docs/images/clox-manifest.png) · [Verification](REPORT.md#verification)
+**Linux passed the desktop checks. Windows still needs mixed-DPI and screen reader testing.** Launch `./build/clox-browser` on Linux. Ctrl+L opens the address field. F6 and Shift+F6 move between the page, tab strip and toolbar. Tab and Shift+Tab reach individual controls. Each loaded tab keeps its document, field values, focus, history and scroll position. Only the active page holds drawing commands and block geometry. Tabs share font files and a glyph cache capped at 2,048 entries and 2 MiB of mask data. [Interactive demo](docs/images/clox-manifest.png) · [Verification](REPORT.md#verification)
 
 | Area | Acceptance evidence |
 |---|---|
 | Keyboard and accessibility | Toolbar and tab strip traversal, roles, names, focus and selections passed. The [Linux screen reader check](benchmarks/accessibility.py) now verifies 15 AT-SPI focus changes across the manifest and bookings pages and six Orca announcements through the speech log. |
 | Text fidelity | Installed TrueType family lookup, kerning, common ligatures and mixed Arabic and Latin runs work for the tested subset. [Page, field and partial selection checks](benchmarks/display.py) passed at 100%, 125%, 150% and 200%. |
 | Memory and responsiveness | The physical Wayland panel used shared buffers at 125%. Scrolling reuses geometry. The Phase 2 build used 45.67 MiB median PSS with 50 resident local tabs and 19.04 MiB after closing 49. [Phase 2 trials](docs/measurements/phase2-trials.json) · [Current results](REPORT.md#lazy-restore) |
-| Windows | Packaged the x64 desktop with native path handling, font discovery and MSAA. Four separate DPI configurations passed under Wine. Run the [native probe](packaging/windows-smoke.c) on Windows with two differently scaled displays and confirm navigation and announcements with a Windows screen reader. |
+| Windows | Windows Server 2025 passed resizing, Unicode clipboard and MSAA focus and selection at 96 DPI. Four separate DPI configurations passed under Wine. Run the [native probe](packaging/windows-smoke.c) on Windows with two differently scaled displays and confirm navigation and announcements with a Windows screen reader. |
 
 The desktop now checks tab activity before unloading a document. It uses the Blood policy in `clox_core/` for automatic sleep and rechecks the chosen tab’s identity, revision and eligibility before releasing it. [Memory saver](#memory-saver) · [Protection tests](clox_desktop/memory_tests.blood)
 
@@ -48,7 +48,7 @@ The desktop now checks tab activity before unloading a document. It uses the Blo
 
 Fields and visible wrapped blocks can update in place when the geometry stays fixed. Eligible edits and timers repaint the affected rows. Changes to block height, the tree or font availability trigger full layout. The Phase 3 standards baseline recorded 38 passes, eight failures and 16 skips across the two suites. [Standards sample](REPORT.md#standards-sample) · [Layout comparison](REPORT.md#field-and-status-updates) · [Desktop measurements](REPORT.md#interactive-desktop)
 
-**Stage 4 passed the Linux checks for the first interactive websites.** Run `./build/clox-browser --private https://www.iana.org/`. The browser handles HTTP, verified HTTPS, redirects, cookies, origin storage and same-origin forms. A sandboxed process handles web content, including a subset of author CSS, scripts, input events and timers. Reader mode covers pages with unsupported policies. Ctrl+R restarts a stopped page. The Windows package passed Wine checks in Reader mode. Native AppContainer verification is open. [Network and isolation](REPORT.md#network-and-isolation) · [Online tests](benchmarks/online.py) · [Windows verification](REPORT.md#windows-verification)
+**Stage 4 passed the Linux checks for the first interactive websites.** Run `./build/clox-browser --private https://www.iana.org/`. The browser handles HTTP, verified HTTPS, redirects, cookies, origin storage and same-origin forms. A sandboxed process handles web content, including a subset of author CSS, scripts, input events and timers. Reader mode covers pages with unsupported policies. Ctrl+R restarts a stopped page. Windows Server 2025 passed the AppContainer checks and ran an interactive HTTP page. Wine exercised Reader mode. [Network and isolation](REPORT.md#network-and-isolation) · [Online tests](benchmarks/online.py) · [Windows verification](REPORT.md#windows-verification)
 
 **Stage 5 passed the Linux compatibility and memory checks.** Flex and Grid cover common arrangements. Mixed Arabic and Latin text supports automatic direction. The engine decodes images, plays short WAV and Motion JPEG clips and runs dedicated workers on a cooperative queue. All 62 adapted standards cases passed. The private browser followed the script-generated link on example.com. Try `./build/clox-browser fixtures/worker.html` or open **Check ferry capacity** from Field notes. [Supported features](REPORT.md#what-works-online-and-locally) · [Worker example](fixtures/worker.html) · [Standards cases](docs/measurements/phase5-standards.json)
 
@@ -198,15 +198,15 @@ Calculate savings as `100 × (baseline − Clox) / baseline`. Report both baseli
 
 | Stage | Exit criteria |
 |---|---|
-| 1. Local renderer | Linux verified. Windows output matched under Wine. Record the native Windows stage-by-stage baseline |
-| 2. Interactive desktop | Linux verified for the milestone. Finish native Windows checks for clipboard, resize, per-monitor DPI and assistive technology |
+| 1. Local renderer | Linux and Windows verified. Recorded native renderer timings and matched output under Wine with the Linux fonts |
+| 2. Interactive desktop | Linux verified for the milestone. Windows passed clipboard, resize and MSAA checks. Verify per-monitor DPI migration and screen reader output |
 | 3. Dynamic pages | Linux local milestone verified. Expanded the Blood interpreter, DOM, form controls, events and incremental rendering. Published [pinned Test262 and Web Platform Tests results](docs/measurements/phase3-standards.json) including failures and skips |
-| 4. Network and isolation | Linux milestone verified for supported HTTP(S) pages, sandboxing, origin checks, TLS certificate handling, redirects, forms, cookies, private mode, storage and crash recovery. Complete native Windows isolation and interactive site checks |
+| 4. Network and isolation | Linux milestone verified for supported HTTP(S) pages, sandboxing, origin checks, TLS certificate handling, redirects, forms, cookies, private mode, storage and crash recovery. Windows passed native isolation and interactive HTTP checks. Repeat the live HTTPS flows on Windows |
 | 5. Compatibility and memory | Linux milestone verified. Expanded layout, mixed-direction text, images, media, worker messages and JavaScript. Completed the [resident comparison](REPORT.md#resident-http-tabs), [lazy restore trials](REPORT.md#lazy-restore) and protected-tab checks |
 | 6. Everyday browsing | Complete the live browsing flows below with the Blood engine and compare the results with Chrome |
 | 7. Desktop app and release | Polish the shell and controls, pass release checks on Linux and Windows, publish reproducible comparisons and list known compatibility gaps |
 
-Linux has passed stages 1 through 5 for the documented workloads. Windows x64 passed packaged checks under Wine. Native Windows acceptance continues alongside the engine work.
+Linux has passed stages 1 through 5 for the documented workloads. Windows Server 2025 passed sandbox, HTTP, clipboard, resizing and accessibility API checks. Test mixed-DPI monitor changes and a Windows screen reader on a physical desktop.
 
 ## Phase 6. Everyday browsing
 
