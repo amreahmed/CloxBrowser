@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
+#include <sddl.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -25,24 +26,48 @@ static uint64_t serial;
 static SRWLOCK lock = SRWLOCK_INIT;
 static HANDLE renderer;
 
+// Test effective permissions. Windows Server 2025 rejects the
+// TokenIsLessPrivilegedAppContainer query. Give Everyone both test rights,
+// ordinary packages bit 1 and restricted packages bit 2. Only an LPAC
+// receives bit 2 alone. This descriptor never grants access to a real object.
+static bool low_privilege(HANDLE token) {
+    PCWSTR rules = L"O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;S-1-15-2-1)(A;;0x2;;;S-1-15-2-2)";
+    PSECURITY_DESCRIPTOR descriptor;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rules, SDDL_REVISION_1, &descriptor, NULL))
+        return false;
+    HANDLE identity;
+    BOOL allowed = FALSE;
+    DWORD granted = 0;
+    if (DuplicateToken(token, SecurityIdentification, &identity)) {
+        GENERIC_MAPPING mapping = {0};
+        PRIVILEGE_SET privileges;
+        DWORD bytes = sizeof(privileges);
+        if (!AccessCheck(descriptor, identity, MAXIMUM_ALLOWED, &mapping, &privileges,
+                         &bytes, &granted, &allowed)) allowed = FALSE;
+        CloseHandle(identity);
+    }
+    LocalFree(descriptor);
+    return allowed && granted == 2;
+}
+
 static bool restricted(HANDLE process, PSID expected) {
     HANDLE token;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
-    DWORD contained = 0, low = 0, size;
+    if (!OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &token)) return false;
+    DWORD contained = 0, size;
     TOKEN_GROUPS caps = {0};
     union {
         TOKEN_APPCONTAINER_INFORMATION info;
         BYTE bytes[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE];
     } identity;
+    bool low = low_privilege(token);
     bool valid = GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &size) &&
-        contained && GetTokenInformation(token, TokenIsLessPrivilegedAppContainer, &low, sizeof(low), &size) &&
-        low && GetTokenInformation(token, TokenCapabilities, &caps, sizeof(caps), &size) &&
+        contained && low && GetTokenInformation(token, TokenCapabilities, &caps, sizeof(caps), &size) &&
         caps.GroupCount == 0 &&
         GetTokenInformation(token, TokenAppContainerSid, &identity, sizeof(identity), &size) &&
         identity.info.TokenAppContainer && (!expected || EqualSid(identity.info.TokenAppContainer, expected));
 #ifdef CLOX_SANDBOX_PROBE
     if (!valid && expected)
-        fprintf(stderr, "Verify token failed (Win32 %lu, container %lu, LPAC %lu, capabilities %lu)\n",
+        fprintf(stderr, "Verify token failed (Win32 %lu, container %lu, LPAC %d, capabilities %lu)\n",
                 GetLastError(), contained, low, caps.GroupCount);
 #endif
     CloseHandle(token);
