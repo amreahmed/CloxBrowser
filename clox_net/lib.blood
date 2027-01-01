@@ -249,7 +249,7 @@ pub fn navigate(mut session: Session, url: str, post: Option<str>, initiator: st
         let reply = load.submit(session, timer)?
         session.receive(load.current, reply.headers, std.time.wall_ns() / 1_000_000_000)?
         if !http.is_redirect(reply.status) {
-            let policy = document_policy(reply.headers)
+            let policy = document_policy(reply.headers, load.current)
             return Response {
                 url: move load.current.text, source: decode(move reply)?,
                 passive: policy is .None, policy: policy ?? clox_core.WebPolicy {},

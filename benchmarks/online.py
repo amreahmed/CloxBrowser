@@ -111,12 +111,16 @@ class Site(BaseHTTPRequestHandler):
             self.respond("<h1>Reader only</h1>" + PAGE,
                          **{"Content-Security-Policy": "default-src 'none'"})
         elif self.path == "/policy-active":
+            policy = "default-src 'none'; script-src 'self'; style-src 'self'"
+            if site.origin.startswith("https://"):
+                policy = (f"default-src 'none'; script-src blob: {site.origin}/; "
+                          f"style-src {site.origin}; img-src https://other.example; block-all-mixed-content")
             self.respond("""<main><h1 id="result" class="status" style="display:none">Waiting</h1></main>
                 <style>h1 {background: #a7193c}</style>
                 <link rel="stylesheet" href="/theme.css"><img src="/denied.png">
                 <script src="/status.js"></script>
                 <script>document.getElementById('result').textContent = 'Inline ran';</script>""",
-                         **{"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'"})
+                         **{"Content-Security-Policy": policy})
         elif self.path == "/theme.css":
             self.respond("main > h1.status { background: #247b59; padding: 8px }", "text/css")
         elif self.path == "/status.js":
@@ -300,6 +304,16 @@ def check_microtasks(ui, server):
     print("Promise chaining, array combinators, microtask order before timers and click capture passed")
 
 
+def check_policy(ui, server, cookie):
+    before = len(server.requests)
+    ui.visit(server.origin + "/policy-active")
+    ui.expect("External ran")
+    ui.keys("-k", "Escape")
+    assert ui.command("grim", "-t", "ppm", "-").count(bytes.fromhex("247b59")) > 1000
+    assert sorted(server.requests[before:]) == [
+        ("/policy-active", cookie), ("/status.js", cookie), ("/theme.css", cookie)]
+
+
 def check(env, first, second):
     first.other = second.origin
     url = first.origin
@@ -354,13 +368,7 @@ def check(env, first, second):
             ui.expect(text)
             assert first.requests[before:] == [(path, "trip=7")]
             assert not children(ui.proc.pid)
-        before = len(first.requests)
-        ui.visit(url + "/policy-active")
-        ui.expect("External ran")
-        ui.keys("-k", "Escape")
-        assert ui.command("grim", "-t", "ppm", "-").count(bytes.fromhex("247b59")) > 1000
-        assert sorted(first.requests[before:]) == [
-            ("/policy-active", "trip=7"), ("/status.js", "trip=7"), ("/theme.css", "trip=7")]
+        check_policy(ui, first, "trip=7")
         print("Tab and origin separation, blocked form, resource redirects and reader policies passed")
         ui.visit(url + "/slow")
         assert first.waiting.wait(2)
@@ -422,6 +430,7 @@ def check_tls(env, certs):
             assert server.submissions == [
                 ("/submit", server.origin, "__Host-trip=8", b"sample=demo42")
             ], server.submissions
+            check_policy(ui, server, "__Host-trip=8")
             check_search(ui, server)
             check_fragments(ui, server)
             check_microtasks(ui, server)

@@ -8,20 +8,55 @@ priv struct Sources {
     eval_strings: bool = false,
 }
 
+// Requests and redirects are already restricted to the document origin.
+// A path restriction cannot be represented by one bit for the whole origin.
+priv fn https_source(source: str, page: std.url.Url) -> Option<bool> {
+    if !source.starts_with("https://") { return .None }
+    let end = if source.ends_with("/") { source.len() - 1 } else { source.len() }
+    if end <= 8 { return .None }
+    let authority = source[8..end]
+    let colon = authority.find(":") ?? authority.len()
+    let port = 443u64
+    if colon < authority.len() {
+        let digits = authority[colon + 1..]
+        if digits.is_empty() || digits.skip_bytes(0, std.text.is_ascii_digit) != digits.len() { return .None }
+        port = std.num.parse_u64(digits) ?? return .None
+        if port == 0 || port > 65535 { return .None }
+    }
+    let wildcard = authority.starts_with("*.")
+    let host = authority[if wildcard { 2u64 } else { 0u64 }..colon]
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") { return .None }
+    if (host.skip_bytes(0) { c => std.text.is_ascii_alnum(c) || c == '-' || c == '.' }) != host.len() {
+        return .None
+    }
+    if page.scheme != "https" || (page.port ?? 443).to_u64() != port { return .Some(false) }
+    // CSP host sources exclude IP literals except for IPv4 loopback.
+    if (page.host.skip_bytes(0) { c => std.text.is_ascii_digit(c) || c == '.' }) == page.host.len() {
+        return .Some(!wildcard && host == "127.0.0.1" && page.host == host)
+    }
+    if wildcard { return .Some(page.host.ends_with(authority[1..colon])) }
+    .Some(page.host == host)
+}
+
 // An unrecognized source can change the meaning of other sources (for
 // example, a nonce overrides 'unsafe-inline'). Reject the entire policy.
-priv fn source_list(raw: str) -> Option<Sources> {
+priv fn source_list(raw: str, page: std.url.Url) -> Option<Sources> {
     let sources = Sources {}
     if raw == "'none'" { return .Some(sources) }
     let at = 0u64
     while at < raw.len() {
         let (start, end) = std.text.next_word(raw, at)
+        if start == end { break }
         match raw[start..end] {
             "'self'" => sources.same_origin = true,
             "'unsafe-inline'" => sources.inline = true,
             "'unsafe-eval'" => sources.eval_strings = true,
             "data:" => sources.data = true,
-            _ => return .None,
+            "blob:" => {}, // No blob URL loader.
+            _ => {
+                let matches = https_source(raw[start..end], page) ?? return .None
+                if matches { sources.same_origin = true }
+            },
         }
         at = end
     }
@@ -35,7 +70,7 @@ priv fn effective(rules: Map<str, Sources>, name: str, fallback: Sources) -> Sou
 
 // Only policies we can enforce are eligible for active rendering. The
 // browser supports top-level HTML, no embedding, and same-origin forms.
-fn document_policy(headers: http.ClientHeaders) -> Option<clox_core.WebPolicy> {
+fn document_policy(headers: http.ClientHeaders, page: std.url.Url) -> Option<clox_core.WebPolicy> {
     let header = single_header(headers, "Content-Type") ?? return .None
     let end = header.find(";") ?? header.len()
     if !std.text.eq_ignore_ascii_case(header[..end].trim_view(), "text/html") { return .None }
@@ -53,8 +88,9 @@ fn document_policy(headers: http.ClientHeaders) -> Option<clox_core.WebPolicy> {
         if rules.contains(name) { return .None }
         let sources = match name {
             "default-src" | "script-src" | "style-src" | "img-src" | "media-src" |
-            "child-src" | "worker-src" => source_list(raw) ?? return .None,
+            "child-src" | "worker-src" => source_list(raw, page) ?? return .None,
             "form-action" if raw == "'self'" => Sources {},
+            "block-all-mixed-content" if page.scheme == "https" && raw.is_empty() => Sources {},
             // No base URL overrides, plug-ins, frames, remote fonts, app
             // manifests, script network APIs or reporting endpoints.
             "base-uri" | "object-src" | "frame-src" | "frame-ancestors" | "font-src" |

@@ -182,12 +182,13 @@ test "strict content types, character sets and passive documents" {
     assert (try decode(reply.clone())) is .Err(.UnsupportedCharset)
     reply.headers.set("Content-Type", "text/html; charset=utf-8; charset=windows-1252")?
     assert (try decode(reply.clone())) is .Err(.UnsupportedCharset)
+    let page = std.url.parse("https://example.org/")?
     reply.headers.set("Content-Type", "application/xhtml+xml")?
-    assert document_policy(reply.headers) is .None
+    assert document_policy(reply.headers, page) is .None
     reply.headers.set("Content-Type", "text/html")?
-    assert document_policy(reply.headers) is .Some(_)
+    assert document_policy(reply.headers, page) is .Some(_)
     reply.headers.set("Content-Security-Policy", "script-src 'none'")?
-    assert document_policy(reply.headers) is .None
+    assert document_policy(reply.headers, page) is .None
     reply.headers.append("Content-Type", "text/html")?
     assert (try decode(move reply)) is .Err(.UnsupportedType)
 }
