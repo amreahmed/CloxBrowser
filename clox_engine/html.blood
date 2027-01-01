@@ -13,10 +13,20 @@ pub struct Node {
     pub classes: str = "",
     @std.Json(omit_empty)
     pub inline_style: str = "",
+    @std.Json(omit_empty)
+    input_kind: str = "",
     pub rtl: Option<bool> = .None,
     pub auto_dir: bool = false,
     @std.Json(omit_empty)
     align_hint: Option<TextAlign> = .None,
+    // Reader tables stay in linear reading order. Active and local tables
+    // retain their spacing and cell geometry across renderer snapshots.
+    @std.Json(omit_empty)
+    table_spacing: Option<u8> = .None,
+    @std.Json(omit_empty)
+    colspan: Option<u16> = .None,
+    @std.Json(omit_empty)
+    cell_percent: Option<u8> = .None,
     // A Reader code listing can declare its tab stops without retaining CSS.
     @std.Json(omit_empty)
     code_tabs: Option<u8> = .None,
@@ -37,6 +47,10 @@ pub struct Label {
 pub struct Document {
     policy: clox_core.WebPolicy = clox_core.WebPolicy {},
     languages: Map<u64, str> = Map.new(),
+    // RDFa type tokens are sparse and only needed in the renderer.
+    typeof_values: Map<u64, str> = Map.new(),
+    root_data: Map<str, str> = Map.new(),
+    viewport: u64 = 960,
     pub nodes: Vec<Node>,
     pub media: Vec<Media> = [],
     pub labels: Vec<Label> = [],
@@ -167,6 +181,7 @@ priv fn read_attributes(source: str, mut at: u64, mut node: Node, mut label: Lab
             "align" => node.alignment(value.trim_view()),
             "src" if node.media_element() => node.href = value.trim(),
             "width" | "height" if node.media_element() => node.dimension(name, value),
+            "cellspacing" | "colspan" | "width" => node.table_attribute(name, value.trim_view()),
             "alt" if node.tag == "img" => node.text = decode_html(value.to_owned())?,
             "controls" if node.tag == "audio" || node.tag == "video" => {
                 node.media_controls = true
@@ -237,6 +252,15 @@ priv fn supported_tag(tag: str) -> bool {
     }
 }
 
+fn phrasing_tag(name: str) -> bool {
+    match name {
+        "a" | "abbr" | "b" | "bdi" | "bdo" | "cite" | "code" | "del" | "dfn" | "em" |
+        "i" | "ins" | "kbd" | "mark" | "q" | "s" | "samp" | "small" | "span" | "strong" |
+        "sub" | "sup" | "time" | "u" | "var" => true,
+        _ => false,
+    }
+}
+
 // The parent links are also the open-element stack. ID zero always denotes the root.
 priv struct HtmlTree {
     nodes: Vec<Node>,
@@ -281,9 +305,10 @@ fn HtmlTree.append(mut tree: HtmlTree, move node: Node) fails { RenderError } {
     let needs_box = node.tag != "#text" && node.tag != "br"
     let block = needs_box && !node.is_value()
     if block {
-        if tree.nodes[tree.parent].tag == "p" && node.tag != "a" { tree.close("p") }
+        if tree.nodes[tree.parent].tag == "p" && !phrasing_tag(node.tag) { tree.close("p") }
         if node.tag == "li" { tree.close("li") }
         if node.tag == "a" { tree.close("a") }
+        if node.tag != "table" && table_tag(node.tag) { tree.close_table_item(node.tag) }
     }
     // A void input has no children, but layout still descends into its box.
     if needs_box && tree.depth >= 128 { fail .Limit }
@@ -357,7 +382,7 @@ priv fn parse_input(source: str, allow_script: bool) -> Document fails { RenderE
                 if !text.trim_view().is_empty() || tree.preformatted() {
                     tree.append(Node { parent: 0, tag: "#text", text })?
                 }
-            } else if follows_anchor(tree) {
+            } else if follows_inline(tree) {
                 tree.append(Node { parent: 0, tag: "#text", text: " " })?
             }
             at = end
@@ -402,7 +427,7 @@ priv fn parse_input(source: str, allow_script: bool) -> Document fails { RenderE
                 if !closing && tag == "form" && tree.nodes[ancestor].tag == "form" { fail .UnsupportedHtml }
                 ancestor = tree.nodes[ancestor].parent
             }
-        } else if !supported_tag(tag) && tag != "img" && tag != "video" && tag != "audio" {
+        } else if !supported_tag(tag) && !table_tag(tag) && tag != "img" && tag != "video" && tag != "audio" {
             fail .UnsupportedHtml
         }
         if closing {
@@ -413,6 +438,7 @@ priv fn parse_input(source: str, allow_script: bool) -> Document fails { RenderE
             continue
         }
         let node = Node { parent: 0, tag }
+        if node.tag == "table" { node.table_spacing = .Some(2) }
         let label = Label { node: tree.nodes.len() }
         let field = FormControl { node: tree.nodes.len() }
         if node.tag == "button" {

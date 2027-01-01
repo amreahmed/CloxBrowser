@@ -18,14 +18,15 @@ fn Script.event_value(mut s: Script) -> ScriptValue fails { RenderError } {
     .Event(id)
 }
 
-priv fn Script.event_property(mut s: Script, value: ScriptValue, name: str) -> ScriptValue fails { RenderError } {
+priv fn Script.event_property(mut s: Script, doc: Document, value: ScriptValue, name: str)
+        -> ScriptValue fails { RenderError } {
     let method = name == "preventDefault" || name == "stopPropagation"
     if method && (!s.take('(')? || !s.take(')')?) { fail .UnsupportedScript }
     if s.skipping() { return .Undefined }
     let .Event(id) = value else { fail .UnsupportedScript }
     let active = s.event.id == .Some(id)
     match name {
-        "target" | "defaultPrevented" | "type" | "key" => s.get_property(.Object(id), name)?,
+        "target" | "defaultPrevented" | "type" | "key" => s.get_property(doc, .Object(id), name)?,
         "currentTarget" => if active { .Element(s.event.current) } else { .Null },
         "preventDefault" | "stopPropagation" => {
             if active {
@@ -48,7 +49,7 @@ fn Script.dom_member(mut s: Script, doc: Document, value: ScriptValue, property:
                      context: MemberContext) -> ScriptValue fails { RenderError } {
     if value is .Event(_) {
         if write { fail .UnsupportedScript }
-        return s.event_property(value, property)?
+        return s.event_property(doc, value, property)?
     }
     if value is .Elements(list) {
         if write { fail .UnsupportedScript }
@@ -314,11 +315,15 @@ priv fn Script.style_property(mut s: Script, doc: Document, id: u64, context: Me
         "rowGap" => "row-gap",
         "columnGap" => "column-gap",
         "textAlign" => "text-align",
+        "textDecoration" => "text-decoration",
+        "textDecorationLine" => "text-decoration-line",
         "lineHeight" => "line-height",
         "fontSize" => "font-size",
         "fontWeight" => "font-weight",
         "fontFamily" => "font-family",
         "backgroundColor" => "background-color",
+        "borderRadius" => "border-radius",
+        "borderColor" => "border-color",
         "width" | "height" | "padding" | "margin" | "background" | "direction" | "color" => property,
         _ => fail .UnsupportedScript,
     }

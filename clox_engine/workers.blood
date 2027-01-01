@@ -10,6 +10,7 @@ struct MessageHandler {
 
 struct Worker {
     active: bool = true,
+    symbols: u64 = 0,
     random: std.rand.Rng = std.rand.seeded(0),
     bindings: Map<str, Binding> = Map.new(),
     objects: Vec<ScriptObject> = [],
@@ -68,7 +69,7 @@ priv fn MessageClone.transfer(mut graph: MessageClone, data: ScriptValue, source
     while i < graph.queue.len() {
         let id = graph.queue[i]
         let object = source[id]
-        if object.worker_id is .Some(_) || object.boxed is .Some(_) || object.promise is .Some(_)
+        if object.worker_id is .Some(_) || object.boxed is .Some(_) || object.promise is .Some(_) || object.performance
                 || !object.exception.is_empty() {
             fail .UnsupportedScript
         }
@@ -78,12 +79,18 @@ priv fn MessageClone.transfer(mut graph: MessageClone, data: ScriptValue, source
             graph.bytes += re.pattern.len() + re.flags.len()
             if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
             target[slot].regexp = .Some(re.clone())
+            target[slot].prototype = .RegExp
             target[slot].props.insert("lastIndex", .Number(0))
             i += 1
             continue
         }
         target[slot].length = object.length
+        if object.length is .Some(_) { target[slot].prototype = .Array }
         for key in object.props.keys_view() {
+            if symbol_key(key) || !object.enumerable(key) { continue }
+            if object.descriptors.get_view(key) is .Some(desc) && !(desc.getter is .Undefined) {
+                fail .UnsupportedScript
+            }
             graph.bytes += key.len() + 16
             if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
             let item = object.props.get_view(key) ?? fail .UnsupportedScript
@@ -211,7 +218,7 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
     let jobs = std.mem.take(mut s.workers[id].jobs)
     let worker = Script {
         source: "", worker_id: .Some(id), globals: empty, locals: Map.new(),
-        random: s.workers[id].random.clone(),
+        random: s.workers[id].random.clone(), symbols: s.workers[id].symbols,
         functions: s.workers[id].functions, worker_handler: s.workers[id].handler.take(),
         bindings: std.mem.take(mut s.workers[id].bindings), objects: std.mem.take(mut s.workers[id].objects),
         writes: Map.new(), listeners: [], now_ms: s.now_ms,
@@ -233,6 +240,7 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
     worker.validate_bindings(blank, [])?
     s.workers[id].handler = worker.worker_handler.take()
     s.workers[id].functions = worker.functions
+    s.workers[id].symbols = worker.symbols
     s.workers[id].random = move worker.random
     s.workers[id].jobs = move worker.timers.jobs
     s.workers[id].next_scope = worker.timers.next_scope

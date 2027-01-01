@@ -10,6 +10,7 @@ enum PromiseState {
 
 enum JobHandler {
     Callback { param: str, body: str, scope: i64, arrow: bool },
+    Bound(u64),
     Resolver { target: u64, reject: bool },
 }
 
@@ -161,13 +162,18 @@ fn Script.job_handler(mut s: Script, doc: Document) -> Option<JobHandler> fails 
         if s.skipping() { return .None }
         // Each reaction handler retains its own defining scope, even when
         // success and failure callbacks are registered in a single call.
-        if value is .Resolver { target, reject } { return .Some(.Resolver { target, reject }) }
-        let .Function { params, body, scope, .. } = move value else { return .None }
-        if params.len() > 1 { fail .UnsupportedScript }
-        JobHandler.Callback { param: params.pop() ?? "", body: move body, scope, arrow: false }
+        return handler_value(move value)?
     }
     if s.skipping() { return .None }
     .Some(move handler)
+}
+
+fn handler_value(move value: ScriptValue) -> Option<JobHandler> fails { RenderError } {
+    if value is .Bound(id) { return .Some(.Bound(id)) }
+    if value is .Resolver { target, reject } { return .Some(.Resolver { target, reject }) }
+    let .Function { params, body, scope, .. } = move value else { return .None }
+    if params.len() > 1 { fail .UnsupportedScript }
+    .Some(.Callback { param: params.pop() ?? "", body: move body, scope, arrow: false })
 }
 
 fn Script.queue_microtask(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
@@ -199,7 +205,8 @@ priv fn Script.settled_promise(mut s: Script, rejected: bool, move value: Script
 
 // Read the array during the call. Later edits to its entries do not change
 // the inputs, and each reaction writes its original index regardless of order.
-priv fn Script.collect_promises(mut s: Script, input: ScriptValue, method: str) -> ScriptValue fails { RenderError } {
+priv fn Script.collect_promises(mut s: Script, doc: Document, input: ScriptValue, method: str)
+        -> ScriptValue fails { RenderError } {
     let .Object(array) = input else { fail .UnsupportedScript }
     let .Some(length) = s.objects[array].length else { fail .UnsupportedScript }
     if length > 64 { fail .Limit }
@@ -210,7 +217,8 @@ priv fn Script.collect_promises(mut s: Script, input: ScriptValue, method: str) 
     }
     let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
     for index in 0..length {
-        let value = s.get_property(input, "$index")?
+        let value = s.get_property(doc, input, "$index")?
+        if s.skipping() { return .Undefined }
         let source = s.settled_promise(false, move value)?
         let reaction = if output is .Some(id) {
             Reaction.Collect { output: id, index, all_settled: method == "allSettled" }
@@ -229,7 +237,7 @@ fn Script.promise_static(mut s: Script, doc: Document) -> ScriptValue fails { Re
     let value = if args.is_empty() { ScriptValue.Undefined } else { args.try_remove(0) ?? fail .UnsupportedScript }
     match method {
         "resolve" | "reject" => .Object(s.settled_promise(method == "reject", move value)?),
-        "all" | "allSettled" | "race" => s.collect_promises(value, method)?,
+        "all" | "allSettled" | "race" => s.collect_promises(doc, value, method)?,
         _ => fail .UnsupportedScript,
     }
 }
@@ -289,6 +297,12 @@ priv fn Script.settle(mut s: Script, target: u64, failed: bool, move value: Scri
 
 fn Script.run_handler(mut s: Script, doc: Document, move handler: JobHandler, move value: ScriptValue)
         fails { RenderError } {
+    if handler is .Bound(id) {
+        let result = s.call_with_args(doc, .Bound(id), [move value])?
+        if s.calls == 0 && s.thrown is .Some(_) { fail .UnsupportedScript }
+        s.returned = .Some(move result)
+        return
+    }
     if handler is .Resolver { target, reject } { return s.resolve_once(target, reject, move value)? }
     let .Callback { param, body, scope, arrow } = move handler else { fail .UnsupportedScript }
     let previous = s.scope
@@ -308,14 +322,14 @@ fn Script.run_handler(mut s: Script, doc: Document, move handler: JobHandler, mo
 priv fn Script.collect_result(mut s: Script, target: u64, output: u64, index: u64,
                               all_settled: bool, rejected: bool, move value: ScriptValue) fails { RenderError } {
     if all_settled {
-        let record = s.allocate_object(ScriptObject { props: Map.new() })?
-        s.set_property(record, "status", .Text(if rejected { "rejected" } else { "fulfilled" }))?
-        s.set_property(record, if rejected { "reason" } else { "value" }, move value)?
-        value = move record
+        let record = ScriptObject { props: Map.new() }
+        record.props.insert("status", .Text(if rejected { "rejected" } else { "fulfilled" }))
+        record.props.insert(if rejected { "reason" } else { "value" }, move value)
+        value = s.allocate_object(move record)?
     } else if rejected {
         return s.settle(target, true, move value)?
     }
-    s.set_property(.Object(output), "$index", move value)?
+    s.store_property(output, "$index", move value)?
     if s.objects[output].length == .Some(s.objects[output].props.len()) {
         s.settle(target, false, .Object(output))?
     }

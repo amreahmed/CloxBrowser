@@ -8,9 +8,8 @@ priv struct Sources {
     eval_strings: bool = false,
 }
 
-// Requests and redirects are already restricted to the document origin.
 // A path restriction cannot be represented by one bit for the whole origin.
-priv fn https_source(source: str, page: std.url.Url) -> Option<bool> {
+fn https_source(source: str, page: std.url.Url) -> Option<bool> {
     if !source.starts_with("https://") { return .None }
     let end = if source.ends_with("/") { source.len() - 1 } else { source.len() }
     if end <= 8 { return .None }

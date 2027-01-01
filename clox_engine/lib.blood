@@ -22,8 +22,8 @@ pub struct Typeface {
 @derive(Copy, Eq)
 pub enum Draw {
     Image { x: u64, y: u64, width: u64, height: u64, index: u64, link: u32 },
-    Rect { x: u64, y: u64, width: u64, height: u64, color: u32 },
-    Glyph { x: u64, y: u64, code: u32, scale: u64, color: u32 },
+    Rect { x: u64, y: u64, width: u64, height: u64, color: u32, radius: u16 = 0, border: u32 = 0 },
+    Glyph { x: u64, y: u64, code: u32, scale: u64, color: u32, underline: bool = false, background: u32 = 0 },
     Letter(Letter),
 }
 
@@ -37,10 +37,12 @@ pub struct Letter {
     pub face: Typeface,
     pub code: u32,
     pub color: u32,
+    pub background: u32 = 0,
     pub node: u32,
     pub offset: u32,
     // Preorder ID of the enclosing anchor, or zero for unlinked text.
     pub link: u32 = 0,
+    pub underline: bool = false,
     pub field: bool = false,
     pub rtl: bool = false,
     // One painted glyph may cover two or three UTF-8 source characters.

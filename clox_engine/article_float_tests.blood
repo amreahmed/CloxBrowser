@@ -1,0 +1,83 @@
+namespace clox_engine
+
+test "article float uses image width, wraps its caption and releases a paragraph midstream" {
+    let source = r#"<body style='margin:0'><figure style='float:right'><a href='/photo'>
+        <img src='/pic.png' width='24'></a><figcaption>Cap</figcaption></figure>
+        <p style='margin:0'>ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890</p></body>"#
+    let doc = finish_web(prepare_web(source)?, [STRIP], WebStorage {})?
+    let styles = std.json.decode<Vec<Style>>(std.json.encode(web_styles(doc)?))?
+    let wide = layout(doc, styles, 72, 100)?
+    assert wide.links.len() == 1 && wide.links[0].top == 0 && wide.links[0].bottom == 12
+    assert wide.items[0] is .Image { x: 48, y: 0, width: 24, height: 12, .. }
+    assert wide.items[1] is .Glyph { x: 48, y: 12, code: 'C', .. }
+    assert wide.items[4] is .Glyph { x: 0, y: 0, code: 'A', .. }
+    assert wide.items[12] is .Glyph { x: 0, y: 8, code: 'I', .. }
+    assert wide.items[39] is .Glyph { x: 66, y: 24, code: '0', .. }
+    assert wide.content_height == 32
+    let narrow = layout(doc, styles, 50, 100)?
+    assert narrow.items[0] is .Image { x: 0, y: 0, .. }
+    assert narrow.items[4] is .Glyph { x: 0, y: 20, code: 'A', .. }
+}
+
+test "left image float spans paragraphs and preserves scroll reuse and anchor positions" {
+    let photo = "<img src='${STRIP}' width='32' style='float:left'>"
+    let doc = parse_local("$photo<p id='a'>A</p><p id='b'><a href='go'>B</a></p><p id='c'>C</p>")?
+    let styles = compute_styles(doc)?
+    let fonts = Fonts.new()
+    let page = layout_editable(doc, styles, fonts, 90, 60, 0, 0, 0)?
+    assert page.content_height == 24
+    assert page.items[1] is .Glyph { x: 32, y: 0, code: 'A', .. }
+    assert page.items[2] is .Glyph { x: 32, y: 8, code: 'B', .. }
+    assert page.items[3] is .Glyph { x: 0, y: 16, code: 'C', .. }
+    for scroll in [0u64, 8u64, 16u64, 24u64] {
+        page.scroll_to(doc, styles, fonts, 7, scroll, 0, 0)?
+        let clipped = layout_page(doc, styles, fonts, 90, 7, scroll)?
+        assert page.items == clipped.items && page.links == clipped.links
+        assert page.fragment_top(doc, "b") == .Some(8)
+    }
+}
+
+test "article float clear, cancellation and container boundaries leave unrelated boxes in flow" {
+    let source = "<style>img{float:right}</style><div><img src='${STRIP}' width='40'>"
+    source.push("<p style='clear:left'>A</p><p style='clear:both'>B</p></div>")
+    source.push("<img src='${STRIP}' width='32' style='float:none'><p>C</p>")
+    let doc = parse_local(source)?
+    let page = layout(doc, compute_styles(doc)?, 100, 100)?
+    assert page.items[0] is .Image { x: 60, y: 0, .. }
+    assert page.items[1] is .Glyph { x: 0, y: 0, code: 'A', .. }
+    assert page.items[2] is .Glyph { x: 0, y: 20, code: 'B', .. }
+    assert page.items[3] is .Image { x: 0, y: 28, .. }
+    assert page.items[4] is .Glyph { x: 0, y: 44, code: 'C', .. }
+}
+
+test "static article float contains a linked image and restores normal flow for unavailable media" {
+    let source = r#"<style>body { margin:0 }
+        figure[typeof~='photo'] { float:left; margin:2px; background:#eee }
+        </style><section><figure typeof="article photo"><a href="/picture">
+        <img src="/thumb.png" width="36" alt="Missing"></a></figure>
+        <div>A</div></section><div>B</div>"#
+    let prepared = prepare_static_web(source, clox_core.WebPolicy {})?
+    let doc = finish_web(move prepared, [STRIP], WebStorage {})?
+    let page = layout(doc, web_styles(doc)?, 100, 100)?
+    assert page.items[0] is .Rect { x: 2, y: 2, width: 36, height: 18, .. }
+    assert page.items[1] is .Image { x: 2, y: 2, width: 36, height: 18, .. }
+    assert page.items[2] is .Glyph { x: 40, y: 0, code: 'A', .. }
+    assert page.items[3] is .Glyph { x: 0, y: 22, code: 'B', .. }
+
+    let missing = prepare_static_web(source, clox_core.WebPolicy {})?
+    let fallback = finish_web(move missing, [""], WebStorage {})?
+    let linear = layout(fallback, web_styles(fallback)?, 100, 100)?
+    assert linear.items[1] is .Glyph { x: 2, y: 2, code: 'M', .. }
+    assert linear.items[8] is .Glyph { x: 0, code: 'A', .. }
+    assert linear.links.len() == 1 && linear.links[0].bottom <= linear.content_height
+}
+
+test "a fixed table float leaves room for a wider gallery inside a padded cell" {
+    let doc = parse(r#"<table cellspacing="0" style="float:left;width:30px">
+        <tr><td style="padding:3px"><div style="width:40px">Photo</div></td></tr></table>
+        <p>Story</p>"#)?
+    let page = layout(doc, compute_styles(doc)?, 120, 80)?
+    assert page.items[0] is .Glyph { x: 3, y: 3, code: 'P', .. }
+    assert page.items[5] is .Glyph { x: 46, y: 0, code: 'S', .. }
+    assert page.content_height == 14
+}

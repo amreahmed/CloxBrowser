@@ -7,10 +7,12 @@ priv struct Asset {
     script_limit_exceeded: bool = false,
 }
 
-priv fn asset(session: clox_net.Session, url: str, item: clox_engine.Resource) -> Asset needs {
+priv fn asset(session: clox_net.Session, url: str, item: clox_engine.Resource,
+              access: clox_net.AssetAccess) -> Asset needs {
         std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
-    let kind: clox_net.Kind = if item.media { .Media } else if item.script { .Script } else { .Style }
-    let body = clox_net.resource(session, url, item.href, kind) catch {
+    let kind: clox_net.Kind = if item.image { .Image } else if item.media { .Media }
+        else if item.script { .Script } else { .Style }
+    let body = clox_net.resource(session, url, item.href, kind, access, item.cors) catch {
         error => return Asset { body: "", script_limit_exceeded: item.script && (error is .TooLarge) },
     }
     // An empty slot signals a failed load. A valid empty script is a no-op.
@@ -18,7 +20,14 @@ priv fn asset(session: clox_net.Session, url: str, item: clox_engine.Resource) -
     Asset { body: move body }
 }
 
-priv fn RenderInput.add_asset(mut input: RenderInput, move result: Asset) {
+priv fn RenderInput.add_asset(mut input: RenderInput, move result: Asset, script: bool, mut room: u64) {
+    // Account for escaped bytes, not just the decoded response size. An
+    // oversized sheet must not keep the rest of the page from loading.
+    let size = std.json.encode(result.body).len() + 1
+    if size > room {
+        result.body = ""
+        if script { result.script_limit_exceeded = true }
+    } else { room -= size }
     if result.script_limit_exceeded { input.script_limit_exceeded = true }
     input.bodies.push(move result.body)
 }
@@ -26,30 +35,31 @@ priv fn RenderInput.add_asset(mut input: RenderInput, move result: Asset) {
 // A maximum of two concurrent transfers. Join in document order even when
 // the second response arrives first. A blocked request keeps its empty slot.
 priv fn RenderInput.fetch_assets(mut input: RenderInput, session: clox_net.Session, url: str,
-                                requests: Vec<clox_engine.Resource>) needs {
+                                requests: Vec<clox_engine.Resource>, access: clox_net.AssetAccess) needs {
         std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
         std.sys.Dns, tls.Tls } {
     let i = 0u64
+    let room = std.u64.saturating_sub(FRAME_LIMIT, std.json.encode(input).len() + requests.len() * 3)
     while i + 1 < requests.len() {
         scope {
-            let job = fork { asset(session, url, requests[i]) }
-            let second = asset(session, url, requests[i + 1])
-            input.add_asset(std.tasks.Task.join_ok(move job))
-            input.add_asset(move second)
+            let job = fork { asset(session, url, requests[i], access) }
+            let second = asset(session, url, requests[i + 1], access)
+            input.add_asset(std.tasks.Task.join_ok(move job), requests[i].script, mut room)
+            input.add_asset(move second, requests[i + 1].script, mut room)
         }
         i += 2
     }
-    if i < requests.len() { input.add_asset(asset(session, url, requests[i])) }
+    if i < requests.len() {
+        input.add_asset(asset(session, url, requests[i], access), requests[i].script, mut room)
+    }
 }
 
 priv fn receive_update(renderer: u64) -> Option<Update> needs { Sandbox } {
     let frame = read_frame(renderer) ?? return .None
-    let update = std.json.decode<Update>(frame) ?? return .None
-    if !update.valid() { return .None }
-    .Some(move update)
+    decode_update(frame)
 }
 
-fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, local: Store, tab: Store)
+fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, local: Store, tab: Store, viewport: u64)
         -> WebResult needs { Sandbox, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll,
         std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let reply = clox_net.navigate(mut cookies, request.url, request.post, request.initiator, request.form) catch {
@@ -61,14 +71,22 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
         return .Failed(RENDERER_ERROR)
     }
     let secure = reply.url.starts_with("https://")
-    let mode = if reply.image { "image" } else if reply.passive { "reader" }
-        else { std.json.encode(RenderMode { secure, policy: reply.policy.clone() }) }
+    let styled = reply.passive && !reply.image && (reply.policy.styles || reply.policy.inline_styles)
+    let mode = if reply.image { "image" } else if reply.passive && !styled { "reader" }
+        else { std.json.encode(RenderMode { secure, viewport, passive: reply.passive, policy: reply.policy.clone() }) }
     if !send_frame(renderer, mode) || !send_frame(renderer, reply.source) { return .Failed(RENDERER_ERROR) }
     let raw = read_frame(renderer) ?? return .Failed(RENDERER_ERROR)
     if raw.len() > 524288 { return .Failed(RENDERER_ERROR) }
     let resources = std.json.decode<Vec<clox_engine.Resource>>(raw) ?? return .Failed(RENDERER_ERROR)
-    if resources.len() > 8 || (reply.passive && !resources.is_empty()) { return .Failed(RENDERER_ERROR) }
-    for item in resources {
+    if resources.len() > clox_engine.MAX_WEB_RESOURCES { return .Failed(RENDERER_ERROR) }
+    let media_count = 0u64
+    for i in 0..resources.len() {
+        let item = resources[i]
+        if reply.passive && (!styled || item.script || (item.media && !item.image)) { return .Failed(RENDERER_ERROR) }
+        if item.media { media_count += 1 }
+        if media_count > 8 || (i >= 8 && (item.script || (item.media && !reply.passive))) {
+            return .Failed(RENDERER_ERROR)
+        }
         if !item.permitted(reply.policy) { return .Failed(RENDERER_ERROR) }
     }
     let origin = clox_net.origin(reply.url) ?? return .Failed(fetch_message(.InvalidUrl))
@@ -77,7 +95,13 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
     if !reply.passive {
         input.random_seed = std.rand.below(std.u64.MAX) ?? return .Failed(RENDERER_ERROR)
     }
-    input.fetch_assets(cookies, reply.url, resources)
+    if !resources.is_empty() {
+        if reply.passive {
+            input.fetch_assets(clox_net.Session {}, reply.url, resources, reply.access)
+        } else {
+            input.fetch_assets(cookies, reply.url, resources, reply.access)
+        }
+    }
     if !send_frame(renderer, std.json.encode(input)) { return .Failed(RENDERER_ERROR) }
     let .Some(update) = receive_update(renderer) else { return .Failed(RENDERER_ERROR) }
     let .Some(view_data) = update.view_data else { return .Failed(RENDERER_ERROR) }
@@ -157,8 +181,14 @@ fn Page.send_task(page: Page, task: clox_engine.ScriptTask, elapsed: u64, focuse
     }
     if !send_frame(page.renderer, std.json.encode(message)) { return .None }
     let update = receive_update(page.renderer) ?? return .None
-    if update.reader { return .None }
-    if update.view_data is .Some(snapshot) {
+    if update.reader {
+        // A final failed timer may replace an empty page with inert Reader
+        // content. It cannot submit a form or publish a storage change.
+        let .Some(snapshot) = update.view_data else { return .None }
+        if !(task is .Timer) || !update.failed || update.static_web || page.doc.has_body_content()
+                || update.submission is .Some(_) || update.form_too_large || update.storage != storage
+                || !snapshot.media.is_empty() || !has_text(snapshot.nodes) { return .None }
+    } else if update.view_data is .Some(snapshot) {
         if !update.changes.valid_for(page.doc.nodes, snapshot.nodes) { return .None }
         if !page.path.starts_with("https://") && snapshot.has_password() { return .None }
     }
@@ -184,17 +214,30 @@ fn Browser.apply_remote(mut b: Browser, task: clox_engine.ScriptTask, elapsed: u
     }
     b.tabs[index].page.events = move update.events
     b.tabs[index].page.deadline = update.deadline
-    if update.failed {
+    if update.failed && !update.reader {
         b.notice = "This page's script could not complete the action."
         return TaskResult { changed: true, prevented: true }
     }
-    b.publish_storage(index, origin, before, update.storage)
+    if !update.reader { b.publish_storage(index, origin, before, update.storage) }
     let changed = edited != 0 || !b.notice.is_empty()
     if update.view_data.take() is .Some(snapshot) {
         let styles = std.mem.take(mut snapshot.styles)
         if !snapshot.media.is_empty() { b.renderer_failed(); return TaskResult { changed: true, prevented: true } }
         let doc = snapshot.document()?
         clox_local.load_fonts(mut b.fonts, doc, styles)?
+        if update.reader {
+            let path = b.tabs[index].page.path.clone()
+            let title = page_title(path, doc)
+            let page = Page {
+                path: move path, title, doc: move doc, styles: move styles,
+                post_result: b.tabs[index].page.post_result,
+            }
+            let cursor = b.tabs[index].cursor
+            b.tabs[index].history[cursor].seek_fragment = true
+            b.notice = ""
+            b.commit(index, move page, .History(cursor))?
+            return TaskResult { changed: true, prevented: true }
+        }
         doc.media = std.mem.take(mut b.tabs[index].page.doc.media)
         doc.remap_media(update.changes)
         b.tabs[index].page.title = page_title(b.tabs[index].page.path, doc)

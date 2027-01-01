@@ -120,7 +120,7 @@ priv fn reader_attribute(tag: str, name: str) -> bool {
     }
 }
 
-priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_style: bool)
+priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_style: bool, passive: bool)
         -> WebTag fails { RenderError } {
     let tag = WebTag { name: html_name(source, mut at)?, closing }
     let script = active && !closing && tag.name == "script"
@@ -173,9 +173,9 @@ priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_sty
         if std.text.eq_ignore_ascii_case(name, "hidden")
                 || (allow_style && style && hidden_style(value)) {
             tag.hidden = true
-        } else if !active && std.text.eq_ignore_ascii_case(name, "aria-hidden") {
+        } else if passive && std.text.eq_ignore_ascii_case(name, "aria-hidden") {
             tag.aria_hidden = std.text.eq_ignore_ascii_case(value.trim_view(), "true")
-        } else if !active && (tag.name == "div" || tag.name == "pre") && std.text.eq_ignore_ascii_case(name, "data-tab-size") {
+        } else if passive && (tag.name == "div" || tag.name == "pre") && std.text.eq_ignore_ascii_case(name, "data-tab-size") {
             let tabs = std.num.parse_u64(value.trim_view()) ?? 0
             if tabs > 0 && tabs <= 32 { tag.code_tabs = .Some(tabs.to_u8()) }
         } else if std.text.eq_ignore_ascii_case(name, "dir") {
@@ -259,11 +259,16 @@ priv fn menu_label(previous: str, raw: str) -> bool {
         && std.text.is_alphanumeric(std.text.decode_char(raw, 0).c)
 }
 
-// Both parsers need a source position for the separator in </a> <a>.
-priv fn follows_anchor(tree: HtmlTree) -> bool {
-    let last = tree.nodes[tree.nodes.len() - 1]
-    let parent = tree.nodes[last.parent]
-    parent.tag == "a" && parent.parent == tree.parent
+// A separator can follow several nested wrappers, e.g. </b></a> <span>.
+priv fn follows_inline(tree: HtmlTree) -> bool {
+    let index = tree.nodes.len() - 1
+    if tree.nodes[index].tag == "#text" { index = tree.nodes[index].parent }
+    while index > tree.parent {
+        if !phrasing_tag(tree.nodes[index].tag) { return false }
+        index = tree.nodes[index].parent
+        if index == tree.parent { return true }
+    }
+    false
 }
 
 // Inline formatting wrappers are transparent. Preserve whitespace between them.
@@ -281,7 +286,7 @@ fn Reader.text(mut reader: Reader, raw: str) fails { RenderError } {
         let text = ""
         web_text(mut text, raw)
         HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text })?
-    } else if follows_anchor(reader.tree) {
+    } else if follows_inline(reader.tree) {
         HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: " " })?
     }
     reader.spans = .None
@@ -325,7 +330,7 @@ fn Reader.omit(mut reader: Reader, tag: WebTag, active: bool) -> bool {
 
 // Only one anchor can be open. Defer its label until any text or image
 // alternative has been read, including text inside nested block elements.
-priv fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
+fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
     if reader.link_label.is_empty() { return }
     let label = std.mem.take(mut reader.link_label)
     let anchor = reader.tree.parent
@@ -339,7 +344,7 @@ priv fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
 
 // A linked image with no text still needs a keyboard and pointer target.
 // Use the link's filename, never a query string or the image request URL.
-priv fn image_link_label(href: str) -> str {
+fn image_link_label(href: str) -> str {
     let end = std.num.min(href.find("#") ?? href.len(), href.find("?") ?? href.len())
     let start = end
     while start > 0 && href.byte(start - 1) != '/' { start -= 1 }
@@ -414,9 +419,12 @@ fn Reader.new(source: str) -> Reader fails { RenderError } {
     Reader { tree: move tree }
 }
 
+@derive(Copy)
+enum MarkupMode { Reader, Static, Active }
+
 // Consume ordinary text, comments and declarations before returning each tag.
 // Reader keeps only fragment targets and the attributes needed for fallback text.
-fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, active: bool)
+fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, mode: MarkupMode)
         -> Option<WebTag> fails { RenderError } {
     while at < source.len() {
         if source.byte(at) != '<' {
@@ -442,11 +450,12 @@ fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, active: bool)
             continue
         }
         at = start
-        let tag = web_tag(source, mut at, closing, active, reader.allow_style)?
+        let passive = !(mode is .Active)
+        let tag = web_tag(source, mut at, closing, !(mode is .Reader), reader.allow_style, passive)?
         if !closing && tag.name == "pre" { skip_pre_newline(source, mut at) }
         // A separate column of line numbers becomes a wall of numbers in
         // linear reading order. Keep addressable source rows, even numeric ones.
-        if !active && tag.name == "div" && !tag.has("id") && tag.has("data-line-number")
+        if passive && tag.name == "div" && !tag.has("id") && tag.has("data-line-number")
                 && HtmlTree.preformatted(reader.tree) {
             let number = tag.raw("data-line-number")
             if !number.is_empty() && number.len() <= 10 && number.skip_bytes(0, std.text.is_ascii_digit) == number.len()
@@ -491,7 +500,7 @@ pub fn read_web(source: str) -> Document fails { RenderError } {
     let metadata = PageMetadata {}
     let at = 0u64
     loop {
-        let .Some(tag) = reader.next_tag(source, mut at, false)? else { break }
+        let .Some(tag) = reader.next_tag(source, mut at, .Reader)? else { break }
         match tag.name {
             "meta" if reader.in_head && reader.skip_depth == 0 && !tag.hidden && !tag.aria_hidden && !tag.closing => {
                 metadata.collect(tag)

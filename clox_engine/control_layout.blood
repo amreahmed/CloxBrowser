@@ -48,7 +48,7 @@ priv fn ControlBox.render_value(box: ControlBox, mut items: Vec<Draw>, doc: Docu
 priv fn ControlBox.password(box: ControlBox, mut items: Vec<Draw>, text: str, style: Style,
                             fonts: Fonts, caret: u64) {
     let width = box.width - 2 * style.padding
-    let line = Line { left: box.x + style.padding, width, top: box.y + style.padding,
+    let line = Line { left: box.x + style.padding, width, top: box.value_top(style, fonts),
                       height: text_height(fonts, style), rtl: style.rtl, align: style.text_align }
     let code = 0x2022u32
     let advance = std.num.max(1u64, advance_width(fonts, style, code))

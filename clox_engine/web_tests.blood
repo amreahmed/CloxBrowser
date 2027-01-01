@@ -1,5 +1,44 @@
 namespace clox_engine
 
+test "linked media lists and stylesheet ranges use the same navigation viewport" {
+    let markup = r#"<link rel="stylesheet" media="handheld, all" href="//assets.example.com/base.css" crossorigin>
+        <link rel="stylesheet" media="(width >= 64em)" href="/wide.css">
+        <style>
+            @media (40rem <= width < 1011.98px) { :root { --ink: #134455 } }
+            @media (width<=1011.98px) { p {color:var(--ink, black)} }
+        </style><p>A</p>"#
+    let small = prepare_web(markup, clox_core.WebPolicy {}, 960)?
+    assert small.resources.len() == 1 && small.resources[0].cors
+    let doc = finish_web(move small, ["html{font-family:sans-serif}"], WebStorage {})?
+    let styles = web_styles(doc)?
+    assert styles[2].color == 0x134455ff && styles[2].face.family == .Sans
+    let wide = prepare_web(markup, clox_core.WebPolicy {}, 1280)?
+    assert wide.resources.len() == 2
+    let other = finish_web(move wide, ["", "p{color:#112233}"], WebStorage {})?
+    assert web_styles(other)?[2].color == 0x112233ff
+    assert !web_media("(width < 40rem)", 640) && web_media("(640px = width)", 640)
+    assert !web_media("(width > ارتفاع)", 640)
+}
+
+test "percentage web fields and buttons align as a centered run and wrap when space runs out" {
+    let source = r#"<style>
+        .field, .submit { box-sizing:border-box; padding:0 18px; height:40px }
+        .field { width:60%; max-width:600px }
+        .submit { background:#1074cc; color:white }
+        </style><center><form><input class=field name=q><input class=submit type=submit value='Go'></form></center>"#
+    let ready = finish_web(prepare_web(source)?, [], WebStorage {})?
+    let styles = web_styles(ready)?
+    let page = layout(ready, styles, 1200, 200)?
+    assert ready.fields.len() == 2 && page.controls.len() == 2
+    let search = page.controls[0]
+    let button = page.controls[1]
+    assert search.width == 600 && search.height == 40
+    assert search.y == button.y && search.x + search.width < button.x
+    assert search.x + button.x + button.width == 1200
+    let small = layout(ready, styles, 100, 200)?
+    assert small.controls[1].y >= small.controls[0].y + 40
+}
+
 priv fn active_document(source: str) -> Document fails { RenderError } {
     finish_web(prepare_web(source)?, [], WebStorage {})?
 }
@@ -104,6 +143,16 @@ test "checking a function body defers large literals while execution charges eac
     assert bad.title == "Before"
 }
 
+test "web startup charges large operand reads across script boundaries" {
+    // Two 17-byte operands, a 9-byte separator, 16,384 slots, and seven
+    // charges for 147,447 bytes (join and six reads) leave exactly 20 bytes.
+    let start = "<title>Before</title><script>let text = Array(16384).join('123456789');</script><script>"
+    let reads = "text.length;".repeat(6)
+    let title = "Exactly one mebibyte"
+    assert active_document("$start$reads document.title = '$title';</script>")?.title == title
+    assert active_document("$start$reads document.title = '$title!';</script>")?.title == "Before"
+}
+
 test "web loads bound function checks separately from executed steps" {
     let finish = "document.title = 'Loaded';</script>"
     for (form, limit) in [("", 8192u64), ("<form></form>", 4096u64)] {
@@ -113,9 +162,44 @@ test "web loads bound function checks separately from executed steps" {
         assert active_document("${start}function extra() { {} } $finish")?.title == "Static"
         assert active_document("${start}later(); $finish")?.title == "Static"
     }
-    let steps = "{}".repeat(255)
-    assert active_document("<title>Static</title><script>$steps$finish")?.title == "Loaded"
-    assert active_document("<title>Static</title><script>$steps {} $finish")?.title == "Static"
+}
+
+test "web startup steps span scripts and only expand for documents without forms" {
+    for (form, limit) in [("", 8192u64), ("<form></form>", 256u64)] {
+        let steps = "{}".repeat(limit - 2)
+        let start = "<title>Static</title><script>document.title = 'First'; $steps</script><script>"
+        let end = "document.title += ' second';</script>$form"
+        assert active_document("$start$end")?.title == "First second"
+        assert active_document("$start {} $end")?.title == "Static"
+    }
+    let steps = "{}".repeat(256)
+    let doc = active_document("<title>Ready</title><script>setTimeout(() => { $steps document.title = 'Late'; });</script>")?
+    assert (try run_task(mut doc, .Timer, 0)) is .Err(.Limit)
+    assert doc.title == "Ready"
+}
+
+test "web closures preserve the document's retained local limit after a failed timer" {
+    // Each call captures 127 locals and one parameter.
+    let names = "slot0"
+    for i in 1..127 { names.push(", slot$i") }
+    let start = "<title>Before</title><script>
+        function hold(tag) {
+            let $names;
+            setTimeout(() => { document.title += tag; }, 1);
+        }
+        document.title = '';
+        setTimeout(() => { throw 'failed'; }, 0);
+        hold('a'); hold('b');"
+    let extra = "{ let last = 'x'; setTimeout(() => { document.title += last; }, 1); }"
+    for (form, calls, expected) in [("", "hold('c'); hold('d');", "abcd"), ("<form></form>", "", "ab")] {
+        let source = "$form$start$calls"
+        let doc = active_document("$source</script>")?
+        assert doc.title == ""
+        assert (try run_task(mut doc, .Timer, 0)) is .Err(.UnsupportedScript)
+        for i in 0..expected.len() { let _ = run_task(mut doc, .Timer, 1)? }
+        assert doc.title == expected
+        assert active_document("$source$extra</script>")?.title == "Before"
+    }
 }
 
 test "large web functions can nest expressions and declare locals within bounded frames" {
@@ -153,8 +237,10 @@ test "web loads can evaluate assembled code while retaining a bounded operand bu
         document.title = run(['$padding', '41 + 1'].join(''));"
     let end = "})();</script>"
     assert active_document("$start$end")?.title == "42"
-    let reads = "const more = Array(16384).join('      '); more; more;"
-    assert active_document("$start$reads$end")?.title == "Static"
+    let reads = " more;".repeat(6)
+    let bounded = "$start const more = Array(16384).join('      ');$reads"
+    assert active_document("$bounded$end")?.title == "42"
+    assert active_document("$bounded more; $end")?.title == "Static"
 }
 
 test "one oversized script rolls back earlier scripts even below the 128 KiB total without forms" {

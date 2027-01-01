@@ -220,18 +220,18 @@ test "author alignment overrides center and grid items keep their assigned posit
 
 test "table alignment hints precede CSS and fixed button heights include padding" {
     let page = prepare_web(r#"<style>td.end { text-align:right }</style>
-        <table><tr><td align="CENTER"><button style="height:30px;margin:0;color:#111">Go</button></td>
-        <td align="left" class="end"><a href="/help">Help</a></td></tr></table>"#)?
+        <table cellspacing="0"><tr><td width="50%" align="CENTER"><button style="height:30px;margin:0;color:#111">Go</button></td>
+        <td width="50%" align="left" class="end"><a href="/help">Help</a></td></tr></table>"#)?
     let doc = finish_web(move page, [], WebStorage {})?
     let styles = web_styles(doc)?
     let wide = layout(doc, styles, 120, 100)?
-    assert wide.controls[0].x == 46 && wide.controls[0].height == 30
+    assert wide.controls[0].x == 20 && wide.controls[0].height == 30
     assert wide.items[0] is .Rect { color: 0xe6e8ecff, .. }
-    assert wide.items[1] is .Glyph { x: 54, y: 19, code: 'G', color: 0x111111ff, .. }
-    assert wide.items[3] is .Glyph { x: 88, y: 38, code: 'H', .. }
-    let narrow = layout(doc, styles, 39, 100)?
+    assert wide.items[1] is .Glyph { x: 28, y: 19, code: 'G', color: 0x111111ff, .. }
+    assert wide.items[3] is .Glyph { x: 88, y: 8, code: 'H', .. }
+    let narrow = layout(doc, styles, 62, 100)?
     assert narrow.controls[0].height == 38
-    assert narrow.links[1].top == 46
+    assert narrow.links[1].top == 8
 }
 
 test "input preserves spaces and tracks a UTF-8 caret within a fixed width" {

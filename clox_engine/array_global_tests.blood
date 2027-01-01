@@ -1,0 +1,63 @@
+namespace clox_engine
+
+test "array globals retain constructor aliases and distinguish arrays from array-like objects" {
+    let doc = parse_local(r#"<script>
+        const List = window.Array;
+        const check = List.isArray;
+        const list = new List(1, 2);
+        if (List === Array && list instanceof List && [] instanceof Array && check(list) &&
+            !check({length: 2}) && !check(null) && check(Array.prototype)) {
+            document.title = List('ok').join() + '/' + list.join();
+        }
+    </script>"#)?
+    assert doc.title == "ok/1,2"
+}
+
+test "array globals prototype concat accepts an explicit receiver and optional arguments" {
+    let doc = parse_local(r#"<script>
+        const combine = Array.prototype.concat;
+        const first = [1];
+        const copy = combine.call(first);
+        const result = Array.prototype.concat.call(first, [2, 3], 4);
+        if (copy !== first && combine === first.concat) document.title = copy.join() + '/' + result.join();
+    </script>"#)?
+    assert doc.title == "1/1,2,3,4"
+}
+
+test "array globals retain named properties independently of indexed length" {
+    let doc = parse_local(r#"<script>
+        const cooked = ['a', 'b'];
+        const raw = ['a', 'b'];
+        cooked.raw = raw;
+        cooked.length = 1;
+        if (cooked.raw === raw && !(1 in cooked)) {
+            document.title = cooked.length + '/' + cooked.raw.join() + '/' + Object.keys(cooked).join();
+        }
+    </script>"#)?
+    assert doc.title == "1/a,b/0,raw"
+}
+test "array globals slice clamps negative and fractional bounds and leaves the source intact" {
+    let doc = parse_local(r#"<script>
+        const items = [1, 2, 3, 4];
+        const copy = items.slice();
+        copy[0] = 9;
+        const middle = items.slice(-3, -1);
+        const tail = Array.prototype.slice.call(items, 2.9, 20);
+        document.title = items[0] + '/' + middle.join() + '/' + tail.join() + '/' + items.slice(3, 1).length;
+    </script>"#)?
+    assert doc.title == "1/2,3/3,4/0"
+}
+
+test "array globals slice distinguishes holes from own undefined values and shares nested objects" {
+    let doc = parse_local(r#"<script>
+        const source = Array(4);
+        source[2] = undefined;
+        source[3] = {n: 7};
+        const copy = source.slice(1);
+        if (copy.length === 3 && !(0 in copy) && 1 in copy) {
+            copy[2].n++;
+            document.title = source[3].n;
+        }
+    </script>"#)?
+    assert doc.title == "8"
+}

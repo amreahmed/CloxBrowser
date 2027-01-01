@@ -2,15 +2,25 @@ namespace clox_engine
 
 // Array-index names precede ordinary strings. Map keys keep insertion
 // order, including overwrites, so each ordinary key gets its original rank.
-priv fn ScriptObject.enumeration_keys(object: ScriptObject, mut budget: u64)
+fn ScriptObject.enumeration_keys(object: ScriptObject, mut budget: u64, symbols: bool = false)
         -> Vec<(u64, str)> fails { RenderError } {
     let keys: Vec<(u64, str)> = []
+    if object.boxed is .Some(.Text(text)) {
+        let length = utf16_length(text)
+        if length > 256 { fail .Limit }
+        for i in 0..length {
+            let key = "$i"
+            if key.len() + 1 > budget { fail .Limit }
+            budget -= key.len() + 1
+            keys.push((i, move key))
+        }
+    }
     for key in object.props.keys_view() {
-        if object.regexp is .Some(_) && key == "lastIndex" { continue }
-        if !object.exception.is_empty() && (key == "name" || key == "message") { continue }
+        if (!symbols && symbol_key(key)) || !object.enumerable(key) { continue }
         if key.len() + 1 > budget { fail .Limit }
         budget -= key.len() + 1
         let rank = 4294967295u64 + keys.len()
+        if symbol_key(key) { rank += 4294967295 }
         let index = std.num.parse_u64(key) ?? 4294967295u64
         if index < 4294967295 && key == "$index" { rank = index }
         keys.push((rank, key.clone()))
@@ -19,13 +29,32 @@ priv fn ScriptObject.enumeration_keys(object: ScriptObject, mut budget: u64)
     keys
 }
 
+// Snapshot each level in its own order. Only the closest owner of a key
+// can contribute it, even when a non-enumerable property shadows the key.
+priv fn Script.enumeration_chain(mut s: Script, id: u64) -> Vec<str> fails { RenderError } {
+    let keys: Vec<str> = []
+    let owner = id
+    for depth in 0..s.objects.len() {
+        let own = s.objects[owner].enumeration_keys(mut s.bytes_left)?
+        for (_, key) in move own {
+            if owner == id || s.property_owner(id, key) == .Some(owner) { keys.push(move key) }
+        }
+        let .Parent(parent) = s.objects[owner].prototype else { return keys }
+        owner = parent
+    }
+    fail .Limit
+}
+
 fn Script.enumerate_properties(mut s: Script, doc: Document, source: ScriptValue, name: str, keyword: str)
         fails { RenderError } {
-    let keys: Vec<(u64, str)> = []
+    let receiver: Option<u64> = .None
+    let keys: Vec<str> = []
     let count = 0u64
     if !s.skipping() {
-        if source is .Object(id) {
-            keys = s.objects[id].enumeration_keys(mut s.bytes_left)?
+        if source is .Object(_) || source is .Function { .. } || source is .ErrorType(_) {
+            let id = s.object_slot(source)?
+            receiver = .Some(id)
+            keys = s.enumeration_chain(id)?
             count = keys.len()
         } else if source is .Text(text) {
             count = utf16_length(text)
@@ -40,13 +69,14 @@ fn Script.enumerate_properties(mut s: Script, doc: Document, source: ScriptValue
     let start = s.at
     for i in 0..count {
         s.step()?
-        // Snapshot the keys once, then observe deletions before each visit.
-        let key = if source is .Object(id) {
-            let key = std.mem.take(mut keys[i].1)
-            if !s.objects[id].props.contains(key) { continue }
+        // A deletion can expose the same name on an ancestor.
+        let key = if receiver is .Some(id) {
+            let key = std.mem.take(mut keys[i])
+            let .Some(owner) = s.property_owner(id, key) else { continue }
+            if !s.objects[owner].enumerable(key) { continue }
             key
         } else { "$i" }
-        let value = ScriptValue.Text(move key)
+        let value = ScriptValue.Text(visible_key(move key))
         let frame: Option<u64> = .None
         if keyword == "let" || keyword == "const" {
             let bindings: Map<str, Binding> = Map.new()

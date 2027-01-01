@@ -39,6 +39,25 @@ test "deferred media never displaces scripts and retains its target through DOM 
     assert doc.nodes[3].text == "Ready"
 }
 
+test "missing web images use alt text dimensions in a flex row while loaded images keep their box" {
+    let html = r#"<body style="margin:0"><div style="display:flex"><img src="/avatar.png"
+        width="12" height="12" alt="Owner" style="max-width:12px;flex-basis:12px"><div>Name</div></div>Next"#
+    for response in ["", STRIP] {
+        let source = prepare_static_web(html, clox_core.WebPolicy {})?
+        let doc = finish_web(move source, [response.clone()], WebStorage {})?
+        let page = layout(doc, web_styles(doc)?, 160, 120)?
+        if response.is_empty() {
+            assert page.items[4] is .Glyph { code: 'r', x: 24, y: 0, .. }
+            assert page.items[5] is .Glyph { code: 'N', x: 30, y: 0, .. }
+            assert page.items[9] is .Glyph { code: 'N', x: 0, y: 8, .. }
+        } else {
+            assert page.items[0] is .Image { width: 12, height: 12, .. }
+            assert page.items[1] is .Glyph { code: 'N', x: 12, y: 0, .. }
+            assert page.items[5] is .Glyph { code: 'N', x: 0, y: 12, .. }
+        }
+    }
+}
+
 test "invalid media retains alt text and bounded PCM can be activated by keyboard" {
     let doc = parse_local(r#"<img src="data:image/png;base64,AAAA" alt="Missing picture">
         <audio controls src="data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAAAAAQID"></audio>"#)?

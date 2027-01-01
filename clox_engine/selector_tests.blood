@@ -33,6 +33,34 @@ test "querySelector listeners on anonymous controls survive text insertion" {
     assert web.events is .None
 }
 
+test "web CSS and querySelector match whole attribute tokens across text insertion" {
+    let html = r#"<style>
+        figure[typeof~='mw:File/Thumb'] { color:red }
+        figure[typeof~='MW:FILE/THUMB' i] > figcaption { background:blue }
+        [class~=card] { padding:3px }
+        [typeof~=''] { padding:8px }
+    </style><p id="before"></p>
+    <figure class="box card" typeof="prefix&#9;mw:File/Thumb more" id="thumb">
+        <figcaption id="caption">Caption</figcaption></figure>
+    <figure class="cards" typeof="mw:File/Thumbnail" id="other">Other</figure>
+    <script>
+        document.getElementById('before').textContent = 'New';
+        const matches = document.querySelectorAll('[typeof~="mw:File/Thumb"]');
+        document.title = matches.length + ':' + matches[0].id;
+    </script>"#
+    let active = active_document(html)?
+    assert active.title == "1:thumb"
+    let passive = finish_web(prepare_static_web(html, clox_core.WebPolicy {})?, [], WebStorage {})?
+    for doc in [move active, move passive] {
+        let styles = web_styles(doc)?
+        let thumb = styles[element_by_id(doc, "thumb") ?? 0]
+        let other = styles[element_by_id(doc, "other") ?? 0]
+        assert thumb.color == 0xff0000ff && thumb.padding == 3
+        assert styles[element_by_id(doc, "caption") ?? 0].background == 0x0000ffff
+        assert other.color != thumb.color && other.padding == 0
+    }
+}
+
 test "querySelector rejects unsupported and missing matches without partial writes" {
     let doc = parse("<title>Safe</title><p class='Mark' id='A'>Old</p><p id='3'>A</p>")?
     for selector in ["", ".", "#", ".mark", "#a", "#3", "p.mark", "p, ", "p p", "[href]", "p:hover", "p > *"] {

@@ -1,0 +1,101 @@
+namespace clox_engine
+
+test "static web keeps stylesheet order and link labels without script requests or editable fields" {
+    let html = r#"<html id="root" class="light" dir="rtl"><head><title>Docs</title>
+        <script src="/x.js"></script><link rel="stylesheet" href="/first.css">
+        <style>.intro {color:red}</style><link rel="stylesheet" href="/last.css">
+        </head><body class="public"><main id="main" lang="en">
+        <p class="intro" align="center" id="intro">A <em>short</em> article</p>
+        <form action="/submit"><input name="secret" value="secret" type="password">
+        <input type="search" placeholder="Find books"><button>Search</button></form>
+        <script>document.title = 'Edited'</script><a href="next" onclick="go()"><svg><title>Next</title></svg></a>
+        <a href="icon.svg"><img src="/icon.png"></a><img src="data:image/png;base64,YQ==" alt="Logo">
+        <a href="javascript:go()">Text</a><video src="/movie"></video></main></body>"#
+    let page = prepare_static_web(html, clox_core.WebPolicy { images: false })?
+    assert page.resources.len() == 2 && page.resources[0].href == "/first.css" && page.resources[1].href == "/last.css"
+    for resource in page.resources { assert !resource.script && !resource.media }
+    let doc = finish_web(move page, [".intro {color:green}", ".intro {color:blue}"], WebStorage {})?
+    assert doc.nodes[0].classes == "light" && doc.nodes[0].id == "root"
+    assert doc.nodes[1].classes == "public" && doc.nodes[1].rtl == .Some(true)
+    assert doc.title == "Docs" && doc.events is .None && doc.media.is_empty()
+    assert doc.fields.is_empty() && doc.web_forms.is_empty()
+    let intro = element_by_id(doc, "intro") ?? fail RenderError.InvalidHtml
+    let styles = web_styles(doc)?
+    assert styles[intro].text_align == .Center && styles[intro].color == 0x0000ffff
+    let rendered = layout(doc, styles, 240, 240)?
+    assert rendered.controls.is_empty() && rendered.links.len() == 2
+    assert doc.nodes[rendered.links[0].node].href == "next"
+    let text = ""
+    for node in doc.nodes { text.push(node.text) }
+    assert !text.contains("secret") && text.contains("Find booksSearch")
+    assert text.contains("Next") && text.contains("icon.svgLogo") && text.contains("Text")
+}
+
+test "static web enforces the stylesheet policy and rejects base and meta overrides" {
+    let html = r#"<link rel=stylesheet href="/sheet"><style>p { color:red }</style>
+        <p style="display:none" align=center>Visible</p><p hidden>Hidden</p>"#
+    let policy = clox_core.WebPolicy { styles: false, inline_styles: false }
+    let doc = finish_web(prepare_static_web(html, policy)?, [], WebStorage {})?
+    assert doc.nodes.len() == 4 && doc.css.is_empty()
+    assert doc.nodes[2].inline_style.is_empty() && doc.nodes[2].align_hint is .None
+    assert doc.nodes[3].text == "Visible"
+    for markup in ["<base href='/'>", "<base target=x>", "<meta http-equiv=Content-Security-Policy>"] {
+        assert (try prepare_static_web("$html$markup", policy)) is .Err(.UnsupportedHtml)
+    }
+    let shell = "<head><meta name=description content='Metadata'></head><body><script>run()</script></body>"
+    assert (try prepare_static_web(shell, policy)) is .Err(.UnsupportedHtml)
+    assert read_web(shell)?.nodes[5].text == "Metadata"
+}
+
+test "static web keeps nested inline styles and links in one text flow across wrapping" {
+    let html = r#"<p>AA <a id="link" href="/page"><span id="wrapper"><b style="color:red">B</b></span></a> <i>C</i>.</p>"#
+    let doc = prepare_static_web(html, clox_core.WebPolicy {})?.doc
+    let styles = web_styles(doc)?
+    let link = element_by_id(doc, "link") ?? fail RenderError.InvalidHtml
+    assert inline_anchor(doc, styles, link)
+    let wide = layout(doc, styles, 200, 120)?
+    assert wide.links.len() == 1 && wide.items.len() == 5
+    assert wide.items[2] is .Glyph { x: 26, color: 0xff0000ff, .. }
+    assert wide.items[3] is .Glyph { x: 38, .. }
+    let narrow = layout(doc, styles, 34, 120)?
+    let top = narrow.links[0].top
+    assert top > wide.links[0].top && narrow.links[0].node == link
+    assert narrow.fragment_top(doc, "link") == .Some(top)
+    assert narrow.fragment_top(doc, "wrapper") == .Some(top)
+}
+
+test "static web source rows keep indentation and tab stops while suppressing decorative counters" {
+    let html = r#"<div data-tab-size="4" aria-hidden="true"><div data-line-number="1">1</div>
+        <div id="line" data-line-number="1">  <span class="token">one</span> two</div></div>"#
+    let doc = prepare_static_web(html, clox_core.WebPolicy {})?.doc
+    let styles = web_styles(doc)?
+    let row = element_by_id(doc, "line") ?? fail RenderError.InvalidHtml
+    assert styles[row].preformatted && styles[row].tab_size == 4
+    assert doc.nodes[row + 1].text == "  " && doc.nodes[row + 2].classes == "token"
+    for node in doc.nodes { assert node.text != "1" }
+}
+
+test "preformatted flex content sizes to its longest line with indentation and tab stops" {
+    let html = "<div style='display:flex'><div data-tab-size='4'>  ab\n\tz</div><div>End</div></div>"
+    let doc = prepare_static_web(html, clox_core.WebPolicy {})?.doc
+    let page = layout(doc, web_styles(doc)?, 240, 120)?
+    assert page.items[0] is .Glyph { code: 'a', x: 20, y: 8, .. }
+    assert page.items[2] is .Glyph { code: 'z', x: 32, y: 16, .. }
+    assert page.items[3] is .Glyph { code: 'E', x: 38, y: 8, .. }
+}
+
+test "static web keeps padded inline code in the paragraph and highlights only its text" {
+    let html = "<body style='margin:0'><div>A <code id='sample' style='padding:2px;background:red'>B C</code>.</div>"
+    let doc = prepare_static_web(html, clox_core.WebPolicy {})?.doc
+    let styles = web_styles(doc)?
+    let page = layout(doc, styles, 40, 16)?
+    assert page.content_height == 8
+    assert page.items[1] is .Glyph { code: 'B', x: 14, background: 0xff0000ff, .. }
+    assert page.items[2] is .Glyph { code: 32, x: 20, background: 0xff0000ff, .. }
+    assert page.items[4] is .Glyph { code: '.', x: 34, background: 0, .. }
+    let pixels = paint(page.items, 40, 16)?
+    assert std.bytes.load_u32_be(pixels, 20 * 4) == 0xff0000ff
+    let narrow = layout(doc, styles, 28, 16)?
+    assert narrow.content_height == 16 && narrow.fragment_top(doc, "sample") == .Some(8)
+    assert narrow.items[1] is .Glyph { code: 'B', x: 2, y: 8, .. }
+}

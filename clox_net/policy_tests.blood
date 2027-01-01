@@ -1,5 +1,69 @@
 namespace clox_net
 
+test "static raster hosts fall back to default-src with an independent img-src override" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "text/html")?
+    let page = std.url.parse("https://example.org/article")?
+    let thumb = std.url.parse("https://thumb.example.org/photo.png")?
+    let rule = "default-src 'self' thumb.example.org; style-src cdn.example.org"
+    headers.set("Content-Security-Policy", rule)?
+    let access = asset_access(headers, page)
+    assert access.local_images && access.permits(.Image, thumb)
+    assert !access.permits(.Style, thumb) && !access.permits(.Script, thumb)
+    for suffix in ["; img-src 'none'", "; img-src 'self'", "; default-src thumb.example.org"] {
+        headers.set("Content-Security-Policy", "$rule$suffix")?
+        assert !asset_access(headers, page).permits(.Image, thumb)
+    }
+    let reply = http.ClientResponse { status: 200 }
+    reply.headers.set("Content-Type", "audio/wav")?
+    assert (try decode(move reply, .Image)) is .Err(.UnsupportedType)
+}
+
+test "explicit HTTPS style hosts are credentialless and rechecked on redirect" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "text/html")?
+    headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' assets.example.org https://*.cdn.example.org")?
+    let base = "https://example.org/"
+    let access = asset_access(headers, std.url.parse(base)?)
+    assert !access.same_origin && access.inline && access.static_policy().styles
+    assert !access.static_policy().scripts
+    let url = "//assets.example.org/page.css"
+    let load = Load.start(base, url, .Style, .None, false, access)?
+    assert !load.cookies
+    for kind in [Kind.Script, Kind.Media, Kind.Image] {
+        assert (try Load.start(base, url, kind, .None, false, access)) is .Err(.Blocked)
+    }
+    for href in ["/a.css", "https://assets.example.org.evil.example/", "https://assets.example.org:81/",
+                 "http://assets.example.org/", "https://cdn.example.org/"] {
+        assert (try Load.start(base, href, .Style, .None, false, access)) is .Err(.Blocked)
+    }
+    let reply = http.ClientResponse { status: 302 }
+    reply.headers.set("Location", "https://static.cdn.example.org/page.css")?
+    load.follow(reply, access)?
+    assert !load.cookies
+    reply.headers.set("Location", "https://other.example.org/style.css")?
+    assert (try load.follow(reply, access)) is .Err(.Blocked)
+}
+
+test "style fallback rejects conflicting policies and honors cross-origin response permissions" {
+    let page = std.url.parse("https://example.org/")?
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "text/html")?
+    for restriction in ["; sandbox", "; style-src 'none'", "; style-src-elem 'none'", ", default-src 'none'"] {
+        headers.set("Content-Security-Policy", "style-src 'self' cdn.example.org$restriction")?
+        assert !asset_access(headers, page).static_policy().styles
+    }
+    headers.set("Content-Security-Policy", "style-src 'unsafe-inline' 'nonce-AbcD'")?
+    assert !asset_access(headers, page).static_policy().inline_styles
+    assert !asset_response(headers, page.origin())
+    headers.set("Access-Control-Allow-Origin", "*")?
+    assert asset_response(headers, page.origin())
+    headers.set("Access-Control-Allow-Origin", "https://different.example.org")?
+    assert !asset_response(headers, page.origin())
+    headers.set("Cross-Origin-Resource-Policy", "same-origin")?
+    assert !asset_response(headers, "")
+}
+
 test "CSP resolves resource directives independently of order and falls back to default-src" {
     let page = std.url.parse("https://example.org/")?
     let reply = http.ClientResponse { status: 200 }

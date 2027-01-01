@@ -65,6 +65,88 @@ pub fn Canvas.rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, 
     fill_rect(mut canvas, left, top, right - left, bottom - top, color)?
 }
 
+// Scan a circular corner at the pixel center. Limiting the radius to half
+// the smaller dimension turns large CSS radii into pill-shaped controls.
+priv fn corner_inset(radius: f32, depth: f32) -> f32 {
+    if depth >= radius { return 0.0 }
+    let dy = radius - depth
+    radius - std.f32.sqrt(radius * radius - dy * dy)
+}
+
+priv fn covered_color(color: u32, coverage: f32) -> u32 {
+    let alpha = ((color & 255).to_f32() * coverage).round().to_u32()
+    (color & 0xffffff00) | alpha
+}
+
+// Only the two boundary pixels need fractional coverage. All writes go
+// through fill_rect so opacity, damage clipping and the pixel budget apply.
+priv fn Canvas.span(mut c: Canvas, row: u64, left: f32, right: f32, color: u32) fails { RenderError } {
+    if left >= right || left >= c.width.to_f32() || (color & 255) == 0 { return }
+    let first = left.ceil().to_u64()
+    let end = right.to_u64()
+    if first > end {
+        return fill_rect(mut c, end, row, 1, 1, covered_color(color, right - left))?
+    }
+    if left < first.to_f32() {
+        fill_rect(mut c, first - 1, row, 1, 1, covered_color(color, first.to_f32() - left))?
+    }
+    fill_rect(mut c, first, row, end - first, 1, color)?
+    if right > end.to_f32() {
+        fill_rect(mut c, end, row, 1, 1, covered_color(color, right - end.to_f32()))?
+    }
+}
+
+pub fn Canvas.rounded_rect(mut c: Canvas, x: u64, y: u64, width: u64, height: u64,
+                           radius: u16, color: u32, border: u32, top: u64 = 0, scroll: u64 = 0)
+        fails { RenderError } {
+    if scroll > 0xffffffff || top >= c.height { fail .InvalidSize }
+    if x >= c.width || y >= scroll + c.height || width == 0 || height == 0 || ((color | border) & 255) == 0 {
+        return
+    }
+    // Keep enough of each offscreen edge to preserve the original curvature.
+    let extra = 2 * radius.to_u64() + 2
+    let left = c.pixel(x)
+    let right = c.pixel(x + std.num.min(width, c.width + extra))
+    let start = top.to_i64() + y.to_i64() - scroll.to_i64()
+    let stop = start + std.num.min(height, scroll + c.height + extra).to_i64()
+    let origin = (start.to_f64() * c.density.to_f64()).round().to_i64()
+    let bottom = (stop.to_f64() * c.density.to_f64()).round().to_i64()
+    let first = std.num.max(origin, std.num.max(c.pixel(top), c.clip_top).to_i64())
+    let end = std.num.min(bottom, c.clip_bottom.to_i64())
+    if left >= c.width || first >= end { return }
+    let limit = std.num.min(right - left, (bottom - origin).to_u64()).to_f32() * 0.5
+    let r = std.num.min(radius.to_f32() * c.density, limit)
+    let stroke = c.pixel(1).to_f32()
+    for row in first..end {
+        let depth = std.num.min(row - origin, bottom - 1 - row).to_f32() + 0.5
+        let cut = corner_inset(r, depth)
+        let a = left.to_f32() + cut
+        let b = right.to_f32() - cut
+        if (border & 255) == 255 {
+            c.span(row.to_u64(), a.ceil(), b.floor(), color)?
+        } else {
+            c.span(row.to_u64(), a, b, color)?
+        }
+        if (border & 255) == 0 { continue }
+        if depth < stroke || limit <= stroke {
+            c.span(row.to_u64(), a, b, border)?
+        } else {
+            let inner = stroke + corner_inset(std.num.max(0.0f32, r - stroke), depth - stroke)
+            c.span(row.to_u64(), a, left.to_f32() + inner, border)?
+            c.span(row.to_u64(), right.to_f32() - inner, b, border)?
+        }
+    }
+}
+
+// The canvas starts opaque. Source-over changes only its RGB channels.
+priv fn blend_pixel(mut canvas: Canvas, offset: u64, rgb: [u32; 3], alpha: u32) {
+    for channel in 0..3 {
+        let old = canvas.pixels[offset + channel].to_u32()
+        let value = old * (255 - alpha) + rgb[channel] * alpha
+        canvas.pixels[offset + channel] = ((value + 127) / 255).to_u8()
+    }
+}
+
 priv fn blend(mut canvas: Canvas, mask: Mask, left: i64, top: i64, clip_top: u64,
               start: u64, end: u64, color: u32)
         fails { RenderError } {
@@ -74,7 +156,8 @@ priv fn blend(mut canvas: Canvas, mask: Mask, left: i64, top: i64, clip_top: u64
     let start_y = std.num.max(0i64, std.num.max(canvas.clip_top, clip_top).to_i64() - y)
     let end_x = std.num.min(mask.width.to_i64(), std.num.min(canvas.width, end).to_i64() - x)
     let end_y = std.num.min(mask.height.to_i64(), canvas.clip_bottom.to_i64() - y)
-    if start_x >= end_x || start_y >= end_y || (color & 255) == 0 { return }
+    let opacity = color & 255
+    if start_x >= end_x || start_y >= end_y || opacity == 0 { return }
     let area = ((end_x - start_x) * (end_y - start_y)).to_u64()
     if area > canvas.remaining_pixels { fail .Limit }
     canvas.remaining_pixels = canvas.remaining_pixels - area
@@ -83,15 +166,12 @@ priv fn blend(mut canvas: Canvas, mask: Mask, left: i64, top: i64, clip_top: u64
         let offset = ((row + y).to_u64() * canvas.width + (x + start_x).to_u64()) * 4
         let src = row.to_u64() * mask.width
         for col in start_x..end_x {
-            let alpha = mask.alpha[src + col.to_u64()].to_u32()
+            let coverage = mask.alpha[src + col.to_u64()].to_u32()
+            let alpha = if opacity == 255 { coverage } else { (coverage * opacity + 127) / 255 }
             if alpha == 255 {
                 canvas.pixels.put_u32_be(offset, color)
             } else if alpha > 0 {
-                for channel in 0..3 {
-                    let old = canvas.pixels[offset + channel].to_u32()
-                    let value = old * (255 - alpha) + rgb[channel] * alpha
-                    canvas.pixels[offset + channel] = ((value + 127) / 255).to_u8()
-                }
+                blend_pixel(mut canvas, offset, rgb, alpha)
             }
             offset = offset + 4
         }
@@ -157,22 +237,34 @@ pub fn Canvas.page(mut canvas: Canvas, items: [Draw], mut fonts: Fonts, top: u64
             .Image { x, y, width, height, index, .. } => {
                 if index < media.len() { canvas.picture(media[index], x, y, width, height, top, scroll)? }
             },
-            .Rect { x, y, width, height, color } => {
+            .Rect { x, y, width, height, color, radius, border } => {
+                if radius != 0 || (border & 255) != 0 {
+                    canvas.rounded_rect(x, y, width, height, radius, color, border, top, scroll)?
+                    continue
+                }
                 let cut = scroll - std.num.min(scroll, y)
                 if cut < height && y < scroll + canvas.height {
                     canvas.rect(x, top + (y + cut - scroll), width, height - cut, color)?
                 }
             },
-            .Glyph { x, y, code, scale, color } => {
+            .Glyph { x, y, code, scale, color, underline, background } => {
                 if scale == 0 || scale > 4 {
                     fail .InvalidSize
                 }
+                if background != 0 { canvas.rect(x, y, 6 * scale, 8 * scale, background)? }
                 draw_glyph(mut canvas, x, y, code, scale, color)?
+                if underline && y < canvas.height {
+                    canvas.rect(x, y + 7 * scale, 6 * scale, scale, color)?
+                }
             },
             .Letter(letter) => {
                 let x = letter.x
                 let y = top.to_i64() + letter.y.to_i64() - scroll.to_i64()
                 let bottom = y + letter.height.to_i64()
+                if letter.background != 0 && bottom > top.to_i64() {
+                    let start = std.num.max(top.to_i64(), y)
+                    canvas.rect(x, start.to_u64(), letter.width.to_u64(), (bottom - start).to_u64(), letter.background)?
+                }
                 // A field owns its selection. Page-wide copy skips editable values.
                 let begin = letter.position()
                 let end = begin + letter.bytes.to_u64()
@@ -192,7 +284,7 @@ pub fn Canvas.page(mut canvas: Canvas, items: [Draw], mut fonts: Fonts, top: u64
                     canvas.rect(from, start.to_u64(), until - from, (bottom - start).to_u64(), 0x3459caff)?
                 }
                 let color = if selected { 0xffffffff } else { letter.color }
-                if letter.link != 0 && bottom >= top.to_i64() + 2 {
+                if letter.underline && bottom >= top.to_i64() + 2 {
                     canvas.rect(x, (bottom - 2).to_u64(), letter.width.to_u64(), 1, color)?
                 }
                 if letter.code != 32 && letter.code != 160 {
@@ -227,7 +319,8 @@ pub fn paint(items: [Draw], viewport_width: u64, viewport_height: u64) -> Vec<u8
 }
 
 priv fn fill_rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, color: u32) fails { RenderError } {
-    if width == 0 || height == 0 || x >= canvas.width || y >= canvas.clip_bottom || (color & 255) == 0 {
+    let alpha = color & 255
+    if width == 0 || height == 0 || x >= canvas.width || y >= canvas.clip_bottom || alpha == 0 {
         return
     }
     // Clip before adding, even for an oversized rectangle.
@@ -242,6 +335,16 @@ priv fn fill_rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, c
         fail .Limit
     }
     canvas.remaining_pixels = canvas.remaining_pixels - area
+    if alpha < 255 {
+        let rgb = [color >> 24, (color >> 16) & 255, (color >> 8) & 255]
+        for row in top..bottom {
+            let offset = (row * canvas.width + x) * 4
+            for col in 0..columns {
+                blend_pixel(mut canvas, offset + col * 4, rgb, alpha)
+            }
+        }
+        return
+    }
     // A solid rectangle has identical scanlines. Reuse the first one in-place.
     let start = (top * canvas.width + x) * 4
     for col in 0..columns {
@@ -258,8 +361,8 @@ priv fn draw_glyph(mut canvas: Canvas, x: u64, y: u64, code: u32, scale: u64, co
     }
     let rows = glyph_rows(code)
     // Fully visible unit-scale glyphs need no per-pixel clip tests.
-    let direct = canvas.density == 1.0 && scale == 1 && x + 5 <= canvas.width && y + 7 <= canvas.height
-        && canvas.remaining_pixels >= 35
+    let direct = canvas.density == 1.0 && scale == 1 && x + 5 <= canvas.width && y >= canvas.clip_top
+        && y + 7 <= canvas.clip_bottom && (color & 255) == 255 && canvas.remaining_pixels >= 35
     for row in 0..7 {
         for col in 0..5 {
             if (rows[row] & (16u8 >> col.to_u8())) == 0 {

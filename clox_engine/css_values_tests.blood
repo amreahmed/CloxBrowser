@@ -1,0 +1,67 @@
+namespace clox_engine
+
+test "CSS values parse RGB, alpha and percentages, including space syntax" {
+    let doc = parse(r#"<style>
+        p {color: rgb(10, 20, 30); background: rgba(51, 102, 153, .5)}
+        section {color: #f08a; background: #10111213}
+        a {color: rgb(100% 50% 0% / 25%); background: rgb(-20 300 128)}
+        div {color: Navy; background: Teal}
+    </style><p></p><section></section><a></a><div></div>"#)?
+    let styles = compute_styles(doc)?
+    assert styles[1].color == 0x0a141eff && styles[1].background == 0x33669980
+    assert styles[2].color == 0xff0088aa && styles[2].background == 0x10111213
+    assert styles[3].color == 0xff800040 && styles[3].background == 0x00ff80ff
+    assert styles[4].color == 0x000080ff && styles[4].background == 0x008080ff
+}
+
+test "CSS values resolve relative units against the parent, root and final font" {
+    let doc = parse(r#"<style>
+        html {font-size:20px}
+        body {font-size:80%}
+        h1 {font-size:1.5em; margin:0.5em 1rem}
+        #title {font-size:125%}
+        p {font-size:.75rem; line-height:150%; margin-top:3px}
+    </style><html><body><h1 id="title">Heading</h1><p>Text</p></body></html>"#)?
+    let styles = compute_page_styles(doc)?
+    assert styles[1].face.size == 20 && styles[2].face.size == 16
+    assert styles[3].face.size == 20 && styles[3].margin == 20
+    assert styles[3].margin_top == 10 && styles[3].margin_bottom == 10
+    assert styles[5].face.size == 15 && styles[5].leading == .Hundredths(150)
+    assert styles[5].margin_top == 3 && styles[5].margin_bottom == 15
+}
+
+test "CSS values preserve family ranges and reset weight and leading in font shorthand" {
+    let doc = parse(r#"<style>
+        div {font:700 22px/32px 'Google Sans', Roboto, Arial, sans-serif}
+        p {font: 13px / 1.25 Arial}
+    </style><div><p>First</p><p style="font: 15px 'Times New Roman', serif">Second</p></div>"#)?
+    let styles = compute_page_styles(doc)?
+    assert styles[1].face.size == 22 && styles[1].face.bold && styles[1].face.family == .Sans
+    assert styles[1].families(doc) == "'Google Sans', Roboto, Arial, sans-serif"
+    assert styles[1].leading == .Pixels(32)
+    assert styles[2].leading == .Hundredths(125) && !styles[2].face.bold && styles[2].face.size == 13
+    assert styles[4].families(doc) == "'Times New Roman', serif"
+    assert styles[4].face.family == .Serif && styles[4].face.size == 15 && styles[4].leading == .Normal
+}
+
+test "CSS values cascade shorthand edges and percentage width independently of max-width" {
+    let doc = parse(r#"<style>
+        p {width:55%; max-width:600px; margin:1px 2px 3px 4px; padding:0 18px}
+        .wide {margin-top:5px; width:50px; max-width:none}
+    </style><p></p><p class="wide"></p><p style="width:auto; margin:1em auto 0; height:1.3em"></p>"#)?
+    let styles = compute_page_styles(doc)?
+    assert styles[1].width_percent == .Some(5500) && styles[1].max_width == .Some(600)
+    assert styles[1].width == 0 && styles[1].margin == 3 && styles[1].padding == 9
+    assert styles[2].width_percent is .None && styles[2].width == 50 && styles[2].max_width is .None
+    assert styles[2].margin_top == 5 && styles[2].margin_bottom == 3
+    assert styles[3].width_percent is .None && styles[3].height == 21
+    assert styles[3].margin_top == 16 && styles[3].margin_bottom == 0 && styles[3].margin == 0
+}
+
+test "CSS values reject malformed declarations and bound dimensions" {
+    for rule in ["color:rgb(1,2)", "color:rgba(1 2 3 4)", "color:#12345", "color:rgb(1,2%,3)",
+            "color:rgb(nan 0 0)", "margin:1px 2px 3px 4px 5px", "padding:auto", "font:12px",
+            "font-size:-2em", "width:101%", "width:0%", "max-width:16385px"] {
+        assert (try parse_sheet("p{$rule}")) is .Err(_)
+    }
+}

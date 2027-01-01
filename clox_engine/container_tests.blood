@@ -49,6 +49,54 @@ test "wrapping and reversed flex items respect main and cross alignment without 
     assert page.items[2] == Draw.Glyph { x: 40, y: 23, code: 'C', scale: 1, color: 255 }
 }
 
+test "nested flex menus keep room for descendant padding, margins and row gaps" {
+    let doc = parse(r#"<main style="display:flex"><div style="display:flex;gap:4px">
+        <div><a href="a" style="padding:3px;margin:1px">ABC</a></div>
+        <div style="display:none">Hidden</div>
+        <div><a href="b">XY</a></div></div><div>End</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 100, 100)?
+    assert page.content_height == 16
+    assert page.items[0] is .Glyph { x: 4, code: 'A', .. }
+    assert page.items[3] is .Glyph { x: 30, code: 'X', .. }
+    assert page.items[5] is .Glyph { x: 42, code: 'E', .. }
+}
+
+test "flex and grid gaps resolve em and rem against final font sizes" {
+    let doc = parse(r#"<html style="font-size:20px">
+        <main style="display:flex;gap:.5rem"><div>A</div><div>B</div></main>
+        <div style="display:grid;gap:1em .5rem;font-size:12px;grid-template-columns:30px 30px">
+            <div>C</div><div>D</div><div>E</div>
+        </div></html>"#)?
+    let styles = compute_styles(doc)?
+    let .Some(menu) = styles[2].container else { assert false; return }
+    assert menu.column_gap == 10 && menu.row_gap == 10
+    let .Some(grid) = styles[7].container else { assert false; return }
+    assert grid.column_gap == 10 && grid.row_gap == 12
+}
+
+test "flex percentages use the full container once and include border-box padding" {
+    let doc = parse(r#"<style>div { width:50%; padding:3px; box-sizing:border-box; background:blue }</style>
+        <main style="display:flex"><div>A</div><div>B</div></main>
+        <main style="display:flex;flex-direction:column;align-items:center"><div>C</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 120, 60)?
+    assert page.items[0] is .Rect { x: 0, width: 60, .. }
+    assert page.items[2] is .Rect { x: 60, width: 60, .. }
+    assert page.items[4] is .Rect { x: 30, width: 60, .. }
+}
+
+test "wrapping flex lines reserve room for a growing sibling of a full-width item" {
+    for source in [
+        "<div style='flex:1 1 0'>ABC</div><aside style='width:100%'>D</aside>",
+        "<aside style='width:100%'>A</aside><div style='flex:1'>BCD</div>",
+    ] {
+        let doc = parse("<main style='display:flex;flex-wrap:wrap'>$source</main>")?
+        let page = layout(doc, compute_styles(doc)?, 120, 60)?
+        assert page.content_height == 16
+        assert page.items[0] is .Glyph { x: 0, y: 0, code: 'A', .. }
+        assert page.items[3] is .Glyph { y: 8, code: 'D', .. }
+    }
+}
+
 test "grid with nested flex and controls survives scroll clipping and hides excluded subtrees" {
     let doc = parse_local(r#"<style>
         main { display:grid; grid-template-columns:repeat(2, 1fr); gap:5px }
@@ -109,6 +157,19 @@ test "invalid grid tracks and spacing values stay bounded" {
     assert (try parse_sheet("p {gap:5px 17000px}")) is .Err(.Limit)
     let style = Style { container: .Some(Container { display: .Grid, tracks: [.Fraction(0)] }) }
     assert !style.valid_flow()
+}
+
+test "layout IPC limits percentage widths, maximum widths and table spacing" {
+    let style = Style { width_percent: .Some(10000), max_width: .Some(16384), border_spacing: .Some(16384) }
+    assert style.valid_flow()
+    for invalid in [
+        Style { width_percent: .Some(0) }, Style { width_percent: .Some(10001) },
+        Style { width_percent: .Some(5000), width: 10 },
+        Style { max_width: .Some(0) }, Style { max_width: .Some(16385) },
+        Style { border_spacing: .Some(16385) },
+    ] {
+        assert !invalid.valid_flow()
+    }
 }
 
 test "layout IPC retains container tracks" {

@@ -23,38 +23,80 @@ priv struct Cell {
     inset: u64 = 0,
 }
 
-fn Style.hidden(style: Style) -> bool {
+pub fn Style.hidden(style: Style) -> bool {
     style.container is .Some(box) && box.display == .Hidden
 }
 
-priv fn intrinsic_width(doc: Document, styles: [Style], fonts: Fonts, index: u64, end: u64) -> u64 {
+priv fn intrinsic_leaf(doc: Document, styles: [Style], fonts: Fonts, index: u64) -> Option<u64> {
     let style = styles[index]
-    if style.width != 0 { return style.width }
+    if style.width != 0 { return .Some(style.content_width(style.width)) }
+    if doc.nodes[index].tag == "#text" { return .Some(button_width(doc.nodes[index].text, fonts, style)) }
     if doc.nodes[index].media_element() && doc.media_for(index) is .Some(slot) {
         let item = doc.media[slot]
         if item.height != 0 {
-            return if style.height == 0 { item.width } else { style.height * item.width / item.height }
+            return .Some(if style.height == 0 { item.width } else { style.height * item.width / item.height })
         }
     }
     if doc.nodes[index].is_value() {
         let kind = doc.control_kind(index)
-        if kind == .Checkbox || kind == .Radio { return text_height(fonts, style) }
-        return 240
+        if kind == .Checkbox || kind == .Radio { return .Some(text_height(fonts, style)) }
+        return .Some(240)
+    }
+    .None
+}
+
+// Walk once in preorder. A nested row needs the widths of all its items,
+// including their insets, whereas stacked blocks share the widest line.
+priv fn measure_item(doc: Document, styles: [Style], fonts: Fonts, mut at: u64, depth: u64) -> u64 {
+    let index = at
+    if depth > 128 {
+        at = after_subtree(doc, index)
+        return 0
+    }
+    if intrinsic_leaf(doc, styles, fonts, index) is .Some(size) {
+        at = after_subtree(doc, index)
+        return size
+    }
+    let row = false
+    let gap = 0u64
+    if styles[index].container is .Some(box) {
+        row = box.display == .Flex && box.axis != .Column
+        gap = box.column_gap.to_u64()
     }
     let width = 0u64
-    let at = index
-    while at < end {
+    let line = 0u64
+    at += 1
+    while at < doc.nodes.len() && doc.nodes[at].parent == index {
         if styles[at].hidden() {
             at = after_subtree(doc, at)
             continue
         }
-        if doc.nodes[at].tag == "#text" {
-            width = std.num.max(width, button_width(doc.nodes[at].text, fonts, styles[at]))
+        let child = at
+        let style = styles[child]
+        let size = measure_item(doc, styles, fonts, mut at, depth + 1)
+        size += 2 * (style.padding + style.margin)
+        if row {
+            if line != 0 { line += gap }
+            line += size
+        } else if doc.nodes[child].tag == "#text" || inline_element(doc, styles, child) {
+            line += size
+        } else {
+            width = std.num.max(width, std.num.max(size, line))
+            line = 0
         }
-        at += 1
     }
-    if doc.nodes[index].tag == "button" { return std.num.max(12u64, width) }
+    width = std.num.max(width, line)
+    if doc.nodes[index].tag == "button" { width = std.num.max(12u64, width) }
+    if styles[index].max_width is .Some(maximum) {
+        let inset = if styles[index].border_box { 2 * styles[index].padding } else { 0u64 }
+        width = std.num.min(width, std.u64.saturating_sub(maximum.to_u64(), inset))
+    }
     width
+}
+
+fn intrinsic_width(doc: Document, styles: [Style], fonts: Fonts, index: u64) -> u64 {
+    let at = index
+    measure_item(doc, styles, fonts, mut at, 0)
 }
 
 priv fn justify_offset(justify: Justify, spare: u64, current: u64, count: u64) -> u64 {
@@ -167,7 +209,10 @@ priv fn Flow.row(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, p
     let align = if column { Align.Start } else { box.align }
     if !column { place_row(mut cells, box, styles, tracks, width, style.rtl) }
     let height = if single { style.height } else { 0u64 }
-    let assigned = Allocation { fit_width: box.display == .Flex && !column }
+    // A column has one item per row. Its percentage was already resolved
+    // against the container before we positioned the item.
+    let fit_width = box.display == .Flex && (!column || styles[cells[0].node].width_percent is .Some(_))
+    let assigned = Allocation { fit_width }
     if !flow.measuring && align != .Start && cells.len() > 1 {
         let probe = Flow { width: flow.width, height: 0, scroll: 0, measuring: true }
         for i in 0..cells.len() {
@@ -213,8 +258,8 @@ fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, 
         let cell = Cell { node: index, inset: 2 * (child.padding + child.margin) }
         if !grid {
             let basis = if !column && child.basis is .Some(n) { n.to_u64() }
-                else if column && child.width == 0 && box.align == .Stretch { std.u64.saturating_sub(width, cell.inset) }
-                else { intrinsic_width(doc, styles, fonts, index, at) }
+                else if child.width_percent is .Some(_) || (column && box.align == .Stretch) { child.content_width(width) }
+                else { intrinsic_width(doc, styles, fonts, index) }
             cell.width = basis + cell.inset
             if column {
                 cell.width = std.num.min(width, cell.width)
@@ -226,7 +271,13 @@ fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, 
                 }
             }
         }
-        let full = if grid { row.len() == tracks.len() } else { column || (box.wrap && used + gap + cell.width > width) }
+        // A growing item with zero basis still needs room for its contents.
+        // Count it while collecting lines so a full-width sibling wraps
+        // instead of leaving the growing item a zero-width box.
+        let occupied = if box.wrap && child.basis == .Some(0) && child.grow > 0 {
+            std.num.min(width, intrinsic_width(doc, styles, fonts, index) + cell.inset)
+        } else { cell.width }
+        let full = if grid { row.len() == tracks.len() } else { column || (box.wrap && used + gap + occupied > width) }
         if !row.is_empty() && full {
             y += flow.row(doc, styles, fonts, parent, mut row, left, y, width, depth, link, tracks, false)?
             y += box.row_gap.to_u64()
@@ -236,7 +287,7 @@ fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, 
         }
         if grid { cell.width = tracks[row.len()] }
         if !row.is_empty() { used += gap }
-        used += cell.width
+        used += occupied
         row.push(cell)
     }
     if !row.is_empty() {

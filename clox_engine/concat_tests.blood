@@ -1,0 +1,29 @@
+namespace clox_engine
+
+test "array concat flattens one level and retains shared references" {
+    let doc = parse_local(r#"<script>
+        const box = {value: 2};
+        const first = [1, box];
+        const inner = [3];
+        const result = first.concat([inner], 'last');
+        box.value = 8;
+        result[0] = 7;
+        if (result[2] === inner && result.length === 4) {
+            document.title = first[0] + '/' + result[1].value + '/' + result[3];
+        }
+    </script>"#)?
+    assert doc.title == "1/8/last"
+}
+
+test "array concat preserves sparse slots separately from explicit undefined" {
+    let doc = parse_local(r#"<script>
+        const source = Array(3);
+        source[1] = undefined;
+        const combine = source.concat;
+        const result = combine.call(source, 7, Array(2));
+        if (!(0 in result) && 1 in result && !(2 in result) && !(5 in result)) {
+            document.title = result.length + '/' + result.join('.');
+        }
+    </script>"#)?
+    assert doc.title == "6/...7.."
+}

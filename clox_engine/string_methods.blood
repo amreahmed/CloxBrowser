@@ -60,10 +60,7 @@ fn string_property(input: str, key: str) -> ScriptValue fails { RenderError } {
     string_character(input, index, false)?
 }
 
-fn Script.string_static(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
-    if s.name()? != "fromCharCode" || !s.take('(')? { fail .UnsupportedScript }
-    let args = s.arguments(doc)?
-    if s.skipping() { return .Undefined }
+fn Script.from_char_code(mut s: Script, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
     let text = ""
     let high = 0u32
     for value in move args {

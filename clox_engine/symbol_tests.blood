@@ -1,0 +1,93 @@
+namespace clox_engine
+
+test "symbol well-known keys support prototype methods and iterator feature checks" {
+    let doc = parse_local(r#"<script>
+        function Resource() { this.open = true; }
+        Resource.prototype.dispose = function () { this.open = false; };
+        Resource.prototype[Symbol.dispose] = function () { this.dispose(); };
+        const value = new Resource();
+        const iterator = typeof Symbol !== 'undefined' && Symbol.iterator && value[Symbol.iterator];
+        if (!iterator && Symbol.dispose in value && window.Symbol === Symbol) {
+            value[Symbol.dispose]();
+            document.title = typeof Symbol.dispose + '/' + value.open + '/' + String(Symbol.iterator);
+        }
+    </script>"#)?
+    assert doc.title == "symbol/false/Symbol(Symbol.iterator)"
+}
+
+test "symbol registry and local identities remain distinct across callbacks" {
+    let doc = parse_local(r#"<script>
+        const Make = Symbol;
+        const first = Make('x');
+        const shared = Symbol.for('x');
+        const lookup = Symbol.keyFor;
+        setTimeout(() => {
+            const next = Symbol('x');
+            if (shared === Symbol.for('x') && first !== next && first !== shared && lookup(first) === undefined) {
+                document.title = lookup(shared) + '/' + next.description + '/' + first.toString();
+            }
+        }, 1);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "x/x/Symbol(x)"
+}
+
+test "symbol boxes retain identity and distinguish empty from missing descriptions" {
+    let doc = parse_local(r#"<script>
+        const key = Symbol('');
+        const box = Object(key);
+        const valueOf = Symbol.prototype.valueOf;
+        if (box instanceof Symbol && Object.getPrototypeOf(box) === Symbol.prototype &&
+            valueOf.call(box) === key && box.description === '' && Symbol().description === undefined) {
+            document.title = box.toString() + '/' + Object.prototype.toString.call(key);
+        }
+    </script>"#)?
+    assert doc.title == "Symbol()/[object Symbol]"
+}
+
+test "symbol computed keys are distinct from strings and omitted from ordinary enumeration" {
+    let doc = parse_local(r#"<script>
+        const key = Symbol.for('item');
+        const text = '\x00sritem';
+        const box = {[key]: 1, '\x00sritem': 2, 'Symbol(item)': 3};
+        const names = [];
+        for (const name in box) names.push(name);
+        if (Object.hasOwn(box, key) && names.length === 2 && Object.keys(box)[0] === text) {
+            document.title = box[key] + '/' + box[text] + '/' + box[String(key)];
+            delete box[key];
+            document.title += '/' + (key in box);
+        }
+    </script>"#)?
+    assert doc.title == "1/2/3/false"
+}
+
+test "symbol constructor, registry and implicit numeric or string coercion errors are catchable" {
+    let doc = parse_local(r#"<script>
+        let count = 0;
+        try { new Symbol(); } catch (e) { if (e instanceof TypeError) count++; }
+        try { Symbol.keyFor(0); } catch (e) { if (e instanceof TypeError) count++; }
+        try { 1 + Symbol(); } catch (e) { if (e instanceof TypeError) count++; }
+        try { '' + Symbol(); } catch (e) { if (e instanceof TypeError) count++; }
+        try { +Symbol(); } catch (e) { if (e instanceof TypeError) count++; }
+        try { Number(Symbol()); } catch (e) { if (e instanceof TypeError) count++; }
+        try { new String(Symbol()); } catch (e) { if (e instanceof TypeError) count++; }
+        const box = {key: Symbol()};
+        try { box.key++; } catch (e) { if (e instanceof TypeError) count++; }
+        document.title = count + '/' + typeof box.key;
+    </script>"#)?
+    assert doc.title == "8/symbol"
+}
+
+test "symbol worker messages omit symbol keys and reject symbol values" {
+    let doc = parse_local(r#"<script>
+        const w = new Worker("data:text/javascript,onmessage=e=>postMessage(e.data)");
+        const key = Symbol.for('private');
+        const box = {value: 7};
+        box[key] = function () {};
+        w.onmessage = e => { document.title += '/' + e.data.value + '/' + (key in e.data); };
+        try { w.postMessage(key); } catch (error) { document.title = error.name; }
+        w.postMessage(box);
+    </script>"#)?
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "DataCloneError/7/false"
+}

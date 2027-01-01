@@ -9,6 +9,7 @@ pub struct Page {
     placeholder: bool = false,
     post_result: bool = false,
     active_web: bool = false,
+    static_web: bool = false,
     renderer: u64 = 0,
     events: Vec<clox_engine.DomEvent> = [],
     deadline: Option<u64> = .None,

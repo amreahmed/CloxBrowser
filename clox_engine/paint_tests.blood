@@ -15,6 +15,102 @@ test "paint clips rectangles before arithmetic and keeps RGBA byte order" {
     assert pixels == expected
 }
 
+test "paint composites translucent CSS text and background on an opaque page" {
+    let doc = parse("<p style='background:rgba(255,0,0,0.5); color:rgb(0 0 255 / 50%)'>A</p>")?
+    let page = layout(doc, compute_styles(doc)?, 6, 8)?
+    let pixels = paint(page.items, 6, 8)?
+    assert std.bytes.load_u32_be(pixels, 0) == 0xff7f7fff
+    assert std.bytes.load_u32_be(pixels, 4) == 0x7f3fbfff
+}
+
+test "paint web underlines follow CSS through nested text independently of link targets" {
+    let source = r#"<style>
+        body {margin:0}
+        div {text-align:center}
+        #quiet {text-decoration:none}
+        .line {text-decoration-line:underline}
+    </style><div><a id="quiet" href="/a">A</a><a href="/b">B</a><span class="line">C D</span></div>"#
+    let doc = finish_web(prepare_web(source)?, [], WebStorage {})?
+    let page = layout(doc, web_styles(doc)?, 42, 12)?
+    assert page.links.len() == 2 && page.items.len() == 5
+    let pixels = paint(page.items, 42, 12)?
+    for x in 0..42 {
+        let color = std.bytes.load_u32_be(pixels, (7 * 42 + x) * 4)
+        if x < 12 || x >= 36 { assert color == 0xffffffff }
+        else if x < 18 { assert color == 0x0000eeff }
+        else { assert color == 0x000000ff }
+    }
+}
+
+test "paint letter decoration keeps an unadorned link clickable and decorates unlinked text" {
+    let link = Letter { x: 0, y: 0, width: 2, height: 8, face: Typeface {}, code: 32,
+                        color: 0x000000ff, node: 2, offset: 0, link: 1 }
+    let text = Letter { x: 2, link: 0, underline: true, ..link }
+    let pixels = paint([Draw.Letter(link), Draw.Letter(text)], 4, 8)?
+    assert std.bytes.load_u32_be(pixels, 6 * 16) == 0xffffffff
+    assert std.bytes.load_u32_be(pixels, 6 * 16 + 8) == 0x000000ff
+}
+
+test "paint translucent rectangles blend each clipped row with the existing backdrop" {
+    let canvas = Canvas.new(1, 3)?
+    canvas.rect(0, 1, 1, 1, 0x000000ff)?
+    canvas.clip_top = 1
+    canvas.remaining_pixels = 2
+    canvas.rect(0, 0, 1, 3, 0xff000080)?
+    assert canvas.remaining_pixels == 0
+    assert std.bytes.load_u32_be(canvas.pixels, 0) == 0xffffffff
+    assert std.bytes.load_u32_be(canvas.pixels, 4) == 0x800000ff
+    assert std.bytes.load_u32_be(canvas.pixels, 8) == 0xff7f7fff
+}
+
+test "paint combines glyph mask coverage with foreground opacity" {
+    let canvas = Canvas.new(4, 1)?
+    let mask = Mask { width: 4, height: 1, alpha: [0, 64, 128, 255] }
+    blend(mut canvas, mask, 0, 0, 0, 0, 4, 0x00000080)?
+    assert std.bytes.load_u32_be(canvas.pixels, 0) == 0xffffffff
+    assert std.bytes.load_u32_be(canvas.pixels, 4) == 0xdfdfdfff
+    assert std.bytes.load_u32_be(canvas.pixels, 8) == 0xbfbfbfff
+    assert std.bytes.load_u32_be(canvas.pixels, 12) == 0x7f7f7fff
+}
+
+test "paint rounded web controls clamp large radii and use the declared border color" {
+    let source = prepare_web(r#"<style>
+        input, button { width:88px; height:32px; background:#eee; border-radius:999px; border-color:#8a8886 }
+    </style><input><button>Go</button>"#)?
+    let doc = finish_web(move source, [], WebStorage {})?
+    let styles = std.json.decode<Vec<Style>>(std.json.encode(web_styles(doc)?))?
+    let page = layout(doc, styles, 240, 160)?
+    assert page.controls.len() == 2
+    let pixels = paint(page.items, 240, 160)?
+    for box in page.controls {
+        let corner = box.y * 240 + box.x
+        let center = corner + box.width / 2
+        assert std.bytes.load_u32_be(pixels, corner * 4) == 0xffffffff
+        assert std.bytes.load_u32_be(pixels, center * 4) == 0x8a8886ff
+        assert std.bytes.load_u32_be(pixels, (center + 240) * 4) == 0xeeeeeeff
+    }
+    assert (try parse_sheet("div {border-radius:16385px}")) is .Err(.Limit)
+    let invalid = Style { border_radius: .Some(16385) }
+    assert !invalid.valid_flow()
+}
+
+test "paint rounded backgrounds preserve curvature through scaled scrolling and partial repaint" {
+    let doc = parse("<div style='width:18px;height:12px;background:#f008;border-radius:6px'></div>")?
+    let page = layout(doc, compute_styles(doc)?, 18, 12)?
+    let fonts = Fonts.new()
+    let full = Canvas.scaled(18, 12, 1.5)?
+    full.page(page.items, mut fonts, 0, 0, Selection {})?
+    assert std.bytes.load_u32_be(full.pixels, 0) == 0xffffffff
+    assert std.bytes.load_u32_be(full.pixels, 13 * 4) == 0xff7777ff
+    let scrolled = Canvas.scaled(18, 10, 1.5)?
+    scrolled.page(page.items, mut fonts, 2, 4, Selection {})?
+    scrolled.repaint(6, 10)?
+    scrolled.page(page.items, mut fonts, 2, 4, Selection {})?
+    let stride = scrolled.width * 4
+    assert scrolled.pixels[3 * stride..] == full.pixels[6 * stride..]
+    assert std.bytes.load_u32_be(scrolled.pixels, 2 * stride + 13 * 4) == 0xffffffff
+}
+
 test "paint scales an A over its background and clips a resized frame" {
     let items = [
         Draw.Rect { x: 0, y: 0, width: 13, height: 17, color: 0xEFFAFFFF },

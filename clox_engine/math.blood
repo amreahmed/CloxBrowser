@@ -1,0 +1,53 @@
+namespace clox_engine
+
+fn math_property(key: str) -> ScriptValue {
+    match key {
+        "PI" => .Decimal(std.f64.PI),
+        "E" => .Decimal(std.f64.E),
+        "random" | "abs" | "ceil" | "floor" | "trunc" | "round" | "max" | "min" |
+        "sqrt" | "pow" => .MathFn(key.clone()),
+        _ => .Undefined,
+    }
+}
+
+fn Script.math_call(mut s: Script, method: str, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    if method == "random" { return numeric_result(s.random.unit()) }
+    let numbers: Vec<f64> = []
+    let variadic = method == "max" || method == "min"
+    for argument in move args {
+        let value = s.primitive(move argument)
+        if value is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+        numbers.push(value.numeric()?)
+        if !variadic && (method != "pow" || numbers.len() == 2) { break }
+    }
+    if variadic {
+        let maximum = method == "max"
+        let best = if maximum { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        for number in numbers {
+            if number.is_nan() { return .NaN }
+            best = if maximum { best.max(number) } else { best.min(number) }
+        }
+        return numeric_result(best)
+    }
+    if numbers.is_empty() { return .NaN }
+    let x = numbers[0]
+    numeric_result(match method {
+        "abs" => x.abs(),
+        "ceil" => x.ceil(),
+        "floor" => x.floor(),
+        "trunc" => x.trunc(),
+        "round" => {
+            // At a tie JavaScript chooses the value nearer +infinity.
+            let low = x.floor()
+            if x - low >= 0.5 { low + 1.0 } else { low }
+        },
+        "sqrt" => x.sqrt(),
+        "pow" => {
+            if numbers.len() < 2 { return .NaN }
+            let exponent = numbers[1]
+            if exponent.is_nan() || (exponent.is_infinite() && x.abs() == 1.0) { return .NaN }
+            x.pow(exponent)
+        },
+        _ => fail .UnsupportedScript,
+    })
+}

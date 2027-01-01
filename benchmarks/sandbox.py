@@ -67,16 +67,27 @@ def renderer(binary):
                 raise
 
 
-def render_with_fallback(binary, body, script):
+def render_with_fallback(binary, body, script, *, timers=0,
+                         fallback="<noscript><a href='/help'>Help</a></noscript>"):
     policy = {"scripts": False, "inline_scripts": False, "script_nonce": "Test1234",
               "eval_strings": False, "data_workers": False}
-    fallback = "<noscript><a href='/help'>Help</a></noscript>"
     with renderer(binary) as (channel, worker):
         frame(channel, {"secure": True, "policy": policy})
         frame(channel, f"<body>{fallback}{body}<script nonce='Test1234'>{script}</script></body>")
         assert reply(channel) == []
         frame(channel, {"storage": EMPTY, "bodies": []})
         update = reply(channel)
+        view = update["view_data"]
+        for _ in range(timers):
+            assert not update["reader"] and update["deadline"] is not None
+            fields = [{"node": field["node"], "text": view["nodes"][field["node"]]["text"],
+                       "checked": field["checked"]} for field in view["fields"]]
+            frame(channel, {"node": 0, "event": None, "key": "", "elapsed": update["deadline"],
+                            "submitter": 0, "fields": fields, "storage": update["storage"]})
+            update = reply(channel)
+            view = update["view_data"] or view
+        if timers and update["reader"]:
+            assert worker.wait(timeout=3) == 0
     assert worker.returncode == 0
     return update
 
@@ -98,9 +109,11 @@ def check(binary):
         frame(channel, {"secure": False, "policy": {}})
         frame(channel, html)
         resources = reply(channel)
-        assert resources == [{"href": "/site.css", "script": False, "media": False, "image": False},
-                             {"href": "/site.js", "script": True, "media": False, "image": False},
-                             {"href": "/site.png", "script": False, "media": True, "image": True}]
+        assert resources == [
+            {"href": "/site.css", "script": False, "media": False, "image": False, "cors": False},
+            {"href": "/site.js", "script": True, "media": False, "image": False, "cors": False},
+            {"href": "/site.png", "script": False, "media": True, "image": True, "cors": False},
+        ]
         frame(channel, {"storage": EMPTY, "bodies": ["p {color: red}", script, strip]})
         update = reply(channel)
         view = update["view_data"]
@@ -160,6 +173,36 @@ def check(binary):
     assert len(update["view_data"]["nodes"]) == 2
     update = render_with_fallback(binary, "", write)
     assert not update["reader"] and update["storage"]["local"] == [{"key": "opened", "value": "yes"}]
+
+    # A failed callback can leave another timer to finish rendering the page.
+    fail_timer = "setTimeout(() => { localStorage.clear(); throw 'failed'; }, 1);"
+    body = "<p id='out'></p>"
+    update = render_with_fallback(binary, body, write + fail_timer * 2, timers=2)
+    assert update["reader"] and update["failed"] and not update["static_web"]
+    assert not update["events"] and update["deadline"] is None
+    assert update["storage"]["local"] == [{"key": "opened", "value": "yes"}]
+    nodes = update["view_data"]["nodes"]
+    assert nodes[2]["href"] == "/help" and nodes[3]["text"] == "Help"
+    show = "setTimeout(() => { document.querySelector('p').textContent = 'Ready'; }, 1);"
+    update = render_with_fallback(binary, body, fail_timer + show, timers=2)
+    assert not update["reader"] and not update["failed"]
+    assert any(n["text"] == "Ready" for n in update["view_data"]["nodes"])
+    update = render_with_fallback(binary, body, show + fail_timer, timers=2)
+    assert update["failed"] and not update["reader"] and update["view_data"] is None
+    for content in ("<p>Static</p>", "<input>", f"<img src='{strip}'>", "<a href='/'></a>"):
+        update = render_with_fallback(binary, content, fail_timer, timers=1)
+        assert update["failed"] and not update["reader"]
+    for fallback in ("", "<noscript>  </noscript>"):
+        update = render_with_fallback(binary, body, fail_timer, timers=1, fallback=fallback)
+        assert update["failed"] and not update["reader"]
+
+    # Sending one full computed style per node would exceed the 8 MiB frame.
+    body = "<style>p {color: red}</style>" + "<p>Text</p>" * 10_000
+    view = render_with_fallback(binary, body, "document.title = 'Ready';")["view_data"]
+    assert view["title"] == "Ready"
+    assert len(view["nodes"]) == len(view["style_ids"]) >= 20_000
+    assert len(view["styles"]) < 10
+    assert view["styles"][view["style_ids"][-1]]["color"] == 0xff0000ff
 
     for invalid in (struct.pack(">I", LIMIT + 1), b"\0\0\0\x01\xff", b"\0\0\0\x06act"):
         with renderer(binary) as (channel, worker):

@@ -3,8 +3,25 @@ namespace clox_engine
 // Comma-separated groups match in document order. Each step describes one
 // compound selector and its relation to the previous step.
 priv enum SelectorTest {
-    Tag(str), Id(str), Class(str),
-    Attr { name: str, value: str, exists: bool, contains: bool, insensitive: bool },
+    Tag(str), Id(str), Class { name: str, negated: bool },
+    Attr { name: str, value: str, kind: AttributeMatch, insensitive: bool },
+}
+
+@derive(Copy, Eq)
+enum AttributeMatch { Exists, Equal, Contains, Token }
+
+fn AttributeMatch.accepts(kind: AttributeMatch, raw: str, value: str, insensitive: bool) -> bool {
+    if kind == .Exists { return true }
+    if kind == .Equal {
+        return if insensitive { std.text.eq_ignore_ascii_case(raw, value) } else { raw == value }
+    }
+    if value.is_empty() || raw.len() < value.len() { return false }
+    if kind == .Token {
+        return if insensitive { has_class(std.text.ascii_lower_str(raw), std.text.ascii_lower_str(value)) }
+            else { has_class(raw, value) }
+    }
+    if insensitive { std.text.ascii_lower_str(raw).contains(std.text.ascii_lower_str(value)) }
+    else { raw.contains(value) }
 }
 
 priv struct SelectorStep {
@@ -18,18 +35,20 @@ priv struct SelectorGroup {
 
 priv fn attr_test(raw: str) -> SelectorTest fails { RenderError } {
     let pos = raw.find("=") ?? raw.len()
-    let exists = pos == raw.len()
-    let contains = !exists && pos != 0 && raw.byte(pos - 1) == '*'
-    let end = if contains { pos - 1 } else { pos }
+    let kind: AttributeMatch = if pos == raw.len() { .Exists }
+        else if pos > 0 && raw.byte(pos - 1) == '*' { .Contains }
+        else if pos > 0 && raw.byte(pos - 1) == '~' { .Token }
+        else { .Equal }
+    let end = if kind == .Contains || kind == .Token { pos - 1 } else { pos }
     let name = std.text.ascii_lower_str(raw[..end].trim())
     if name.is_empty() || (name.skip_bytes(0) { c => std.text.is_ascii_alnum(c) || c == '-' }) != name.len() {
         fail .UnsupportedScript
     }
     let insensitive = false
     let value = ""
-    if !exists {
+    if kind != .Exists {
         let data = raw[pos + 1..].trim()
-        if data.len() >= 2 && std.text.eq_ignore_ascii_case(data[data.len() - 2..], " i") {
+        if data.ends_with(" i") || data.ends_with(" I") {
             insensitive = true
             data = data[..data.len() - 2].trim()
         }
@@ -42,7 +61,7 @@ priv fn attr_test(raw: str) -> SelectorTest fails { RenderError } {
             value = move data
         }
     }
-    .Attr { name: move name, value: move value, exists, contains, insensitive }
+    .Attr { name: move name, value: move value, kind, insensitive }
 }
 
 priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError } {
@@ -71,6 +90,14 @@ priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError }
                     at = end + 1
                     continue
                 }
+                if source.matches_at(at, ":not(") {
+                    let end = source.find_from(")", at + 5) ?? fail .UnsupportedScript
+                    let inner = source[at + 5..end].trim_view()
+                    let .Ok(.Class(name)) = try simple_selector(inner) else { fail .UnsupportedScript }
+                    step.tests.push(.Class { name: name.to_owned(), negated: true })
+                    at = end + 1
+                    continue
+                }
                 if at != start && c != '#' && c != '.' { fail .UnsupportedScript }
                 let begin = at
                 if c == '#' || c == '.' { at += 1 }
@@ -81,7 +108,7 @@ priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError }
                 if begin == at { fail .UnsupportedScript }
                 let .Ok(parsed) = try simple_selector(source[begin..at]) else { fail .UnsupportedScript }
                 let term: SelectorTest = match parsed {
-                    .Class(name) => .Class(name.to_owned()),
+                    .Class(name) => .Class { name: name.to_owned(), negated: false },
                     .Id(name) => .Id(name.to_owned()),
                     .Tag(name) => .Tag(name.to_owned()),
                 }
@@ -112,6 +139,7 @@ fn DomEdits.attribute(dom: DomEdits, doc: Document, key: u64, name: str) -> Opti
         "class" if !node.classes.is_empty() => return .Some(node.classes),
         "style" if !node.inline_style.is_empty() => return .Some(node.inline_style),
         "href" if !node.href.is_empty() => return .Some(node.href),
+        "typeof" => return doc.typeof_values.get_view(key),
         "name" => {
             for field in doc.fields {
                 if field.node == key && !field.name.is_empty() { return .Some(field.name) }
@@ -140,26 +168,23 @@ priv fn Script.test_step(mut s: Script, doc: Document, id: u64, step: SelectorSt
                 if !std.text.eq_ignore_ascii_case(s.dom.node(doc, id).tag, tag) { return false }
             },
             .Id(name) => { if s.dom.node(doc, id).id != name { return false } },
-            .Class(name) => {
+            .Class { name, negated } => {
                 let bytes = s.dom.node(doc, id).classes.len()
-                if bytes < name.len() { return false }
+                if bytes < name.len() {
+                    if negated { continue }
+                    return false
+                }
                 s.scan_bytes(bytes)?
-                if !has_class(s.dom.node(doc, id).classes, name) { return false }
+                if has_class(s.dom.node(doc, id).classes, name) == negated { return false }
             },
-            .Attr { name, value, exists, contains, insensitive } => {
+            .Attr { name, value, kind, insensitive } => {
                 if name == "title" { s.visit(doc.labels.len())? }
                 let .Some(raw) = s.dom.attribute(doc, id, name) else { return false }
-                if exists { continue }
-                if contains {
-                    if value.is_empty() { return false }
-                    if insensitive {
-                        if !std.text.ascii_lower_str(raw.to_owned()).contains(std.text.ascii_lower_str(value)) {
-                            return false
-                        }
-                    } else if !raw.contains(value) { return false }
-                } else if insensitive {
-                    if !std.text.eq_ignore_ascii_case(raw, value) { return false }
-                } else if raw != value { return false }
+                if kind == .Token {
+                    if raw.len() > s.class_bytes_left { fail .Limit }
+                    s.class_bytes_left -= raw.len()
+                }
+                if !kind.accepts(raw, value, insensitive) { return false }
             },
         }
     }

@@ -157,14 +157,112 @@ test "web CSS limits selector complexity and bounds repeated ancestor scans" {
     let long = "div ".repeat(16)
     let page = prepare_web("<style>$long p {color:blue} .item {color:red}</style><div><p class=item>Text</p></div>")?
     let doc = finish_web(move page, [], WebStorage {})?
-    let rules = web_sheet(doc.css)
-    assert rules.len() == 1
+    let sheet = web_sheet(doc.css)
+    assert sheet.rules.len() == 1
     assert web_styles(doc)?[3].color == 0xff0000ff
-    assert web_sheet("p {color:blue}".repeat(257)).len() == 256
+    assert web_sheet("p {color:blue}".repeat(257)).rules.len() == 257
     let groups = parse_selectors("body p.item")?
     let budget = StyleBudget { tests: 7, class_bytes: 4 }
     assert matches_web_rule(mut budget, doc, 3, groups[0])
     assert !matches_web_rule(mut budget, doc, 3, groups[0])
     let short = StyleBudget { class_bytes: 3 }
     assert !matches_web_rule(mut short, doc, 3, groups[0])
+}
+
+test "web CSS indexes large sheets without losing specificity or late source order" {
+    let css = ".chosen { color: blue; padding: 4px }"
+    for i in 0..2100 { css.push(".unrelated-$i { color: black; margin: 0 }") }
+    css.push(".chosen, .other { color: red } p { padding: 8px }")
+    let page = prepare_web("<link rel=stylesheet href='/page.css'><p class='chosen chosen'>ok</p>")?
+    let doc = finish_web(move page, [css], WebStorage {})?
+    let sheet = web_sheet(doc.css)
+    assert doc.css.len() > 65536 && sheet.rules.len() == 2104 && sheet.blocks.len() == 2103
+    let style = web_styles(doc)?[2]
+    assert style.color == 0xff0000ff && style.padding == 4
+}
+
+test "web CSS skips inactive groups and string delimiters while honoring nested screen rules" {
+    let doc = active_document(r#"<style>
+        @charset "utf-8"; @import url("ignored.css");
+        @unknown feature { @media screen { p { color: black !important } } }
+        @layer article { @media print, only screen and (min-width: 48em) {
+            p/**/.notice { content: "/* } ;"; color: red; background: blue }
+        } }
+        @media print { p { color: green !important } }
+        @media (max-width: 700px), (prefers-color-scheme: dark) { p { background: black !important } }
+        @media all { p { font-weight: bold } }
+    </style><p class=notice>Notice</p>"#)?
+    let style = web_styles(doc)?[2]
+    assert style.color == 0xff0000ff && style.background == 0x0000ffff && style.face.bold
+}
+
+test "web CSS ranks important declarations per property including inline styles" {
+    let doc = active_document(r#"<style>
+        #target { color: black; background: white !important }
+        p { color: blue ! /**/ IMPORTANT; color: green; padding: 2px }
+    </style><p id=target style="color:red; background: red!important; background: green; padding: 3px">Text</p>"#)?
+    let style = web_styles(doc)?[2]
+    assert style.color == 0x0000ffff && style.background == 0xff0000ff && style.padding == 3
+}
+
+test "web CSS inherits html styles and matches a submit input by its original type" {
+    let doc = active_document(r#"<style>
+        html { font-family: sans-serif }
+        :root > body { color: red }
+        [id='القاهرة'] { background: gray }
+        input.submit[type=SUBMIT] { background: blue }
+        button.submit { background: yellow }
+    </style><p id="القاهرة">Text</p><form><input id=go class=submit type=submit value=Go></form>"#)?
+    let styles = web_styles(doc)?
+    assert styles[2].face.family == .Sans && styles[2].color == 0xff0000ff
+    assert styles[2].background == 0x808080ff
+    assert styles[element_by_id(doc, "go") ?? 0].background == 0x0000ffff
+}
+
+test "web CSS omits fully clipped labels and respects clip resets" {
+    let doc = active_document(r#"<style>
+        .label { clip: rect(1px, 1px, 1px, 1px); display: block }
+        .offscreen { position: absolute }
+        .inset { clip-path: inset(50%) }
+    </style><p class="label offscreen">A</p><p class=label>B</p>
+        <p class=inset>C</p><p class=inset style="clip-path: none">D</p>
+        <p style="clip-path: rect(0 0 0 0)">E</p>"#)?
+    let styles = web_styles(doc)?
+    for i in [2u64, 6u64, 10u64] {
+        let .Some(box) = styles[i].container else { fail RenderError.InvalidCss }
+        assert box.display == .Hidden
+    }
+    assert styles[4].container is .None && styles[8].container is .None
+}
+
+test "web CSS suppresses invisible overlays after resolving position and opacity" {
+    let doc = active_document(r#"<style>
+        .menu .panel { position: absolute; visibility: hidden }
+        .anchor { display:flex; position:fixed; opacity:0% }
+        .menu .open { visibility: visible }
+    </style><div class=menu>
+        <div id=closed class=panel>Closed</div><div id=open class="panel open">Open</div>
+        <a id=quiet class=anchor href='#open'>Jump</a>
+        <a id=shown class=anchor style="opacity:.9" href='#open'>Jump</a>
+        <p id=flow style="opacity:0">Reserved space</p>
+    </div>"#)?
+    let styles = web_styles(doc)?
+    for id in ["closed", "quiet"] { assert styles[element_by_id(doc, id) ?? 0].hidden() }
+    for id in ["open", "shown", "flow"] { assert !styles[element_by_id(doc, id) ?? 0].hidden() }
+}
+
+test "web CSS matches negated class tokens on menus and their ancestors" {
+    let doc = active_document(r#"<style>
+        .nav:not(.open) .menu { position:absolute; visibility:hidden; opacity:0 }
+        .menu:not( .disabled ) { color: blue }
+        .menu { color: red }
+    </style><div class="nav opener"><div id=closed class=menu>A</div></div>
+        <div class="nav open"><div id=open class="menu disabled">B</div></div>
+        <script>document.title = document.querySelector('.menu:not(.disabled)').id;</script>"#)?
+    let styles = web_styles(doc)?
+    let closed = styles[element_by_id(doc, "closed") ?? 0]
+    let opened = styles[element_by_id(doc, "open") ?? 0]
+    assert closed.hidden() && closed.color == 0x0000ffff
+    assert !opened.hidden() && opened.color == 0xff0000ff
+    assert doc.title == "closed"
 }

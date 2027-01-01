@@ -1,0 +1,92 @@
+namespace clox_engine
+
+// Keep the data value (or an undefined accessor placeholder) in props.
+// Ownership, key order and data references then use the ordinary object path.
+struct PropertyDescriptor {
+    enumerable: bool = false,
+    configurable: bool = false,
+    writable: bool = false,
+    accessor: bool = false,
+    getter: ScriptValue = .Undefined,
+    setter: ScriptValue = .Undefined,
+}
+
+fn Script.call_accessor(mut s: Script, doc: Document, receiver: ScriptValue, move callback: ScriptValue,
+                        move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    if callback is .Undefined { return .Undefined }
+    s.step()?
+    s.enter()?
+    s.charge(callback)?
+    s.charge(receiver)?
+    let result = s.call_with_args(doc, move callback, move args, receiver.clone())?
+    s.nesting -= 1
+    result
+}
+
+// Read fields in specification order. A missing field and an explicitly
+// undefined field can select different kinds of property descriptors.
+priv fn Script.define_initial(mut s: Script, doc: Document, mut object: ScriptObject,
+                              move key: str, source: ScriptValue) fails { RenderError } {
+    if !(source is .Object(_) || source is .Bound(_) || source is .Function { .. } || source is .ErrorType(_)) {
+        let _ = s.raise("TypeError", "TypeError")?
+        return
+    }
+    let id = s.object_slot(source)?
+    let desc = PropertyDescriptor {}
+    let value = ScriptValue.Undefined
+    let data = false
+    for field in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+        if s.property_owner(id, field) is .None { continue }
+        let item = s.get_property(doc, source, field)?
+        if s.skipping() { return }
+        match field {
+            "enumerable" => { desc.enumerable = item.truthy() },
+            "configurable" => { desc.configurable = item.truthy() },
+            "value" => {
+                data = true
+                value = move item
+            },
+            "writable" => {
+                data = true
+                desc.writable = item.truthy()
+            },
+            _ => {
+                if !(item is .Undefined) && !item.callable() {
+                    let _ = s.raise("TypeError", "TypeError")?
+                    return
+                }
+                desc.accessor = true
+                if field == "get" { desc.getter = move item }
+                else { desc.setter = move item }
+            },
+        }
+    }
+    if desc.accessor && data {
+        let _ = s.raise("TypeError", "TypeError")?
+        return
+    }
+    object.descriptors.insert(key.clone(), move desc)
+    object.props.insert(move key, move value)
+}
+
+fn Script.create_with_properties(mut s: Script, doc: Document, prototype: ObjectParent, properties: ScriptValue)
+        -> ScriptValue fails { RenderError } {
+    let object = ScriptObject { props: Map.new(), prototype }
+    if properties is .Null || (properties is .Text(text) && !text.is_empty()) {
+        return s.raise("TypeError", "TypeError")?
+    }
+    if properties is .Object(_) || properties is .Bound(_) || properties is .Function { .. } || properties is .ErrorType(_) {
+        let id = s.object_slot(properties)?
+        let names = s.objects[id].enumeration_keys(mut s.bytes_left, true)?
+        if names.len() > 256 { fail .Limit }
+        for (_, key) in move names {
+            if !s.objects[id].enumerable(key) { continue }
+            check_key(key)?
+            let source = s.get_property(doc, properties, key)?
+            if s.skipping() { return .Undefined }
+            s.define_initial(doc, mut object, move key, source)?
+            if s.skipping() { return .Undefined }
+        }
+    }
+    s.allocate_object(move object)?
+}

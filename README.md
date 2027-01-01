@@ -4,7 +4,7 @@ Clox is an experimental desktop web browser for Linux and Windows. Its HTML pars
 
 [Browsing roadmap](PLAN.md#phase-6-everyday-browsing) · [Builds](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) · [Implementation report](REPORT.md)
 
-![Four Clox windows showing the Google homepage, GitHub in Reader, DuckDuckGo Lite results and the Cairo article on Arabic Wikipedia](docs/images/clox-browsing.png)
+![DuckDuckGo Lite results, the GitHub repository file table, and English and Arabic Wikipedia articles with images in Clox on Linux](docs/images/clox-browsing.png)
 
 ## Try Clox
 
@@ -26,15 +26,17 @@ python3 packaging/build-linux.py
 
 ## What works on the web
 
-Clox runs a subset of JavaScript, including closures, constructors, regular expressions, promises, timers and worker messages. Pages can submit forms and load same-origin resources. Back and Forward can restore one recent POST result per window from memory. The browser can open a PNG, JPEG, GIF, WebP or BMP URL directly. Reader mode shows text and links when a site requires unsupported features or security policies. The table includes private Linux checks from 1 January 2027 and earlier browsing sessions.
+Clox runs a subset of JavaScript, including closures, constructors, regular expressions, promises, timers and worker messages. Pages can submit forms and load same-origin resources. Back and Forward can restore one recent POST result per window from memory. The browser can open a PNG, JPEG, GIF, WebP or BMP URL directly.
+
+**Static** means the page shows links, supported site styles and permitted images with scripts and forms disabled. **Reader** shows simplified text and links. The following checks used private Linux windows on 1 January 2027 and in earlier browsing sessions.
 
 | Site | Observed behavior |
 | --- | --- |
 | example.com | A script creates the **Learn more** link, which opens IANA. |
-| DuckDuckGo Lite | Searches for `web browser` and `القاهرة` each returned ten results. Opening a result and going Back restored the list, scroll position and keyboard focus in both languages. |
-| GitHub | In Reader, **Skip to content** reached repository navigation. Opening `workspace.blood` showed all eight lines with indentation. Back restored the repository listing. Some file links appear twice. |
-| Wikipedia | Reader displays the English Web browser article and the Arabic Cairo article. **Jump to content**, section links and Back work. |
-| Google | The homepage accepts a query. English and Arabic searches show a fallback link to Google’s JavaScript prompt. |
+| DuckDuckGo Lite | The search field, filters and results use the site’s CSS. Searches for `web browser` and `القاهرة` each returned ten results. Back restored the list after opening a result. |
+| GitHub | Static shows the repository header, avatar and file table. Opening `workspace.blood` showed all eight lines with indentation. Back restored the listing. The commit columns still show placeholders. |
+| Wikipedia | Static wraps English text around an image on the right and Arabic text around Cairo’s photos on the left. Article links and Back work. Some icons and header controls are missing. |
+| Google | The homepage submits English and Arabic queries. The results page still shows a fallback link. Two JavaScript timers fail after the five startup scripts run. |
 | YouTube | Reader displayed a video’s title, duration, publication date, genre and description. Video playback is pending. |
 | Reddit | Reader found no visible text on the programming community page. |
 

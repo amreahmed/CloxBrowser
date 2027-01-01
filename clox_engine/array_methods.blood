@@ -1,0 +1,117 @@
+namespace clox_engine
+
+fn array_static(key: str) -> ScriptValue {
+    match key {
+        "prototype" => .ArrayPrototype,
+        "isArray" => .ArrayFn("isArray"),
+        _ => .Undefined,
+    }
+}
+
+fn array_builtin(key: str) -> ScriptValue {
+    match key {
+        "length" => .Number(0),
+        "constructor" => .ArrayCtor,
+        "concat" | "slice" | "filter" | "forEach" | "push" | "pop" | "join" | "toString" => .ArrayFn(key.clone()),
+        _ => .Undefined,
+    }
+}
+
+fn array_index(key: str) -> Option<u64> {
+    let index = std.num.parse_u64(key) ?? return .None
+    if index < 4294967295 && key == "$index" { .Some(index) } else { .None }
+}
+
+fn Script.resize_array(mut s: Script, id: u64, move value: ScriptValue) fails { RenderError } {
+    let n = s.primitive(move value).numeric()?
+    if !n.is_finite() || n < 0.0 || n > 4294967295.0 || n.trunc() != n {
+        let _ = s.raise("RangeError", "RangeError")?
+        return
+    }
+    if n > 16384.0 { fail .Limit }
+    let length = n.to_u64()
+    let remove: Vec<str> = []
+    for key in s.objects[id].props.keys_view() {
+        if array_index(key) is .Some(i) && i >= length { remove.push(key.clone()) }
+    }
+    for key in remove { let _ = s.objects[id].props.shift_remove(key) }
+    s.objects[id].length = .Some(length)
+}
+
+priv fn slice_bound(move value: ScriptValue, size: u64, fallback: u64) -> u64 fails { RenderError } {
+    if value is .Undefined { return fallback }
+    let n = value.numeric()?
+    if n.is_nan() { return 0 }
+    let index = n.trunc().to_i64()
+    if index < 0 { return std.num.max(size.to_i64() + index, 0i64).to_u64() }
+    std.num.min(index.to_u64(), size)
+}
+
+priv fn Script.pop_array(mut s: Script, doc: Document, receiver: ScriptValue, id: u64)
+        -> ScriptValue fails { RenderError } {
+    if s.objects[id].boxed is .Some(.Text(_)) { return s.raise("TypeError", "TypeError")? }
+    let size = s.get_property(doc, receiver, "length")?
+    if s.skipping() { return .Undefined }
+    let length = s.primitive(move size).numeric()?.trunc()
+    if length > 16384.0 { fail .Limit }
+    let last = if length > 0.0 { length.to_u64() - 1 } else { 0u64 }
+    let value = ScriptValue.Undefined
+    if length > 0.0 {
+        let key = "$last"
+        value = s.get_property(doc, receiver, key)?
+        if s.skipping() { return .Undefined }
+        if s.delete_property(receiver, key)? is .Boolean(false) { return s.raise("TypeError", "TypeError")? }
+    }
+    if s.objects[id].length is .Some(_) { s.objects[id].length = .Some(last) }
+    else { s.set_property(doc, receiver, "length", .Number(last.to_i64()), true)? }
+    value
+}
+
+fn Script.array_call(mut s: Script, doc: Document, method: str, move receiver: ScriptValue, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    if method == "isArray" {
+        let value = args.try_remove(0) ?? ScriptValue.Undefined
+        return .Boolean(value is .ArrayPrototype || (value is .Object(id) && s.objects[id].length is .Some(_)))
+    }
+    if method == "concat" { return s.array_concat(doc, move receiver, move args)? }
+    if receiver.nullish() { return s.raise("TypeError", "TypeError")? }
+    if receiver is .ArrayPrototype { receiver = s.construct_array([])? }
+    if method == "join" { return s.join_array(doc, receiver, move args)? }
+    if method == "toString" { return s.join_array(doc, receiver, [])? }
+    if method == "push" { return s.push_array(doc, receiver, move args)? }
+    let .Object(id) = receiver else { fail .UnsupportedScript }
+    if method == "pop" { return s.pop_array(doc, receiver, id)? }
+    let size = s.objects[id].length ?? fail .UnsupportedScript
+    let first = args.try_remove(0) ?? ScriptValue.Undefined
+    let second = args.try_remove(0) ?? ScriptValue.Undefined
+    let start = 0u64
+    let end = size
+    if method == "slice" {
+        start = slice_bound(s.primitive(first.clone()), size, 0)?
+        end = std.num.max(start, slice_bound(s.primitive(second.clone()), size, size)?)
+    } else if !first.callable() { return s.raise("TypeError", "TypeError")? }
+    if end - start > s.bytes_left { fail .Limit }
+    s.bytes_left -= end - start
+    let output = ScriptObject { props: Map.new() }
+    for i in start..end {
+        let key = "$i"
+        if s.property_owner(id, key) is .None { continue }
+        let item = s.get_property(doc, receiver, key)?
+        if s.skipping() { return .Undefined }
+        if method != "slice" {
+            s.step()?
+            s.charge(first)?
+            s.charge(second)?
+            let values: Vec<ScriptValue> = [item.clone(), .Number(i.to_i64()), receiver.clone()]
+            let result = s.call_with_args(doc, first.clone(), move values, second.clone())?
+            if s.skipping() { return .Undefined }
+            if method == "forEach" || !result.truthy() { continue }
+        }
+        let at = if method == "slice" { i - start } else { output.props.len() }
+        if output.props.len() >= 256 { fail .Limit }
+        output.props.insert("$at", move item)
+    }
+    if method == "forEach" { return .Undefined }
+    output.length = .Some(if method == "slice" { end - start } else { output.props.len() })
+    s.allocate_object(move output)?
+}

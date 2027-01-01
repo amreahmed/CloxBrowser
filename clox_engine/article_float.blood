@@ -1,0 +1,96 @@
+namespace clox_engine
+
+// A line can flow around one image, figure, or fixed-width table. Stack consecutive
+// figures below the previous one, even when their sides differ.
+@derive(Copy)
+struct FloatBand {
+    side: FloatSide = .Left,
+    width: u64 = 0,
+    bottom: u64 = 0,
+}
+
+fn Line.avoid(mut line: Line, band: FloatBand) {
+    if band.bottom <= line.top || band.width >= line.width { return }
+    line.band = band
+    line.width -= band.width
+    if band.side == .Left { line.left += band.width }
+}
+
+fn Line.release_float(mut line: Line) {
+    if line.band.width == 0 || line.top < line.band.bottom { return }
+    line.width += line.band.width
+    if line.band.side == .Left { line.left -= line.band.width }
+    line.band = FloatBand {}
+}
+
+fn Line.clear_float(mut line: Line) {
+    line.top = std.num.max(line.top, line.band.bottom)
+    line.release_float()
+}
+
+fn Line.can_wrap(line: Line, tag: str, style: Style) -> bool {
+    if style.clear_side == .Some(.Both) || style.clear_side == .Some(line.band.side) { return false }
+    if style.container is .Some(_) || style.width != 0 || style.width_percent is .Some(_)
+            || style.max_width is .Some(_) || style.height != 0 || style.background != 0
+            || style.border_color is .Some(_) || 2 * (style.padding + style.margin) >= line.width { return false }
+    match tag {
+        "p" | "div" | "section" | "article" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true,
+        _ => false,
+    }
+}
+
+// Tables treat their declared width as a minimum. Account for a fixed-size
+// image or gallery and the padding of the cell containing it.
+priv fn table_minimum(doc: Document, styles: [Style], index: u64, width: u64) -> u64 {
+    let minimum = width
+    let at = index + 1
+    while at < doc.nodes.len() && doc.nodes[at].parent >= index {
+        if styles[at].hidden() {
+            at = after_subtree(doc, at)
+            continue
+        }
+        if styles[at].width != 0 {
+            let size = styles[at].content_width(styles[at].width)
+            let parent = at
+            while parent > index {
+                size += 2 * (styles[parent].margin + styles[parent].padding)
+                parent = doc.nodes[parent].parent
+            }
+            minimum = std.num.max(minimum, size)
+        }
+        at += 1
+    }
+    minimum
+}
+
+// A caption wraps to the image's width. Its unbroken text would otherwise
+// determine the size of the figure and leave no space for the article.
+fn article_width(doc: Document, styles: [Style], fonts: Fonts, index: u64, available: u64) -> u64 {
+    let node = doc.nodes[index]
+    let style = styles[index]
+    if style.container is .Some(_) { return 0 }
+    let outer = 2 * (style.margin + style.padding)
+    if node.tag == "table" && style.width != 0 {
+        return table_minimum(doc, styles, index, style.content_width(available)) + outer
+    }
+    if node.tag != "figure" && node.tag != "img" { return 0 }
+    if style.width != 0 || style.width_percent is .Some(_) {
+        return style.content_width(available) + outer
+    }
+    let at = index
+    while at < doc.nodes.len() && (at == index || doc.nodes[at].parent >= index) {
+        if styles[at].hidden() {
+            at = after_subtree(doc, at)
+            continue
+        }
+        if doc.nodes[at].tag == "figcaption" { break }
+        if doc.nodes[at].tag == "img" {
+            if doc.media_for(at) is .None { return 0 }
+            let natural = intrinsic_width(doc, styles, fonts, at)
+            if at == index { return natural + outer }
+            return natural + outer + 2 * (styles[at].padding + styles[at].margin)
+        }
+        at += 1
+    }
+    0
+}

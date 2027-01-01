@@ -1,0 +1,137 @@
+namespace clox_engine
+
+test "object create aliases retain constructor identity and boxing behavior" {
+    let doc = parse_local(r#"<script>
+        const Box = window.Object;
+        const make = Box.create;
+        const base = new Box();
+        const child = make(base);
+        if (Box === Object && typeof make === 'function' && Box(child) === child &&
+            new Box(base) === base && Object.getPrototypeOf(child) === base) {
+            document.title = Box(42).valueOf() + '/' + (new Box(null) !== base);
+        }
+    </script>"#)?
+    assert doc.title == "42/true"
+}
+
+test "object create inherited methods write to the receiver and delete reveals live prototype values" {
+    let doc = parse_local(r#"<script>
+        const base = {count: 2, add: function (n) { this.count += n; }};
+        const child = Object.create(Object.create(base));
+        if ('count' in child && !child.hasOwnProperty('count')) {
+            child.add(3);
+            document.title = child.count + '/' + base.count + '/' + Object.hasOwn(child, 'count');
+            base.count = 8;
+            delete child.count;
+            delete child.add;
+            document.title += '/' + child.count + '/' + (child.add === base.add);
+        }
+    </script>"#)?
+    assert doc.title == "5/2/true/8/true"
+}
+
+test "object create null prototype dictionaries distinguish missing keys from explicit undefined" {
+    let doc = parse_local(r#"<script>
+        const dict = Object.create(null);
+        const own = Object.prototype.hasOwnProperty;
+        if (Object.getPrototypeOf(dict) === null && !('hasOwnProperty' in dict) && !('constructor' in dict)) {
+            dict.hasOwnProperty = undefined;
+            document.title = own.call(dict, 'hasOwnProperty') + '/' + Object.hasOwn(dict, 'missing');
+        }
+    </script>"#)?
+    assert doc.title == "true/false"
+}
+
+test "object create supports own key filtering when an inherited name is shadowed" {
+    let doc = parse_local(r#"<script>
+        const child = Object.create({shared: 1, inherited: 2});
+        child.local = 3;
+        child.shared = 4;
+        const keys = [];
+        for (const key in child) if (Object.hasOwn(child, key)) keys.push(key);
+        document.title = keys.join('/');
+    </script>"#)?
+    assert doc.title == "local/shared"
+}
+
+test "object create checks the full prototype chain and respects null roots" {
+    let doc = parse_local(r#"<script>
+        const base = {};
+        const leaf = Object.create(Object.create(base));
+        const isolated = Object.create(Object.create(null));
+        if (leaf instanceof Object && base.isPrototypeOf(leaf) && !leaf.isPrototypeOf(base)
+                && !(isolated instanceof Object)) {
+            document.title = Object.prototype.toString.call(isolated);
+        }
+    </script>"#)?
+    assert doc.title == "[object Object]"
+}
+
+test "object create function aliases share static properties and prototypes across callbacks" {
+    let doc = parse_local(r#"<script>
+        function Box(n) { this.n = n; }
+        const Alias = Box;
+        Alias.unit = 7;
+        Box.prototype.read = function () { return this.n * Alias.unit; };
+        const item = new Alias(6);
+        setTimeout(() => {
+            if (item instanceof Box && item.constructor === Alias && Object.getPrototypeOf(item) === Alias.prototype) {
+                document.title = Box.unit + '/' + item.read();
+            }
+        }, 1);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "7/42"
+}
+
+test "object create setPrototypeOf updates existing objects and rejects cycles" {
+    let doc = parse_local(r#"<script>
+        const base = {color: 'red'};
+        const child = Object.create(null);
+        if (Object.setPrototypeOf(child, base) === child) {
+            try { Object.setPrototypeOf(base, child); }
+            catch (error) { document.title = error.name + '/' + child.color; }
+            Object.setPrototypeOf(child, null);
+            document.title += '/' + ('color' in child);
+        }
+    </script>"#)?
+    assert doc.title == "TypeError/red/false"
+}
+
+test "object create rejects primitive prototypes at runtime and skips inactive calls" {
+    let doc = parse_local(r#"<script>
+        let calls = 0;
+        false && Object.create(++calls);
+        try { Object.create(++calls); }
+        catch (error) { document.title = error.name + '/' + calls; }
+    </script>"#)?
+    assert doc.title == "TypeError/1"
+}
+
+test "object create keeps live prototype edges and releases unreachable cycles between tasks" {
+    let doc = parse_local(r#"<script>
+        let current = Object.create({count: 0});
+        setInterval(() => {
+            const base = {count: current.count + 1};
+            current = Object.create(base);
+            base.child = current;
+            document.title = current.count;
+        }, 20);
+    </script>"#)?
+    for i in 1..71 { let _ = run_task(mut doc, .Timer, i * 20)? }
+    assert doc.title == "70"
+}
+
+test "object create worker messages clone own data without the sender's prototype" {
+    let doc = parse_local(r#"<script>
+        const w = new Worker("data:text/javascript,onmessage=e=>postMessage(e.data)");
+        const request = Object.create({read: function () { return this.value; }});
+        request.value = 7;
+        w.onmessage = e => {
+            document.title = e.data.value + '/' + ('read' in e.data) + '/' + request.read();
+        };
+        w.postMessage(request);
+    </script>"#)?
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "7/false/7"
+}

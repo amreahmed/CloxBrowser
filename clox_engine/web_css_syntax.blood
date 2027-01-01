@@ -1,0 +1,186 @@
+namespace clox_engine
+
+// Quoted URLs and strings can contain punctuation or literal comment markers.
+// An unescaped newline ends a malformed CSS string so later rules can recover.
+priv fn css_string_end(css: str, start: u64, end: u64) -> u64 {
+    let quote = css.byte(start)
+    let at = start + 1
+    while at < end {
+        let ch = css.byte(at)
+        at += 1
+        if ch == quote || ch == '\n' || ch == '\r' || ch == 12 { break }
+        if ch == '\\' && at < end {
+            at += 1
+            if css.byte(at - 1) == '\r' && at < end && css.byte(at) == '\n' { at += 1 }
+        }
+    }
+    at
+}
+
+priv fn css_without_comments(raw: str) -> str {
+    if !raw.contains("/*") { return raw.clone() }
+    let css = std.text.with_capacity(raw.len())
+    let at = 0u64
+    let from = 0u64
+    while at < raw.len() {
+        let ch = raw.byte(at)
+        if ch == '"' || ch == '\'' {
+            at = css_string_end(raw, at, raw.len())
+        } else if ch == '\\' {
+            at += 2
+        } else if ch == '/' && raw.matches_at(at, "/*") {
+            css.push(raw[from..at])
+            let end = raw.find_from("*/", at + 2) ?? return css
+            at = end + 2
+            from = at
+        } else { at += 1 }
+    }
+    css.push(raw[from..])
+    css
+}
+
+// Find a delimiter outside strings, attribute selectors and functions.
+// Returned offsets always point at an ASCII delimiter or the exclusive end.
+fn web_css_delimiter(css: str, start: u64, end: u64, stops: str) -> u64 {
+    let at = start
+    let depth = 0u64
+    while at < end {
+        let ch = css.byte(at)
+        if ch == '\\' { at += 2; continue }
+        if ch == '"' || ch == '\'' {
+            at = css_string_end(css, at, end)
+            continue
+        }
+        if depth == 0 && std.bytes.find_byte(stops, 0, stops.len(), ch) < stops.len() { return at }
+        if ch == '(' || ch == '[' { depth += 1 }
+        if (ch == ')' || ch == ']') && depth > 0 { depth -= 1 }
+        at += 1
+    }
+    end
+}
+
+fn web_css_close(css: str, open: u64, end: u64) -> u64 {
+    let at = open + 1
+    let depth = 1u64
+    while at < end {
+        at = web_css_delimiter(css, at, end, "{}")
+        if at == end { break }
+        if css.byte(at) == '{' { depth += 1 }
+        else {
+            depth -= 1
+            if depth == 0 { return at }
+        }
+        at += 1
+    }
+    end
+}
+
+priv fn selector_end(css: str, start: u64, end: u64) -> u64 {
+    web_css_delimiter(css, start, end, ",")
+}
+
+priv fn media_length(value: str) -> Option<f64> {
+    let unit = if value.ends_with("rem") { 3u64 } else if value.ends_with("em") || value.ends_with("px") { 2u64 }
+        else if value == "0" { 0u64 } else { return .None }
+    let digits = value[..value.len() - unit]
+    if digits.is_empty() || (digits.skip_bytes(0) { b => b == '.' || std.text.is_ascii_digit(b) }) != digits.len() {
+        return .None
+    }
+    let px = std.num.parse_f64(digits) ?? return .None
+    if value.ends_with("em") { px *= 16.0 }
+    .Some(px)
+}
+
+// The length on either side of "width" is relative to the initial font.
+priv fn width_range(feature: str, viewport: f64) -> bool {
+    if !std.bytes.is_ascii(feature) { return false }
+    let pos = feature.find("width") ?? return false
+    let left = feature[..pos].trim_view()
+    let right = feature[pos + 5..].trim_view()
+    if left.is_empty() && right.is_empty() { return viewport > 0.0 }
+    let direction = 0u8
+    if !left.is_empty() {
+        let end = if left.ends_with("<=") || left.ends_with(">=") { left.len() - 2 } else { left.len() - 1 }
+        let bound = media_length(left[..end].trim_view()) ?? return false
+        if !range_test(bound, left[end..], viewport) { return false }
+        direction = left.byte(end)
+    }
+    if right.is_empty() { return true }
+    if direction != 0 && (direction == '=' || right.byte(0) != direction) { return false }
+    let start = if right.starts_with("<=") || right.starts_with(">=") { 2u64 } else { 1u64 }
+    let bound = media_length(right[start..].trim_view()) ?? return false
+    range_test(viewport, right[..start], bound)
+}
+
+priv fn range_test(a: f64, op: str, b: f64) -> bool {
+    match op {
+        "<" => a < b, "<=" => a <= b, ">" => a > b, ">=" => a >= b, "=" => a == b,
+        _ => false,
+    }
+}
+
+priv fn screen_feature(feature: str, viewport: f64) -> bool {
+    let split = feature.find(":") ?? return feature == "hover" || width_range(feature, viewport)
+    let name = feature[..split].trim_view()
+    let value = feature[split + 1..].trim_view()
+    match name {
+        "prefers-color-scheme" => return value == "light",
+        "prefers-reduced-motion" => return value == "no-preference",
+        "pointer" | "any-pointer" => return value == "fine",
+        "hover" | "any-hover" => return value == "hover",
+        "orientation" => return value == "landscape",
+        "width" | "min-width" | "max-width" => {},
+        _ => return false,
+    }
+    let px = media_length(value) ?? return false
+    if name == "min-width" { viewport >= px }
+    else if name == "max-width" { viewport <= px }
+    else { viewport == px }
+}
+
+priv fn screen_query(query: str, viewport: u64) -> bool {
+    let at = 0u64
+    if query.starts_with("only ") { at = query.skip_bytes(5, std.text.is_ascii_space) }
+    if query == "not print" { return true }
+    let first = true
+    if !query.matches_at(at, "(") {
+        let end = query.skip_bytes(at, std.text.is_ascii_alpha)
+        let medium = query[at..end]
+        if medium != "screen" && medium != "all" { return false }
+        at = query.skip_bytes(end, std.text.is_ascii_space)
+        first = false
+    }
+    while at < query.len() {
+        if !first {
+            if !query.matches_at(at, "and") { return false }
+            at = query.skip_bytes(at + 3, std.text.is_ascii_space)
+        }
+        if !query.matches_at(at, "(") { return false }
+        let end = web_css_delimiter(query, at + 1, query.len(), ")")
+        if end == query.len() || !screen_feature(query[at + 1..end].trim_view(), viewport.to_f64()) { return false }
+        at = query.skip_bytes(end + 1, std.text.is_ascii_space)
+        first = false
+    }
+    !first
+}
+
+fn web_media(query: str, viewport: u64) -> bool {
+    if query.trim_view().is_empty() { return true }
+    if query.len() > 4096 { return false }
+    let at = 0u64
+    while at < query.len() {
+        let end = selector_end(query, at, query.len())
+        if screen_query(std.text.ascii_lower_str(query[at..end].trim()), viewport) { return true }
+        at = end + 1
+    }
+    false
+}
+
+fn web_css_group(header: str, viewport: u64) -> bool {
+    if header.len() > 4096 || !header.starts_with("@") { return false }
+    let end = header.skip_bytes(1) { b => std.text.is_ascii_alpha(b) || b == '-' }
+    let kind = std.text.ascii_lower_str(header[1..end].clone())
+    let condition = header[end..].trim_view()
+    if kind == "layer" { return true }
+    kind == "media" && !condition.is_empty() && web_media(condition, viewport)
+}

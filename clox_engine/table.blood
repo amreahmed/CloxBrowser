@@ -1,0 +1,228 @@
+namespace clox_engine
+
+fn table_tag(name: str) -> bool {
+    match name {
+        "table" | "caption" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" => true,
+        _ => false,
+    }
+}
+
+fn Node.table_attribute(mut node: Node, name: str, value: str) {
+    if node.tag == "table" && name == "cellspacing" {
+        let spacing = std.num.parse_u64(value) ?? 2
+        node.table_spacing = .Some(std.num.min(spacing, 255).to_u8())
+    }
+    if node.tag != "td" && node.tag != "th" { return }
+    if name == "colspan" {
+        let span = std.num.parse_u64(value) ?? 1
+        if span > 1 { node.colspan = .Some(std.num.min(span, 1000).to_u16()) }
+    } else if name == "width" && value.ends_with("%") {
+        let percent = std.num.parse_u64(value[..value.len() - 1]) ?? 0
+        if percent > 0 && percent <= 100 { node.cell_percent = .Some(percent.to_u8()) }
+    }
+}
+
+fn Node.table_attributes(mut node: Node, tag: WebTag) {
+    if node.tag == "table" {
+        node.table_attribute("cellspacing", tag.raw("cellspacing").trim_view())
+    } else if node.tag == "td" || node.tag == "th" {
+        node.table_attribute("colspan", tag.raw("colspan").trim_view())
+        node.table_attribute("width", tag.raw("width").trim_view())
+    }
+}
+
+// Locate the enclosing row or row group without crossing a nested table
+// when the previous cell or row omitted its optional end tag.
+fn HtmlTree.close_table_item(mut tree: HtmlTree, tag: str) {
+    let cell = tag == "td" || tag == "th"
+    let at = tree.parent
+    let depth = tree.depth
+    while at != 0 {
+        let name = tree.nodes[at].tag
+        let group = name == "thead" || name == "tbody" || name == "tfoot"
+        if (cell && name == "tr") || (tag == "tr" && group) || (!cell && name == "table") {
+            tree.parent = at
+            tree.depth = depth
+            return
+        }
+        if name == "table" { return }
+        at = tree.nodes[at].parent
+        depth -= 1
+    }
+}
+
+@derive(Copy)
+priv struct Column {
+    width: u64 = 0,
+    percent: u64 = 0,
+}
+
+// Validate the complete structure before placing anything. Unsupported
+// structures and very wide grids fall back to ordinary block flow.
+priv fn table_columns(doc: Document, styles: [Style], fonts: Fonts, table: u64) -> Option<Vec<Column>> {
+    let columns: Vec<Column> = []
+    let at = table + 1
+    while at < doc.nodes.len() && doc.nodes[at].parent >= table {
+        let node = doc.nodes[at]
+        if styles[at].hidden() || node.tag == "caption" {
+            at = after_subtree(doc, at)
+            continue
+        }
+        if styles[at].container is .Some(_) { return .None }
+        if node.tag == "thead" || node.tag == "tbody" || node.tag == "tfoot" {
+            at += 1
+            continue
+        }
+        if node.tag != "tr" { return .None }
+        let row = at
+        let col = 0u64
+        at += 1
+        while at < doc.nodes.len() && doc.nodes[at].parent == row {
+            let index = at
+            at = after_subtree(doc, index)
+            if styles[index].hidden() { continue }
+            let cell = doc.nodes[index]
+            if cell.tag != "td" && cell.tag != "th" { return .None }
+            let span = (cell.colspan ?? 1).to_u64()
+            if span == 0 || col + span > 64 { return .None }
+            if columns.len() < col + span {
+                columns.reserve(col + span - columns.len())
+                while columns.len() < col + span { columns.push(Column {}) }
+            }
+            // Let single-column cells establish the tracks. A heading
+            // spanning a whole row should not widen a narrow index column.
+            if span == 1 {
+                let inset = styles[index].padding + styles[index].margin
+                let wanted = intrinsic_width(doc, styles, fonts, index) + 2 * inset
+                let percent = (styles[index].width_percent ?? 0).to_u64()
+                columns[col].width = std.num.max(columns[col].width, wanted)
+                columns[col].percent = std.num.max(columns[col].percent, percent)
+            }
+            col += span
+        }
+    }
+    if columns.is_empty() { return .None }
+    .Some(move columns)
+}
+
+// Grow automatic columns proportionally to their content. When space is
+// tight, let a long paragraph wrap before a narrow column of numbers.
+priv fn fit_columns(mut columns: Vec<Column>, available: u64) {
+    let total = 0u64
+    let automatic = 0u64
+    for i in 0..columns.len() {
+        let percent = columns[i].percent
+        if percent != 0 {
+            columns[i].width = std.num.max(6u64, available * percent / 10000)
+        } else {
+            columns[i].width = std.num.max(6u64, columns[i].width)
+            automatic += columns[i].width
+        }
+        total += columns[i].width
+    }
+    if total <= available {
+        let spare = available - total
+        let weight = if automatic == 0 { total } else { automatic }
+        for i in 0..columns.len() {
+            if automatic != 0 && columns[i].percent != 0 { continue }
+            let add = spare * columns[i].width / weight
+            weight -= columns[i].width
+            spare -= add
+            columns[i].width += add
+        }
+        return
+    }
+    let remaining = available
+    let count = columns.len()
+    let filled = Vec.filled(columns.len(), false)
+    while count > 0 {
+        let prior = count
+        for i in 0..columns.len() {
+            if filled[i] || columns[i].width > remaining / count { continue }
+            remaining -= columns[i].width
+            filled[i] = true
+            count -= 1
+        }
+        if count == prior { break }
+    }
+    for i in 0..columns.len() {
+        if filled[i] { continue }
+        columns[i].width = remaining / count
+        remaining -= columns[i].width
+        count -= 1
+    }
+}
+
+priv fn Flow.table_row(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, cells: [Cell],
+                       left: u64, top: u64, width: u64, depth: u64, link: u32) -> u64 fails { RenderError } {
+    let style = styles[flow.next]
+    let height = style.height
+    let assigned = Allocation { fit_width: true }
+    if !flow.measuring && (cells.len > 1 || style.background != 0) {
+        let probe = Flow { width: flow.width, height: 0, scroll: 0, measuring: true }
+        for cell in cells {
+            probe.next = cell.node
+            let h = probe.block(doc, styles, fonts, left + cell.x, 0, cell.width, depth, link, assigned)?
+            height = std.num.max(height, h)
+        }
+    }
+    if !flow.measuring && style.background != 0 && top < flow.scroll + flow.height && top + height > flow.scroll {
+        flow.items.push(.Rect { x: left, y: top, width, height, color: style.background })
+    }
+    assigned.minimum = height
+    for cell in cells {
+        flow.next = cell.node
+        let h = flow.block(doc, styles, fonts, left + cell.x, top, cell.width, depth, link, assigned)?
+        height = std.num.max(height, h)
+    }
+    height
+}
+
+fn Flow.table(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, table: u64,
+              left: u64, top: u64, width: u64, depth: u64, link: u32, spacing: u8) -> u64 fails { RenderError } {
+    let .Some(columns) = move table_columns(doc, styles, fonts, table) else { return 0 }
+    let style = styles[table]
+    let gap = if style.border_collapse == .Some(true) { 0u64 }
+        else { (style.border_spacing ?? spacing.to_u16()).to_u64() }
+    let gutters = gap * (columns.len() + 1)
+    if gutters + columns.len() * 6 > width { return 0 }
+    fit_columns(mut columns, width - gutters)
+    let y = top + gap
+    let cells: Vec<Cell> = []
+    while flow.next < doc.nodes.len() && doc.nodes[flow.next].parent >= table {
+        let row = flow.next
+        if styles[row].hidden() {
+            flow.next = after_subtree(doc, row)
+            continue
+        }
+        if doc.nodes[row].tag == "caption" {
+            y += flow.block(doc, styles, fonts, left, y, width, depth, link, Allocation {})?
+            continue
+        }
+        flow.fragment(doc, row, y)
+        if doc.nodes[row].tag != "tr" {
+            flow.next += 1
+            continue
+        }
+        let col = 0u64
+        let x = 0u64
+        let inner = width - 2 * gap
+        let at = row + 1
+        cells.clear()
+        while at < doc.nodes.len() && doc.nodes[at].parent == row {
+            let node = at
+            at = after_subtree(doc, node)
+            if styles[node].hidden() { continue }
+            let span = (doc.nodes[node].colspan ?? 1).to_u64()
+            let size = gap * (span - 1)
+            for i in col..col + span { size += columns[i].width }
+            cells.push(Cell { node, width: size, x: if style.rtl { inner - x - size } else { x } })
+            x += size + gap
+            col += span
+        }
+        y += flow.table_row(doc, styles, fonts, cells, left + gap, y, inner, depth + 1, link)?
+        y += gap
+        flow.next = at
+    }
+    y - top
+}

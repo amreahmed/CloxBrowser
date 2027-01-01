@@ -24,7 +24,7 @@ fn Script.take_keyword(mut s: Script, word: str) -> bool fails { RenderError } {
 }
 
 // Keep argument vectors bounded for ordinary and constructed calls alike.
-priv const MAX_ARGUMENTS: u64 = 64
+const MAX_ARGUMENTS: u64 = 64
 
 fn Script.arguments(mut s: Script, doc: Document, consumed: u64 = 0) -> Vec<ScriptValue> fails { RenderError } {
     let args: Vec<ScriptValue> = []
@@ -46,7 +46,7 @@ enum CallForm { Call, NewWithParens, NewWithoutParens }
 // A constructed function receives a fresh object even when held in a map.
 fn Script.construct_member(mut s: Script, doc: Document, move callee: ScriptValue) -> ScriptValue fails { RenderError } {
     while s.property_key(doc, false)? is .Some(key) {
-        callee = s.get_property(callee, key)?
+        callee = s.get_property(doc, callee, key)?
     }
     if s.take_optional(.Window)? { fail .ScriptSyntax }
     let args: Vec<ScriptValue> = if s.take('(')? { s.arguments(doc)? } else { [] }
@@ -56,14 +56,23 @@ fn Script.construct_member(mut s: Script, doc: Document, move callee: ScriptValu
 
 priv fn Script.construct_value(mut s: Script, doc: Document, move callee: ScriptValue, move args: Vec<ScriptValue>)
         -> ScriptValue fails { RenderError } {
+    if callee is .Bound(id) {
+        let bound = s.bound_call(id, move args)?
+        callee = move bound.target
+        args = move bound.args
+    }
     if callee is .RegExp { return s.construct_regexp(move args, true)? }
+    if callee is .ObjectCtor { return s.box_object(move args)? }
+    if callee is .ArrayCtor { return s.construct_array(move args)? }
+    if callee is .StringCtor { return s.make_primitive("String", true, move args)? }
     if callee is .ErrorType(kind) { return s.construct_error(kind, move args)? }
     if !(callee is .Function { .. }) { return s.raise("TypeError", "TypeError")? }
     s.charge(callee)?
-    let receiver = s.allocate_object(ScriptObject { props: Map.new() })?
+    let prototype = s.constructor_parent(callee)?
+    let receiver = s.allocate_object(ScriptObject { props: Map.new(), prototype })?
     let result = s.call_with_args(doc, move callee, move args, receiver.clone())?
     match result {
-        .Undefined | .Null | .Boolean(_) | .Text(_) | .Number(_) | .Decimal(_) | .NaN => receiver,
+        .Undefined | .Null | .Boolean(_) | .Text(_) | .Number(_) | .Decimal(_) | .NaN | .Symbol(_) => receiver,
         _ => result,
     }
 }
@@ -87,22 +96,20 @@ fn Script.construct(mut s: Script, doc: Document, name: str, form: CallForm)
     if move target is .Some(callee) {
         return s.construct_value(doc, move callee, move args)?
     }
-    if name == "Array" { return s.construct_array(move args)? }
     if name == "Worker" && with_new {
         if !doc.policy.data_workers || args.len() != 1 { fail .UnsupportedScript }
         let .Text(url) = args[0] else { fail .UnsupportedScript }
         return s.new_worker(url)?
     }
+    s.make_primitive(name, with_new, move args)?
+}
+
+priv fn Script.make_primitive(mut s: Script, name: str, with_new: bool, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
     let value = if args.is_empty() { ScriptValue.Undefined } else { args[0].clone() }
-    if name == "Object" {
-        if value.nullish() {
-            return s.allocate_object(ScriptObject { props: Map.new() })?
-        }
-        if value is .Object(_) || value is .Window || value is .Element(_) || value is .Elements(_)
-                || value.callable() || value is .Event(_) {
-            return value
-        }
-        return s.allocate_object(ScriptObject { props: Map.new(), boxed: .Some(move value) })?
+    let symbol = value is .Symbol(_) || (value is .Object(id) && s.objects[id].boxed is .Some(.Symbol(_)))
+    if symbol && (name == "Number" || (name == "String" && (with_new || value is .Object(_)))) {
+        return s.raise("TypeError", "TypeError")?
     }
     let primitive = match name {
         "Boolean" => ScriptValue.Boolean(value.truthy()),
@@ -126,7 +133,7 @@ fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails {
             let args = s.arguments(doc)?
             return s.eval_code(doc, move args, true)?
         }
-        let callee = if s.skipping() { ScriptValue.Undefined } else { binding.value.clone() }
+        let callee = if s.skipping() && !(binding.value is .TimerFn(_)) { ScriptValue.Undefined } else { binding.value.clone() }
         return s.call(doc, move callee)?
     }
     if name == "queueMicrotask" { return s.queue_microtask(doc)? }
@@ -134,7 +141,7 @@ fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails {
         s.post_message(doc, id, true)?
         return .Undefined
     }
-    if name == "Boolean" || name == "String" || name == "Number" || name == "Object" || name == "Array" {
+    if name == "Boolean" || name == "Number" {
         return s.construct(doc, name, .Call)?
     }
     if !s.skipping() || (s.mode == .CheckCallback && !s.hoist_scan) { fail .UnsupportedScript }
@@ -143,6 +150,23 @@ fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails {
 
 fn Script.call(mut s: Script, doc: Document, move callee: ScriptValue, move receiver: ScriptValue = .Undefined)
         -> ScriptValue fails { RenderError } {
+    if callee is .TimerFn(name) && (name == "setTimeout" || name == "setInterval") {
+        return s.schedule(doc, name == "setInterval")?
+    }
+    // The syntax pass cannot resolve a timer obtained from a parameter or
+    // member. Still check its inline arrow before parsing the remaining args.
+    if s.skipping() && callee is .Undefined {
+        let start = s.at
+        if s.inline_params(false, 1)? is .Some(params) {
+            let param = params.pop() ?? ""
+            let _ = s.callback_body(doc, param, !s.source.matches_at(s.at, "{"))?
+            if s.take(')')? { return .Undefined }
+            if !s.take(',')? { fail .UnsupportedScript }
+            let _ = s.arguments(doc, 1)?
+            return .Undefined
+        }
+        s.at = start
+    }
     let args = s.arguments(doc)?
     if s.skipping() { return .Undefined }
     s.call_with_args(doc, move callee, move args, move receiver)?
@@ -159,10 +183,34 @@ fn Script.explicit_call(mut s: Script, doc: Document, move target: ScriptValue)
 fn Script.call_with_args(mut s: Script, doc: Document, move callee: ScriptValue,
                          move args: Vec<ScriptValue>, move receiver: ScriptValue = .Undefined)
         -> ScriptValue fails { RenderError } {
+    if callee is .Bound(id) {
+        let bound = s.bound_call(id, move args)?
+        callee = move bound.target
+        receiver = move bound.receiver
+        args = move bound.args
+    }
+    if callee is .Bind { return s.create_bound(move receiver, move args)? }
+    if callee is .TimerFn(name) { return s.timer_call(name, move args)? }
     if callee is .ErrorType(kind) { return s.construct_error(kind, move args)? }
+    if callee is .Apply { return s.apply_function(doc, move receiver, move args)? }
+    if callee is .SymbolCtor { return s.make_symbol(move args, false)? }
+    if callee is .SymbolFn(method) { return s.symbol_call(method, move receiver, move args)? }
     if callee is .Eval { return s.eval_code(doc, move args, false)? }
     if callee is .RegExp { return s.construct_regexp(move args, false)? }
     if callee is .RegExpFn(method) { return s.regexp_call(doc, method, receiver, move args)? }
+    if callee is .ObjectCtor { return s.box_object(move args)? }
+    if callee is .ObjectFn(method) { return s.object_call(doc, method, receiver, move args)? }
+    if callee is .MathFn(name) { return s.math_call(name, move args)? }
+    if callee is .ArrayCtor { return s.construct_array(move args)? }
+    if callee is .ArrayFn(name) { return s.array_call(doc, name, move receiver, move args)? }
+    if callee is .StringCtor { return s.make_primitive("String", false, move args)? }
+    if callee is .FromCharCode { return s.from_char_code(move args)? }
+    if callee is .PerformanceNow {
+        // Use the same page-relative timestamp as the timer queue, sampled
+        // once per task. Page load runs at time zero.
+        if receiver is .Object(id) && s.objects[id].performance { return numeric_result(s.now_ms.to_f64()) }
+        return s.raise("TypeError", "TypeError")?
+    }
     if callee is .Resolver { target, reject } {
         let value = args.try_remove(0) ?? ScriptValue.Undefined
         s.resolve_once(target, reject, move value)?
@@ -368,8 +416,8 @@ fn Script.step(mut s: Script) fails { RenderError } {
         s.web_checks_left = .Some(remaining - 1)
         return
     }
-    if s.statements >= 256 { fail .Limit }
-    s.statements += 1
+    if s.steps_left == 0 { fail .Limit }
+    s.steps_left -= 1
 }
 
 fn Script.branch(mut s: Script, doc: Document, enabled: bool) fails { RenderError } {
@@ -686,7 +734,7 @@ priv fn Script.hoist_functions(mut s: Script, doc: Document, brace: bool) -> boo
     let scan = Script {
         source: std.mem.take(mut s.source), at: s.at, mode: s.mode, worker_id: s.worker_id,
         globals: empty, bindings: Map.new(), locals: Map.new(), writes: Map.new(), listeners: [],
-        skip_effects: true, hoist_scan: true, statements: s.statements, web_checks_left: s.web_checks_left,
+        skip_effects: true, hoist_scan: true, steps_left: s.steps_left, web_checks_left: s.web_checks_left,
         bytes_left: s.bytes_left, nesting: s.nesting, depth: s.depth, calls: s.calls,
     }
     let result = try scan.find_functions(doc, brace)

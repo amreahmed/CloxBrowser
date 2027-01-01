@@ -69,10 +69,29 @@ fn ScriptValue.as_text(move value: ScriptValue) -> str {
         .Elements(_) => "[object NodeList]",
         .Event(_) => "[object Event]",
         .Function { body, .. } => body,
+        .TimerFn(name) => "function $name() { [native code] }",
+        .Apply => "function apply() { [native code] }",
+        .Bind => "function bind() { [native code] }",
+        .Bound(_) => "function () { [native code] }",
+        .Symbol(symbol) => symbol.display(),
+        .SymbolCtor => "function Symbol() { [native code] }",
+        .SymbolPrototype => "[object Symbol]",
+        .SymbolFn(method) => "function ${method.name()}() { [native code] }",
         .Eval => "function eval() { [native code] }",
         .RegExp => "function RegExp() { [native code] }",
         .RegExpPrototype => "/(?:)/",
         .RegExpFn(method) => "function ${method.name()}() { [native code] }",
+        .ObjectCtor => "function Object() { [native code] }",
+        .ObjectPrototype => "[object Object]",
+        .ObjectFn(method) => "function ${method.name()}() { [native code] }",
+        .Math => "[object Math]",
+        .MathFn(name) => "function $name() { [native code] }",
+        .ArrayCtor => "function Array() { [native code] }",
+        .ArrayPrototype => "",
+        .ArrayFn(name) => "function $name() { [native code] }",
+        .StringCtor => "function String() { [native code] }",
+        .FromCharCode => "function fromCharCode() { [native code] }",
+        .PerformanceNow => "function now() { [native code] }",
         .Resolver { .. } => "function () { [native code] }",
         .Object(_) => "[object Object]",
         .Window => "[object Window]",
@@ -84,9 +103,14 @@ fn ScriptValue.nullish(value: ScriptValue) -> bool {
 }
 
 fn ScriptValue.callable(value: ScriptValue) -> bool {
+    if value is .TimerFn(_) || value is .Apply || value is .Bind || value is .Bound(_) { return true }
+    if value is .SymbolCtor || value is .SymbolFn(_) { return true }
     if value is .ErrorType(kind) { return is_js_error(kind) }
     value is .Function { .. } || value is .Resolver { .. } || value is .Eval
         || value is .RegExp || value is .RegExpFn(_)
+        || value is .ObjectCtor || value is .ObjectFn(_)
+        || value is .MathFn(_) || value is .ArrayCtor || value is .ArrayFn(_)
+        || value is .StringCtor || value is .FromCharCode || value is .PerformanceNow
 }
 
 fn ScriptValue.truthy(value: ScriptValue) -> bool {
@@ -101,6 +125,7 @@ fn ScriptValue.truthy(value: ScriptValue) -> bool {
 
 priv fn ScriptValue.type_name(value: ScriptValue) -> str {
     match value {
+        .Symbol(_) => "symbol",
         .Text(_) => "string",
         .Number(_) | .Decimal(_) | .NaN => "number",
         .Boolean(_) => "boolean",
@@ -140,10 +165,29 @@ fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     if a is .Element(x) && b is .Element(y) { return x == y }
     if a is .Object(x) && b is .Object(y) { return x == y }
     if a is .Window && b is .Window { return true }
+    if a is .TimerFn(x) && b is .TimerFn(y) { return x == y }
+    if a is .Apply && b is .Apply { return true }
+    if a is .Bind && b is .Bind { return true }
+    if a is .Bound(x) && b is .Bound(y) { return x == y }
+    if a is .Symbol(x) && b is .Symbol(y) { return x == y }
+    if a is .SymbolCtor && b is .SymbolCtor { return true }
+    if a is .SymbolPrototype && b is .SymbolPrototype { return true }
+    if a is .SymbolFn(x) && b is .SymbolFn(y) { return x == y }
     if a is .Eval && b is .Eval { return true }
     if a is .RegExp && b is .RegExp { return true }
     if a is .RegExpPrototype && b is .RegExpPrototype { return true }
     if a is .RegExpFn(x) && b is .RegExpFn(y) { return x == y }
+    if a is .ObjectCtor && b is .ObjectCtor { return true }
+    if a is .ObjectPrototype && b is .ObjectPrototype { return true }
+    if a is .ObjectFn(x) && b is .ObjectFn(y) { return x == y }
+    if a is .Math && b is .Math { return true }
+    if a is .MathFn(x) && b is .MathFn(y) { return x == y }
+    if a is .ArrayCtor && b is .ArrayCtor { return true }
+    if a is .ArrayPrototype && b is .ArrayPrototype { return true }
+    if a is .ArrayFn(x) && b is .ArrayFn(y) { return x == y }
+    if a is .StringCtor && b is .StringCtor { return true }
+    if a is .FromCharCode && b is .FromCharCode { return true }
+    if a is .PerformanceNow && b is .PerformanceNow { return true }
     if a is .Function { id: x, .. } && b is .Function { id: y, .. } { return x == y }
     if a is .Resolver { target: x, reject: p } && b is .Resolver { target: y, reject: q } {
         return x == y && p == q
@@ -164,29 +208,38 @@ fn bitwise_operator(op: str) -> bool {
 
 priv fn Script.has_property(mut s: Script, move left: ScriptValue, target: ScriptValue) -> ScriptValue fails { RenderError } {
     if target.nullish() || target is .Boolean(_) || target is .Text(_) || target is .Number(_)
-            || target is .Decimal(_) || target is .NaN {
+            || target is .Decimal(_) || target is .NaN || target is .Symbol(_) {
         return s.raise("TypeError", "TypeError")?
     }
-    let key = s.primitive(move left).as_text()
+    let key = s.property_name(move left)
     check_key(key)?
     if target is .Window {
-        if key == "document" || key == "navigator" || key == "undefined" || key == "NaN" || key == "Infinity" {
+        if key == "document" || host_object(key) || key == "undefined" || key == "NaN" || key == "Infinity" {
             return .Boolean(true)
         }
         return .Boolean((try s.binding(key, true)) is .Ok(_))
     }
-    let .Object(id) = target else { fail .UnsupportedScript }
-    let object = s.objects[id]
-    if object.string_key(key) { return .Boolean(true) }
-    if object.regexp is .Some(re) && re.property(key) is .Some(_) { return .Boolean(true) }
-    // An explicitly stored undefined still occupies an array slot.
-    .Boolean((key == "length" && object.length is .Some(_)) || object.props.contains(key))
+    .Boolean(s.property_exists(target, key)?)
 }
 
 fn Script.operate(mut s: Script, op: str, move left: ScriptValue, move right: ScriptValue) -> ScriptValue fails { RenderError } {
     if op == "in" { return s.has_property(move left, right)? }
     if op == "instanceof" {
+        if right is .Bound(id) {
+            let bound = s.objects[id].bound ?? fail .UnsupportedScript
+            right = bound.target.clone()
+        }
+        if right is .SymbolCtor { return .Boolean(s.inherits(left, .Symbol)?) }
         if right is .RegExp { return .Boolean(left is .Object(id) && s.objects[id].regexp is .Some(_)) }
+        if right is .ObjectCtor { return .Boolean(s.inherits(left, .Standard)?) }
+        if right is .ArrayCtor { return .Boolean(s.inherits(left, .Array)?) }
+        if right is .StringCtor { return .Boolean(left is .Object(id) && s.objects[id].boxed is .Some(.Text(_))) }
+        if right is .Function { .. } {
+            let prototype = s.function_prototype(right)?
+            let .Some(parent) = s.parent_of_value(prototype)? else { return s.raise("TypeError", "TypeError")? }
+            if parent == .Null { return s.raise("TypeError", "TypeError")? }
+            return .Boolean(s.inherits(left, parent)?)
+        }
         let .ErrorType(name) = right else { fail .UnsupportedScript }
         if left is .Object(id) {
             let kind = s.objects[id].exception
@@ -199,14 +252,17 @@ fn Script.operate(mut s: Script, op: str, move left: ScriptValue, move right: Sc
         left = s.primitive(move left)
         right = s.primitive(move right)
     }
+    if op == "==" || op == "!=" || op == "===" || op == "!==" {
+        let same = equal_values(left, right, op.len() == 3)
+        return .Boolean(if op.byte(0) == '!' { !same } else { same })
+    }
+    if left is .Symbol(_) || right is .Symbol(_) {
+        return s.raise("TypeError", "TypeError")?
+    }
     if op == "+" && (left is .Text(_) || right is .Text(_)) {
         let text = left.as_text()
         text.push(right.as_text())
         return .Text(move text)
-    }
-    if op == "==" || op == "!=" || op == "===" || op == "!==" {
-        let same = equal_values(left, right, op.len() == 3)
-        return .Boolean(if op.byte(0) == '!' { !same } else { same })
     }
     if op == "<" || op == ">" || op == "<=" || op == ">=" {
         if left is .NaN || right is .NaN { return .Boolean(false) }
@@ -273,6 +329,7 @@ fn Script.enter(mut s: Script) fails { RenderError } {
 // Reads of earlier results count against the same task budget as literals.
 fn Script.charge(mut s: Script, value: ScriptValue) fails { RenderError } {
     let bytes = match value {
+        .Symbol(symbol) => symbol.bytes() + 17,
         .Text(text) => text.len(),
         .Elements(nodes) => nodes.len() * 8,
         .Function { params, body, .. } => {
@@ -302,7 +359,12 @@ priv fn Script.template_literal(mut s: Script, doc: Document) -> ScriptValue fai
         let item = s.comma_expression(doc)?
         if !s.take('}')? { fail .ScriptSyntax }
         if !s.skipping() {
-            let part = s.primitive(move item).as_text()
+            let primitive = s.primitive(move item)
+            if primitive is .Symbol(_) {
+                let _ = s.raise("TypeError", "TypeError")?
+                continue
+            }
+            let part = primitive.as_text()
             if text.len() + part.len() > s.bytes_left { fail .Limit }
             text.push(part)
         }
@@ -388,15 +450,6 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
         return s.construct(doc, constructor, .NewWithoutParens)?
     }
     if name == "Promise" && (try s.binding(name)) is .Err(_) { return s.promise_static(doc)? }
-    if name == "String" && !s.skipping() && (try s.binding(name)) is .Err(_) && s.take('.')? {
-        return s.string_static(doc)?
-    }
-    if name == "Math" && !s.skipping() && (try s.binding(name)) is .Err(_) && s.take('.')? {
-        if s.name()? != "random" || !s.take('(')? { fail .UnsupportedScript }
-        let _ = s.arguments(doc)?
-        if s.skipping() { return .Undefined }
-        return numeric_result(s.random.unit())
-    }
     if name == "Number" && (try s.binding(name)) is .Err(_) && s.take('.')? {
         return match s.name()? {
             "NaN" => .NaN,
@@ -410,7 +463,10 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
             _ => fail .UnsupportedScript,
         }
     }
-    if name == "setTimeout" || name == "setInterval" { return s.schedule(doc, name == "setInterval")? }
+    if name == "setTimeout" || name == "setInterval" || name == "clearTimeout" || name == "clearInterval" {
+        if s.worker_id is .Some(_) { fail .UnsupportedScript }
+        return s.binding(name)?.value.clone()
+    }
     if name == "localStorage" || name == "sessionStorage" {
         return s.storage_call(doc, name == "localStorage")?
     }
@@ -421,8 +477,10 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     if reserved_name(name) { fail .UnsupportedScript }
     if s.take('(')? { return s.invoke(doc, name)? }
     if s.skipping() { return .Undefined }
-    if name == "navigator" && (try s.binding(name)) is .Err(_) { return s.navigator()? }
-    let .Ok(binding) = try s.binding(name) else { return s.raise("ReferenceError", "ReferenceError")? }
+    let .Ok(binding) = try s.binding(name) else {
+        if host_object(name) { return s.load_host_object(name)? }
+        return s.raise("ReferenceError", "ReferenceError")?
+    }
     binding.value.clone()
 }
 
@@ -460,7 +518,12 @@ struct Update {
 
 priv fn Script.increment(mut s: Script, move old: ScriptValue, op: str, postfix: bool)
         -> Update fails { RenderError } {
-    let previous = numeric_result(s.primitive(move old).numeric()?)
+    let primitive = s.primitive(move old)
+    if primitive is .Symbol(_) {
+        let _ = s.raise("TypeError", "TypeError")?
+        return Update { stored: .Undefined, result: .Undefined }
+    }
+    let previous = numeric_result(primitive.numeric()?)
     let stored = s.operate(op, previous.clone(), .Number(1))?
     let result = if postfix { move previous } else { stored.clone() }
     Update { stored: move stored, result: move result }
@@ -509,6 +572,27 @@ priv fn Script.grouped_eval(mut s: Script, start: u64) -> bool fails { RenderErr
     reference
 }
 
+// typeof permits a missing identifier, including one wrapped in parentheses.
+// Reading a property, calling a function or updating the operand still has
+// to evaluate the reference normally and can raise ReferenceError.
+priv fn Script.unresolved_operand(mut s: Script) -> bool fails { RenderError } {
+    let depth = 0u64
+    while s.take('(')? {
+        depth += 1
+        if depth + s.nesting >= 48 { fail .Limit }
+    }
+    if !s.starts_name() { return false }
+    let name = s.name()?
+    if reserved_name(name) || is_js_error(name) || name == "DOMException" || name == "Infinity"
+            || host_object(name) || (try s.binding(name)) is .Ok(_) { return false }
+    for i in 0..depth {
+        if !s.take(')')? { return false }
+    }
+    s.skip()?
+    !s.at_update() && !s.source.matches_at(s.at, ".") && !s.source.matches_at(s.at, "?.")
+        && !s.source.matches_at(s.at, "[") && !s.source.matches_at(s.at, "(")
+}
+
 priv fn Script.prefix(mut s: Script, doc: Document, context: MemberContext) -> ScriptValue fails { RenderError } {
     s.skip()?
     if s.take('(')? {
@@ -525,14 +609,25 @@ priv fn Script.prefix(mut s: Script, doc: Document, context: MemberContext) -> S
     if s.take('~')? {
         let value = s.binary(doc, PREFIX_PRECEDENCE)?
         if s.skipping() { return .Undefined }
-        let bits = s.primitive(move value).int32()?
+        let primitive = s.primitive(move value)
+        if primitive is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+        let bits = primitive.int32()?
         return .Number((~bits).to_i64())
     }
     if s.take_keyword("void")? {
         let _ = s.binary(doc, PREFIX_PRECEDENCE)?
         return .Undefined
     }
-    if s.take_keyword("typeof")? { return .Text(s.binary(doc, PREFIX_PRECEDENCE)?.type_name()) }
+    if s.take_keyword("typeof")? {
+        let start = s.at
+        if s.unresolved_operand()? {
+            s.count_term()?
+            s.charge(.Undefined)?
+            return .Text("undefined")
+        }
+        s.at = start
+        return .Text(s.binary(doc, PREFIX_PRECEDENCE)?.type_name())
+    }
     if s.take_keyword("delete")? {
         s.count_term()?
         let base = s.atom(doc)?
@@ -550,7 +645,9 @@ priv fn Script.prefix(mut s: Script, doc: Document, context: MemberContext) -> S
     if negative || s.take('+')? {
         let value = s.binary(doc, PREFIX_PRECEDENCE)?
         if s.skipping() { return .Undefined }
-        let n = s.primitive(move value).numeric()?
+        let primitive = s.primitive(move value)
+        if primitive is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+        let n = primitive.numeric()?
         return numeric_result(if negative { -n } else { n })
     }
     s.count_term()?

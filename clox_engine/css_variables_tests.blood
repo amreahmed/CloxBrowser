@@ -1,0 +1,87 @@
+namespace clox_engine
+
+test "web CSS variables resolve forward references, specificity and case-sensitive names" {
+    let css = expand_css_variables(r#"p{color:var(--ink);background:VAR(--Ink);padding:var(--space)}
+        :root, .theme {--ink:var(--base);--Ink:white;--space:3px !important}
+        html {--ink:red;--space:9px}
+        :root {--base:blue;--base:#123456;--space:12px}
+        .card {--ink:green}"#)
+    assert css.starts_with("p{color:#123456;background:white;padding:3px}")
+}
+
+test "web CSS variables keep quoted text intact and accept nested or empty fallbacks" {
+    let css = expand_css_variables(r#":root{--r:8;--invalid:initial}
+        .x{content:"var(--r);";color:var(--invalid, var(--none, rgb(var(--r), 9, 10)));padding:var(--gap,)0}"#)
+    assert css.ends_with(r#".x{content:"var(--r);";color:rgb(8, 9, 10);padding:0}"#)
+    assert expand_css_variables("p{color:var(--missing, blue)}") == "p{color:blue}"
+}
+
+test "web CSS variables invalidate cycles and permit fallbacks outside the cycle" {
+    let css = expand_css_variables(r#":root {
+        --a:var(--b, red); --b:var(--a, blue); --ok:var(--a, green);
+        --known:black; --self:var(--known, var(--self))
+    }p{color:var(--ok);background:var(--self, white);border:var(--b, gray)}"#)
+    assert css.ends_with("p{color:green;background:white;border:gray}")
+}
+
+test "web CSS variables only use active stylesheet groups" {
+    let css = expand_css_variables(r#"@layer palette {@media screen {:root{--text:blue}}}
+        @media print {:root{--text:black}}
+        @media (prefers-color-scheme:dark) {:root{--text:white}}
+        p{color:var(--text)}"#)
+    assert css.ends_with("p{color:blue}")
+}
+
+test "web CSS variables bound growing substitutions and retain unrelated declarations" {
+    let css = ":root{--n0:x;"
+    for i in 0..20 {
+        let next = i + 1
+        css.push("--n$next:var(--n$i)var(--n$i);")
+    }
+    css.push("}a{width:var(--n20, 4px);color:blue}")
+    assert expand_css_variables(css).ends_with("a{width:4px;color:blue}")
+    let large = "x".repeat(4096)
+    let repeated = "a{color:var(--wide)}".repeat(260)
+    let expanded = expand_css_variables(":root{--wide:$large}$repeated p{padding:2px}")
+    assert expanded.len() <= MAX_WEB_CSS_BYTES && expanded.ends_with("p{padding:2px}")
+}
+
+test "web CSS variables integrate with stylesheet parsing across style tags" {
+    let page = prepare_web(r#"<style>p{color:var(--ink);padding:var(--pad,var(--space, 2px))}</style>
+        <style>:root{--ink:#123456;--space:7px}</style><p id=message>Hello</p>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let style = web_styles(doc)?[element_by_id(doc, "message") ?? 0]
+    assert style.color == 0x123456ff && style.padding == 7
+}
+
+test "web CSS variables select the palette matching the root element and screen mode" {
+    let source = r#"<html id="page" class="day" data-color-mode="auto" data-light-theme="light" data-dark-theme="dark">
+        <style>
+            [data-color-mode=light][data-light-theme=light],
+            [data-color-mode=auto][data-light-theme=light] { --fgColor-default:#1f2328 }
+            html.day { --bgColor-default:#fff }
+            :root { --fgColor-default:red; --bgColor-default:gray }
+            @media (prefers-color-scheme:dark) {
+                [data-color-mode=auto][data-dark-theme=dark] { --fgColor-default:white }
+            }
+            #page[data-light-theme="contrast"] { --fgColor-default:blue }
+            #page.day { --space:4px }
+            p { color:var(--fgColor-default); background:var(--bgColor-default); padding:var(--space) }
+        </style><body><p id=message>Hello</p></body></html>"#
+    for passive in [false, true] {
+        let page = if passive { prepare_static_web(source, clox_core.WebPolicy {})? } else { prepare_web(source)? }
+        let doc = finish_web(move page, [], WebStorage {})?
+        let style = web_styles(doc)?[element_by_id(doc, "message") ?? 0]
+        assert style.color == 0x1f2328ff && style.background == 0xffffffff && style.padding == 4
+    }
+}
+
+test "web CSS variables limit retained root attributes and decode theme values once" {
+    let large = "x".repeat(8192)
+    let page = prepare_web("<html data-payload='$large' data-theme='d&#97;y' data-theme='night'>
+        <style>[data-theme=day]{--ink:blue}[data-payload]{--ink:red}p{color:var(--ink)}</style>
+        <body><p id=sample>Text</p></body></html>")?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert !doc.root_data.contains("data-payload")
+    assert web_styles(doc)?[element_by_id(doc, "sample") ?? 0].color == 0x0000ffff
+}

@@ -1,0 +1,123 @@
+namespace clox_engine
+
+// Registered symbols have the same identity for a given key. Comparing the
+// key directly avoids retaining an unbounded table of inaccessible symbols.
+@derive(Eq)
+enum ScriptSymbol {
+    Local { id: u64, description: Option<str> },
+    Registered(str),
+    WellKnown(str),
+}
+
+@derive(Copy, Eq)
+enum SymbolMethod { For, KeyFor, ToString, ValueOf }
+
+fn SymbolMethod.name(method: SymbolMethod) -> str {
+    match method {
+        .For => "for",
+        .KeyFor => "keyFor",
+        .ToString => "toString",
+        .ValueOf => "valueOf",
+    }
+}
+
+fn ScriptSymbol.bytes(symbol: ScriptSymbol) -> u64 {
+    match symbol {
+        .Local { description: .Some(text), .. } => text.len(),
+        .Local { .. } => 0,
+        .Registered(key) | .WellKnown(key) => key.len(),
+    }
+}
+
+priv fn ScriptSymbol.description(symbol: ScriptSymbol) -> Option<str> {
+    match symbol {
+        .Local { description, .. } => description.clone(),
+        .Registered(key) => .Some(key.clone()),
+        .WellKnown(key) => .Some("Symbol.$key"),
+    }
+}
+
+fn ScriptSymbol.display(symbol: ScriptSymbol) -> str {
+    let label = symbol.description() ?? ""
+    "Symbol($label)"
+}
+
+// String property names beginning with NUL are escaped once on entry.
+// Symbol names use a disjoint prefix and never enter string enumeration.
+fn encode_key(move key: str) -> str {
+    if key.starts_with("\x00") { "\x00$key" } else { move key }
+}
+
+fn visible_key(move key: str) -> str {
+    if key.starts_with("\x00\x00") { key[1..].clone() } else { move key }
+}
+
+fn symbol_key(key: str) -> bool {
+    key.starts_with("\x00s")
+}
+
+fn Script.property_name(s: Script, move item: ScriptValue) -> str {
+    let value = s.primitive(move item)
+    if value is .Symbol(symbol) {
+        return match symbol {
+            .Local { id, .. } => "\x00sl$id",
+            .Registered(key) => "\x00sr$key",
+            .WellKnown(key) => "\x00sw$key",
+        }
+    }
+    encode_key(value.as_text())
+}
+
+fn symbol_static(key: str) -> ScriptValue {
+    match key {
+        "for" => .SymbolFn(.For),
+        "keyFor" => .SymbolFn(.KeyFor),
+        "prototype" => .SymbolPrototype,
+        "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "hasInstance" |
+        "isConcatSpreadable" | "match" | "matchAll" | "replace" | "search" | "species" |
+        "split" | "toPrimitive" | "toStringTag" | "unscopables" => .Symbol(.WellKnown(key.clone())),
+        _ => .Undefined,
+    }
+}
+
+fn symbol_prototype_key(key: str) -> bool {
+    key == "constructor" || key == "valueOf" || key == "toString" || key == "description"
+}
+
+fn symbol_property(value: ScriptValue, key: str) -> ScriptValue {
+    match key {
+        "constructor" => .SymbolCtor,
+        "valueOf" => .SymbolFn(.ValueOf),
+        "toString" => .SymbolFn(.ToString),
+        "description" => {
+            if value is .Symbol(symbol) && symbol.description() is .Some(label) { return .Text(move label) }
+            .Undefined
+        },
+        _ => .Undefined,
+    }
+}
+
+fn Script.make_symbol(mut s: Script, move args: Vec<ScriptValue>, registered: bool) -> ScriptValue fails { RenderError } {
+    let argument = s.primitive(args.try_remove(0) ?? ScriptValue.Undefined)
+    if argument is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+    if registered { return .Symbol(.Registered(argument.as_text())) }
+    let description: Option<str> = if argument is .Undefined { .None } else { .Some(argument.as_text()) }
+    if s.symbols == std.u64.MAX { fail .Limit }
+    s.symbols += 1
+    .Symbol(.Local { id: s.symbols, description: move description })
+}
+
+fn Script.symbol_call(mut s: Script, method: SymbolMethod, move receiver: ScriptValue, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    if method == .For { return s.make_symbol(move args, true)? }
+    if method == .KeyFor {
+        let argument = args.try_remove(0) ?? ScriptValue.Undefined
+        let .Symbol(symbol) = argument else { return s.raise("TypeError", "TypeError")? }
+        if symbol is .Registered(key) { return .Text(key.clone()) }
+        return .Undefined
+    }
+    let value = s.primitive(move receiver)
+    let .Symbol(symbol) = value else { return s.raise("TypeError", "TypeError")? }
+    if method == .ToString { return .Text(symbol.display()) }
+    value
+}

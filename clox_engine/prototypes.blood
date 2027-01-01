@@ -1,0 +1,341 @@
+namespace clox_engine
+
+// Ordinary objects share the built-in root without allocating an arena slot.
+// Explicit prototype links always point into the current realm's object arena.
+@derive(Copy, Eq)
+enum ObjectParent { Standard, Null, Parent(u64), RegExp, Symbol, Array }
+
+@derive(Copy, Eq)
+enum ObjectMethod {
+    Create, GetPrototypeOf, SetPrototypeOf, HasOwn, Keys,
+    HasOwnProperty, PropertyIsEnumerable, IsPrototypeOf, ToString, ValueOf,
+}
+
+fn ObjectMethod.name(method: ObjectMethod) -> str {
+    match method {
+        .Create => "create",
+        .GetPrototypeOf => "getPrototypeOf",
+        .SetPrototypeOf => "setPrototypeOf",
+        .HasOwn => "hasOwn",
+        .Keys => "keys",
+        .HasOwnProperty => "hasOwnProperty",
+        .PropertyIsEnumerable => "propertyIsEnumerable",
+        .IsPrototypeOf => "isPrototypeOf",
+        .ToString => "toString",
+        .ValueOf => "valueOf",
+    }
+}
+
+fn object_static(key: str) -> ScriptValue {
+    match key {
+        "prototype" => .ObjectPrototype,
+        "create" => .ObjectFn(.Create),
+        "getPrototypeOf" => .ObjectFn(.GetPrototypeOf),
+        "setPrototypeOf" => .ObjectFn(.SetPrototypeOf),
+        "hasOwn" => .ObjectFn(.HasOwn),
+        "keys" => .ObjectFn(.Keys),
+        _ => .Undefined,
+    }
+}
+
+fn object_builtin(key: str) -> ScriptValue {
+    match key {
+        "constructor" => .ObjectCtor,
+        "hasOwnProperty" => .ObjectFn(.HasOwnProperty),
+        "propertyIsEnumerable" => .ObjectFn(.PropertyIsEnumerable),
+        "isPrototypeOf" => .ObjectFn(.IsPrototypeOf),
+        "toString" => .ObjectFn(.ToString),
+        "valueOf" => .ObjectFn(.ValueOf),
+        _ => .Undefined,
+    }
+}
+
+fn Script.box_object(mut s: Script, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    let value = args.try_remove(0) ?? ScriptValue.Undefined
+    if value is .SymbolPrototype || value is .ArrayPrototype || value is .Math { return value }
+    if value.nullish() { return s.allocate_object(ScriptObject { props: Map.new() })? }
+    if value is .Object(_) || value is .Window || value is .Element(_) || value is .Elements(_)
+            || value.callable() || value is .Event(_) || value is .ObjectPrototype || value is .RegExpPrototype {
+        return value
+    }
+    let prototype = if value is .Symbol(_) { ObjectParent.Symbol } else { ObjectParent.Standard }
+    s.allocate_object(ScriptObject { props: Map.new(), prototype, boxed: .Some(move value) })?
+}
+
+// Function values are copied between bindings. Lazily allocate one shared
+// property bag per function identity, including for aliases and callbacks.
+fn Script.function_slot(mut s: Script, value: ScriptValue) -> u64 fails { RenderError } {
+    for i in 0..s.objects.len() {
+        if s.objects[i].function is .Some(owner) && equal_values(owner, value, true) { return i }
+    }
+    s.charge(value)?
+    allocate_slot(mut s.objects, ScriptObject { props: Map.new(), function: .Some(value.clone()) })?
+}
+
+fn Script.object_slot(mut s: Script, value: ScriptValue) -> u64 fails { RenderError } {
+    if value is .Object(id) { return id }
+    if value is .Bound(id) { return id }
+    if value is .Function { .. } || value is .ErrorType(_) { return s.function_slot(value)? }
+    fail .UnsupportedScript
+}
+
+fn Script.parent_of_value(mut s: Script, value: ScriptValue) -> Option<ObjectParent> fails { RenderError } {
+    if value is .Null { return .Some(.Null) }
+    if value is .ObjectPrototype { return .Some(.Standard) }
+    if value is .RegExpPrototype { return .Some(.RegExp) }
+    if value is .SymbolPrototype { return .Some(.Symbol) }
+    if value is .ArrayPrototype { return .Some(.Array) }
+    if value is .Object(_) || value is .Bound(_) || value is .Function { .. } || value is .ErrorType(_) {
+        return .Some(.Parent(s.object_slot(value)?))
+    }
+    .None
+}
+
+fn Script.function_prototype(mut s: Script, value: ScriptValue) -> ScriptValue fails { RenderError } {
+    let id = s.object_slot(value)?
+    s.owned_data(id, "prototype")?
+}
+
+priv fn Script.owned_data(mut s: Script, id: u64, key: str) -> ScriptValue fails { RenderError } {
+    let object = s.objects[id]
+    if key == "length" && object.length is .Some(n) { return .Number(n.to_i64()) }
+    if object.props.get_view(key) is .Some(item) {
+        let result = item.to_owned()
+        s.charge(result)?
+        return result
+    }
+    if object.boxed is .Some(.Text(text)) { return string_property(text, key)? }
+    s.default_prototype(id)?
+}
+
+fn Script.constructor_parent(mut s: Script, value: ScriptValue) -> ObjectParent fails { RenderError } {
+    let prototype = s.function_prototype(value)?
+    if prototype is .Null { return .Standard }
+    s.parent_of_value(prototype)? ?? ObjectParent.Standard
+}
+
+priv fn Script.default_prototype(mut s: Script, id: u64) -> ScriptValue fails { RenderError } {
+    let owner = s.objects[id].function ?? fail .UnsupportedScript
+    if s.objects[id].props.len() >= 256 { fail .Limit }
+    s.charge(owner)?
+    let object = ScriptObject { props: Map.new(), hidden_constructor: true }
+    object.props.insert("constructor", owner.clone())
+    let prototype = s.allocate_object(move object)?
+    s.objects[id].props.insert("prototype", prototype.clone())
+    prototype
+}
+
+fn ScriptObject.owns(object: ScriptObject, key: str) -> bool {
+    object.props.contains(key) || (key == "length" && object.length is .Some(_))
+        || (key == "prototype" && object.function is .Some(_)) || object.string_key(key)
+}
+
+fn ScriptObject.enumerable(object: ScriptObject, key: str) -> bool {
+    if object.descriptors.get_view(key) is .Some(desc) { return desc.enumerable }
+    if object.hidden_constructor && key == "constructor" { return false }
+    if object.function is .Some(_) && key == "prototype" { return false }
+    if object.regexp is .Some(_) && key == "lastIndex" { return false }
+    if !object.exception.is_empty() && (key == "name" || key == "message") { return false }
+    if key == "length" && (object.length is .Some(_) || object.string_key(key)) { return false }
+    object.owns(key)
+}
+
+// The first matching slot wins even when its stored value is undefined.
+// setPrototypeOf prevents cycles, and the arena bounds every walk.
+priv fn Script.property_source(s: Script, id: u64, key: str) -> ObjectParent {
+    let current = id
+    for i in 0..s.objects.len() {
+        let object = s.objects[current]
+        if object.owns(key) { return .Parent(current) }
+        let .Parent(next) = object.prototype else { return object.prototype }
+        current = next
+    }
+    .Null
+}
+
+fn Script.property_owner(s: Script, id: u64, key: str) -> Option<u64> {
+    if s.property_source(id, key) is .Parent(owner) { return .Some(owner) }
+    .None
+}
+
+fn Script.object_property(mut s: Script, doc: Document, receiver: ScriptValue, id: u64, key: str)
+        -> ScriptValue fails { RenderError } {
+    let source = s.property_source(id, key)
+    if source is .Parent(owner) {
+        if s.objects[owner].descriptors.get_view(key) is .Some(desc) && desc.accessor {
+            let getter = desc.getter.clone()
+            return s.call_accessor(doc, receiver, move getter, [])?
+        }
+        return s.owned_data(owner, key)?
+    }
+    if source == .Null { return .Undefined }
+    if source == .Array {
+        let result = array_builtin(key)
+        if !(result is .Undefined) { return result }
+    }
+    if source == .Symbol {
+        let value = s.objects[id].boxed ?? ScriptValue.Undefined
+        if key == "description" && !(value is .Symbol(_)) { return s.raise("TypeError", "TypeError")? }
+        let result = symbol_property(value, key)
+        if !(result is .Undefined) { return result }
+    }
+    if s.objects[id].regexp is .Some(re) && re.property(key) is .Some(result) {
+        s.charge(result)?
+        return result
+    }
+    if source == .RegExp && (ScriptPattern { pattern: "", flags: "" }).property(key) is .Some(result) {
+        return result
+    }
+    object_builtin(key)
+}
+
+fn Script.property_exists(mut s: Script, target: ScriptValue, key: str) -> bool fails { RenderError } {
+    if target is .Math { return !(math_property(key) is .Undefined) }
+    if target is .ArrayCtor { return !(array_static(key) is .Undefined) }
+    if target is .ArrayPrototype { return !(array_builtin(key) is .Undefined) || !(object_builtin(key) is .Undefined) }
+    if target is .SymbolCtor { return !(symbol_static(key) is .Undefined) }
+    if target is .SymbolPrototype { return symbol_prototype_key(key) || !(object_builtin(key) is .Undefined) }
+    if target is .ObjectCtor { return !(object_static(key) is .Undefined) }
+    if target is .ObjectPrototype { return !(object_builtin(key) is .Undefined) }
+    let id = s.object_slot(target)?
+    let source = s.property_source(id, key)
+    if source is .Parent(_) { return true }
+    if source == .Null { return false }
+    if source == .Array && !(array_builtin(key) is .Undefined) { return true }
+    if source == .Symbol && symbol_prototype_key(key) { return true }
+    if s.objects[id].regexp is .Some(re) && re.property(key) is .Some(_) { return true }
+    !(object_builtin(key) is .Undefined)
+}
+
+priv fn Script.parent_value(s: Script, parent: ObjectParent) -> ScriptValue {
+    match parent {
+        .Null => .Null,
+        .Standard => .ObjectPrototype,
+        .RegExp => .RegExpPrototype,
+        .Symbol => .SymbolPrototype,
+        .Array => .ArrayPrototype,
+        .Parent(id) if s.objects[id].bound is .Some(_) => .Bound(id),
+        .Parent(id) => if s.objects[id].function is .Some(value) { value.clone() } else { .Object(id) },
+    }
+}
+
+priv fn Script.parent_link(s: Script, current: ObjectParent) -> ObjectParent {
+    match current {
+        .Parent(id) => s.objects[id].prototype,
+        .RegExp | .Symbol | .Array => .Standard,
+        .Standard | .Null => .Null,
+    }
+}
+
+fn Script.inherits(mut s: Script, value: ScriptValue, target: ObjectParent) -> bool fails { RenderError } {
+    let .Some(object) = s.parent_of_value(value)? else {
+        return target == .Standard && (value.callable() || value is .Window || value is .Element(_))
+    }
+    let cursor = s.parent_link(object)
+    while cursor != .Null {
+        if cursor == target { return true }
+        cursor = s.parent_link(cursor)
+    }
+    false
+}
+
+priv fn Script.change_parent(mut s: Script, move value: ScriptValue, next: ScriptValue)
+        -> ScriptValue fails { RenderError } {
+    let .Some(parent) = s.parent_of_value(next)? else { return s.raise("TypeError", "TypeError")? }
+    let .Some(object) = s.parent_of_value(value)? else { return value }
+    if s.parent_link(object) == parent { return value }
+    let .Parent(id) = object else { return s.raise("TypeError", "TypeError")? }
+    if parent == object || s.inherits(next, object)? { return s.raise("TypeError", "TypeError")? }
+    s.objects[id].prototype = parent
+    value
+}
+
+priv fn Script.owns_key(mut s: Script, value: ScriptValue, key: str, enumerable: bool) -> bool fails { RenderError } {
+    if value is .Math { return !enumerable && !(math_property(key) is .Undefined) }
+    if value is .ArrayCtor { return !enumerable && !(array_static(key) is .Undefined) }
+    if value is .ArrayPrototype { return !enumerable && !(array_builtin(key) is .Undefined) }
+    if value is .SymbolCtor { return !enumerable && !(symbol_static(key) is .Undefined) }
+    if value is .SymbolPrototype { return !enumerable && symbol_prototype_key(key) }
+    if value is .ObjectCtor { return !enumerable && !(object_static(key) is .Undefined) }
+    if value is .ObjectPrototype { return !enumerable && !(object_builtin(key) is .Undefined) }
+    if value is .Window { return host_object(key) || (try s.binding(key, true)) is .Ok(_) }
+    if value is .Text(text) {
+        if key == "length" { return !enumerable }
+        let index = std.num.parse_u64(key) ?? return false
+        return key == "$index" && index < utf16_length(text)
+    }
+    if !(value is .Object(_) || value is .Bound(_) || value is .Function { .. } || value is .ErrorType(_)) { return false }
+    let id = s.object_slot(value)?
+    if enumerable { s.objects[id].enumerable(key) } else { s.objects[id].owns(key) }
+}
+
+priv fn Script.own_keys(mut s: Script, value: ScriptValue) -> ScriptValue fails { RenderError } {
+    let keys: Vec<ScriptValue> = []
+    if value is .Text(text) {
+        let size = utf16_length(text)
+        if size > 256 { fail .Limit }
+        for i in 0..size { keys.push(.Text("$i")) }
+    } else if value is .Object(_) || value is .Bound(_) || value is .Function { .. } || value is .ErrorType(_) {
+        let id = s.object_slot(value)?
+        let names = s.objects[id].enumeration_keys(mut s.bytes_left)?
+        if names.len() > 256 { fail .Limit }
+        for (_, key) in move names { keys.push(.Text(visible_key(move key))) }
+    }
+    s.construct_array(move keys)?
+}
+
+priv fn Script.object_tag(s: Script, value: ScriptValue) -> str {
+    if value is .Symbol(_) || value is .SymbolPrototype { return "Symbol" }
+    if value is .Undefined { return "Undefined" }
+    if value is .Null { return "Null" }
+    if value is .Math { return "Math" }
+    if value is .ArrayPrototype { return "Array" }
+    if value is .Text(_) { return "String" }
+    if value is .Number(_) || value is .Decimal(_) || value is .NaN { return "Number" }
+    if value is .Boolean(_) { return "Boolean" }
+    if value.callable() { return "Function" }
+    if value is .Object(id) {
+        let object = s.objects[id]
+        if object.length is .Some(_) { return "Array" }
+        if object.regexp is .Some(_) { return "RegExp" }
+        if object.promise is .Some(_) { return "Promise" }
+        if object.performance { return "Performance" }
+        if !object.exception.is_empty() { return "Error" }
+        if object.boxed is .Some(primitive) { return s.object_tag(primitive) }
+    }
+    "Object"
+}
+
+fn Script.object_call(mut s: Script, doc: Document, method: ObjectMethod, receiver: ScriptValue, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    let first = args.try_remove(0) ?? ScriptValue.Undefined
+    let second = args.try_remove(0) ?? ScriptValue.Undefined
+    if method == .Create {
+        let .Some(prototype) = s.parent_of_value(first)? else { return s.raise("TypeError", "TypeError")? }
+        return s.create_with_properties(doc, prototype, second)?
+    }
+    if method == .ToString { return .Text("[object ${s.object_tag(receiver)}]") }
+    if method == .IsPrototypeOf {
+        if receiver.nullish() { return s.raise("TypeError", "TypeError")? }
+        let .Some(parent) = s.parent_of_value(receiver)? else { return .Boolean(false) }
+        return .Boolean(s.inherits(first, parent)?)
+    }
+    if method == .HasOwnProperty || method == .PropertyIsEnumerable || method == .ValueOf {
+        if receiver.nullish() { return s.raise("TypeError", "TypeError")? }
+        if method == .ValueOf { return s.primitive(receiver.clone()) }
+        let key = s.property_name(move first)
+        check_key(key)?
+        return .Boolean(s.owns_key(receiver, key, method == .PropertyIsEnumerable)?)
+    }
+    if first.nullish() { return s.raise("TypeError", "TypeError")? }
+    if method == .Keys { return s.own_keys(first)? }
+    if method == .SetPrototypeOf { return s.change_parent(move first, second)? }
+    if method == .GetPrototypeOf {
+        if first is .Symbol(_) { return .SymbolPrototype }
+        let .Some(object) = s.parent_of_value(first)? else { fail .UnsupportedScript }
+        return s.parent_value(s.parent_link(object))
+    }
+    let key = s.property_name(move second)
+    check_key(key)?
+    .Boolean(s.owns_key(first, key, false)?)
+}

@@ -72,21 +72,28 @@ fn Tab.page_text(tab: Tab, only_selection: bool) -> PageText {
     let last = std.num.max(s.anchor, s.focus)
     let start = 0u64
     let end = 0u64
-    let anchor = 0u64
     let previous = 0u64
     let newline = false
     let space = false
+    let hidden: Option<u64> = .None
     for index in 0..doc.nodes.len() {
         let node = doc.nodes[index]
-        if node.tag != "#text" {
-            if clox_engine.inline_anchor(doc, tab.page.styles, index) {
-                anchor = index
-            } else {
-                newline = true
-            }
+        // Responsive layouts often include two copies of the same links.
+        // Skip the whole subtree of a hidden element, as layout does.
+        if hidden is .Some(root) {
+            if node.parent >= root { continue }
+            hidden = .None
+        }
+        if tab.page.styles[index].hidden() {
+            hidden = .Some(index)
             continue
         }
-        let block = if anchor != 0 && node.parent == anchor { doc.nodes[anchor].parent } else { node.parent }
+        if node.tag != "#text" {
+            if !clox_engine.inline_element(doc, tab.page.styles, index) { newline = true }
+            continue
+        }
+        let block = node.parent
+        while clox_engine.inline_element(doc, tab.page.styles, block) { block = doc.nodes[block].parent }
         let preserve = tab.page.styles[index].preformatted
         for (offset, code) in node.text.char_indices() {
             let position = (index << 32) | offset

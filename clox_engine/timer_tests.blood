@@ -1,5 +1,78 @@
 namespace clox_engine
 
+test "timer aliases expose window methods and retain registration order across scripts" {
+    let doc = parse_local(r#"<script>
+        const later = window.setTimeout;
+        function schedule(f) { later(f, 0); }
+        if (typeof setTimeout !== 'function' || later !== self.setTimeout || !('clearInterval' in window)) throw 1;
+    </script><script>
+        schedule(function () { document.title += 'A'; });
+        later(() => { document.title += 'B'; });
+        window.setTimeout(() => { document.title += 'C'; }, 0);
+    </script>"#)?
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "ABC" && next_deadline(doc) is .None
+}
+
+test "timer aliases share cancellation ids and support call and bind" {
+    let doc = parse_local(r#"<script>
+        const cancel = self.clearTimeout;
+        const every = window.setInterval;
+        function write(text) { document.title += text; }
+        const handle = every(write, 16, 'A');
+        const once = setTimeout.bind(window, write, 20);
+        once('B');
+        clearInterval.call(window, setTimeout(write, 18, 'wrong'));
+        setTimeout(function () { cancel(handle); }, 24);
+    </script>"#)?
+    for time in [16u64, 20u64, 24u64] { let _ = run_task(mut doc, .Timer, time)? }
+    assert doc.title == "AB" && next_deadline(doc) is .None
+}
+
+test "timer aliases accept inline arrows in checked functions and callbacks" {
+    let doc = parse_local(r#"<script>
+        function start(later) {
+            later(() => {
+                window.setTimeout(text => { document.title = text; }, 2, 'ok');
+            }, 1);
+        }
+        start(window.setTimeout);
+    </script>"#)?
+    for time in [1u64, 3u64] { let _ = run_task(mut doc, .Timer, time)? }
+    assert doc.title == "ok"
+}
+
+test "performance follows task time across scripts, global aliases and callbacks" {
+    let page = prepare_web(r#"<script>
+        if (!('performance' in window) || typeof performance !== 'object') throw 'missing';
+        const clock = window.performance;
+        const started = clock.now();
+        if (self['performance'] !== performance || typeof clock.now !== 'function') throw 'identity';
+    </script><script>
+        function local(performance) { return performance; }
+        document.title = started + '/' + local(3);
+        setTimeout(() => { document.title += '/' + (performance.now() - started); }, 10);
+        setTimeout(() => { document.title += '/' + clock['now'](); }, 30);
+    </script>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert doc.title == "0/3"
+    let _ = run_task(mut doc, .Timer, 20)?
+    assert doc.title == "0/3/20"
+    let _ = run_task(mut doc, .Timer, 35)?
+    assert doc.title == "0/3/20/35"
+}
+
+test "performance now checks the receiver and supports explicit method calls" {
+    let doc = parse_local(r#"<script>
+        const read = performance.now;
+        if (read === window.performance.now && 'now' in performance) {
+            try { read.call({}); } catch (e) { document.title = e.name; }
+            document.title += '/' + read.call(performance) + '/' + performance.toString();
+        }
+    </script>"#)?
+    assert doc.title == "TypeError/0/[object Performance]"
+}
+
 test "only local documents run timers, in due and registration order, after load" {
     let source = r#"<title>Start</title><p>Before</p><script>
       clearTimeout(1);

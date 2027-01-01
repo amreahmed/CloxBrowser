@@ -118,8 +118,8 @@ fn Line.arrange(line: Line, mut items: Vec<Draw>) {
     let start = items.len() - line.count
     if items[start] is .Glyph {
         for i in start..items.len() {
-            if items[i] is .Glyph { x, y, code, scale, color } {
-                items[i] = .Glyph { x: x + shift, y, code, scale, color }
+            if items[i] is .Glyph { x, y, code, scale, color, underline, background } {
+                items[i] = .Glyph { x: x + shift, y, code, scale, color, underline, background }
             }
         }
         return

@@ -16,6 +16,8 @@ priv struct Listener {
 
 pub struct EventState {
     priv bindings: Map<str, Binding>,
+    priv retained_local_limit: u64,
+    priv symbols: u64 = 0,
     priv random_seed: u64,
     priv random: std.rand.Rng,
     priv objects: Vec<ScriptObject> = [],
@@ -71,16 +73,28 @@ pub fn element_by_id(doc: Document, id: str) -> Option<u64> {
 
 // Inline local scripts and each dispatch stage all writes before committing.
 enum ScriptValue {
+    TimerFn(str),
+    Apply, Bind, Bound(u64),
+    Symbol(ScriptSymbol), SymbolCtor, SymbolPrototype, SymbolFn(SymbolMethod),
     Number(i64), Decimal(f64), NaN, Text(str), Boolean(bool), Null, Undefined,
     ErrorType(str),
     Element(u64), Elements(Vec<u64>), Event(u64),
     Function { id: u64, scope: i64, params: Vec<str>, body: str },
     Resolver { target: u64, reject: bool },
     Object(u64), Window, Eval, RegExp, RegExpPrototype, RegExpFn(PatternMethod),
+    ObjectCtor, ObjectPrototype, ObjectFn(ObjectMethod),
+    Math, MathFn(str), ArrayCtor, ArrayPrototype, ArrayFn(str),
+    StringCtor, FromCharCode, PerformanceNow,
 }
 
 struct ScriptObject {
     props: Map<str, ScriptValue>,
+    descriptors: Map<str, PropertyDescriptor> = Map.new(),
+    bound: Option<BoundFunction> = .None,
+    prototype: ObjectParent = .Standard,
+    function: Option<ScriptValue> = .None,
+    hidden_constructor: bool = false,
+    performance: bool = false,
     worker_id: Option<u64> = .None,
     exception: str = "",
     boxed: Option<ScriptValue> = .None,
@@ -121,8 +135,18 @@ struct Script {
     mode: ScriptMode = .Load,
     globals: view Map<str, Binding>,
     window: Binding = Binding { constant: true, value: .Window },
+    timeout: Binding = Binding { constant: false, value: .TimerFn("setTimeout") },
+    interval: Binding = Binding { constant: false, value: .TimerFn("setInterval") },
+    clear_timeout: Binding = Binding { constant: false, value: .TimerFn("clearTimeout") },
+    clear_interval: Binding = Binding { constant: false, value: .TimerFn("clearInterval") },
+    symbol_constructor: Binding = Binding { constant: false, value: .SymbolCtor },
+    symbols: u64 = 0,
     evaluator: Binding = Binding { constant: false, value: .Eval },
     regexp_constructor: Binding = Binding { constant: false, value: .RegExp },
+    object_constructor: Binding = Binding { constant: false, value: .ObjectCtor },
+    math: Binding = Binding { constant: false, value: .Math },
+    array_constructor: Binding = Binding { constant: false, value: .ArrayCtor },
+    string_constructor: Binding = Binding { constant: false, value: .StringCtor },
     scope: i64 = 0,
     bindings: Map<str, Binding>,
     locals: Map<str, Binding>,
@@ -149,7 +173,8 @@ struct Script {
     timers: TimerEdits = TimerEdits {},
     now_ms: u64 = 0,
     depth: u64 = 0,
-    statements: u64 = 0,
+    steps_left: u64 = 256,
+    retained_local_limit: u64 = 256,
     bytes_left: u64 = OPERAND_BYTES,
     web_eval_left: Option<u64> = .None,
     web_checks_left: Option<u64> = .None,
@@ -343,9 +368,20 @@ fn Script.binding(s: Script, name: str, property: bool = false) -> view Binding 
     let key = ".$name"
     if s.bindings.get_view(key) is .Some(pending) { return pending }
     if s.globals.get_view(key) is .Some(global) { return global }
+    if s.worker_id is .None {
+        if name == "setTimeout" { return s.timeout }
+        if name == "setInterval" { return s.interval }
+        if name == "clearTimeout" { return s.clear_timeout }
+        if name == "clearInterval" { return s.clear_interval }
+    }
+    if name == "Symbol" { return s.symbol_constructor }
     if name == "eval" { return s.evaluator }
     if name == "RegExp" { return s.regexp_constructor }
-    if s.worker_id is .None && (name == "window" || name == "globalThis") { return s.window }
+    if name == "Object" { return s.object_constructor }
+    if name == "Math" { return s.math }
+    if name == "Array" { return s.array_constructor }
+    if name == "String" { return s.string_constructor }
+    if s.worker_id is .None && (name == "window" || name == "globalThis" || name == "self") { return s.window }
     fail .UnsupportedScript
 }
 
@@ -445,13 +481,17 @@ fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue
     if s.worker_id is .Some(_) { fail .UnsupportedScript }
     if s.depth >= 4 { fail .Limit }
     s.depth += 1
-    if !s.take('(')? { fail .UnsupportedScript }
     let callback = s.job_handler(doc)?
     let delay = if s.take(',')? { s.expression(doc)? } else { ScriptValue.Number(0) }
     let value = if s.take(',')? { s.expression(doc)? } else { ScriptValue.Undefined }
     if !s.take(')')? { fail .UnsupportedScript }
     s.depth -= 1
     if s.skipping() { return .Number(0) }
+    s.start_timer(repeating, move callback, delay, move value)?
+}
+
+fn Script.start_timer(mut s: Script, repeating: bool, move callback: Option<JobHandler>, delay: ScriptValue, move value: ScriptValue)
+        -> ScriptValue fails { RenderError } {
     let .Some(handler) = move callback else { fail .UnsupportedScript }
     let .Number(ms) = delay else { fail .UnsupportedScript }
     let id = s.timers.next_id
@@ -488,16 +528,6 @@ fn Script.statement(mut s: Script, doc: Document, after_comma: bool = false) fai
         } else if method == "postMessage" && s.take('(')? {
             s.post_message(doc, id, true)?
         } else { fail .UnsupportedScript }
-        return
-    }
-    if first == "clearTimeout" || first == "clearInterval" {
-        if s.worker_id is .Some(_) { fail .UnsupportedScript }
-        if !s.take('(')? { fail .UnsupportedScript }
-        let id = s.expression(doc)?
-        if !s.take(')')? { fail .UnsupportedScript }
-        if s.skipping() { return }
-        let .Number(number) = id else { fail .UnsupportedScript }
-        if number > 0 && number < s.timers.next_id { s.timers.cleared.push(number) }
         return
     }
     // A name or computed key alone cannot distinguish a write from the
@@ -582,7 +612,7 @@ priv fn commit_tree(mut doc: Document, mut state: EventState, move dom: DomEdits
     }
     doc.nodes = move nodes
     for (id, lang) in move dom.languages.into_entries() { doc.languages.insert(id, move lang) }
-    doc.remap_languages(changes)
+    doc.remap_attributes(changes)
     doc.remap_media(changes)
     for i in 0..doc.labels.len() { doc.labels[i].node = changes.remap(doc.labels[i].node) }
     doc.labels.retain { label => label.node != 0 }
@@ -630,6 +660,13 @@ priv fn EventState.remap(mut state: EventState, changes: Changes) {
         state.listeners[i].node = changes.remap(state.listeners[i].node)
     }
     for i in 0..state.objects.len() {
+        if state.objects[i].bound.take() is .Some(bound) {
+            let args: Vec<ScriptValue> = []
+            for item in move bound.args { args.push(item.remapped(changes)) }
+            state.objects[i].bound = .Some(BoundFunction {
+                target: move bound.target, receiver: bound.receiver.remapped(changes), args: move args,
+            })
+        }
         if state.objects[i].promise.take() is .Some(promise) {
             state.objects[i].promise = .Some(match move promise {
                 .Settled { rejected, value } => .Settled { rejected, value: value.remapped(changes) },
@@ -720,17 +757,25 @@ priv fn commit(mut doc: Document, mut state: EventState, move writes: Map<u64, s
             }
         }
     }
-    if !changes.inserted.is_empty() { doc.remap_media(changes) }
+    if !changes.inserted.is_empty() {
+        doc.remap_attributes(changes)
+        doc.remap_media(changes)
+    }
     changes
 }
 
-fn Document.remap_languages(mut doc: Document, changes: Changes) {
-    if doc.languages.is_empty() { return }
-    let entries = std.mem.take(mut doc.languages).into_entries()
-    for (id, lang) in move entries {
+priv fn remap_values(mut values: Map<u64, str>, changes: Changes) {
+    if values.is_empty() { return }
+    let entries = std.mem.take(mut values).into_entries()
+    for (id, value) in move entries {
         let current = changes.remap(id)
-        if current != 0 { doc.languages.insert(current, move lang) }
+        if current != 0 { values.insert(current, move value) }
     }
+}
+
+priv fn Document.remap_attributes(mut doc: Document, changes: Changes) {
+    remap_values(mut doc.languages, changes)
+    remap_values(mut doc.typeof_values, changes)
 }
 
 // Independent source ranges keep comments and tokens inside their script
@@ -745,9 +790,13 @@ priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0
     // A web load can copy source into a closure, assemble strings and read
     // them back. All tags share the same operand and dynamic source budgets.
     if web_limit != 0 {
-        s.bytes_left = 4 * web_limit
         s.web_eval_left = .Some(web_limit)
         s.web_checks_left = .Some(web_limit / 16)
+        if web_limit == MAX_WEB_SCRIPT_TOTAL {
+            s.steps_left = 8192
+            s.bytes_left = 8 * web_limit
+            s.retained_local_limit = 512
+        }
     }
     for source in sources {
         s.source = source.to_owned()
@@ -757,7 +806,8 @@ priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0
     }
     let state = EventState {
         bindings: Map.new(), listeners: [], text_bytes: doc.title.len(), functions: s.functions,
-        random_seed, random: s.random.clone(),
+        retained_local_limit: s.retained_local_limit,
+        random_seed, random: s.random.clone(), symbols: s.symbols,
     }
     s.validate_bindings(doc, state.timers)?
     state.listeners = move s.listeners
@@ -769,7 +819,6 @@ priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0
     }
     validate_timers(s.timers, state.timers)?
     let changes = commit(mut doc, mut state, move s.writes, move s.dom)?
-    if !changes.inserted.is_empty() { doc.remap_languages(changes) }
     if move s.storage is .Some(data) { doc.storage = move data }
     apply_timers(move s.timers, mut state, false)
     state.remap(changes)
@@ -780,8 +829,9 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
         -> Changes fails { RenderError } {
     let s = Script {
         source: "", mode: .Dispatch, globals: state.bindings, bindings: Map.new(),
+        retained_local_limit: state.retained_local_limit,
         locals: Map.new(), writes: Map.new(), listeners: [],
-        random_seed: state.random_seed, random: state.random.clone(),
+        random_seed: state.random_seed, random: state.random.clone(), symbols: state.symbols,
         now_ms, functions: state.functions, timers: TimerEdits {
             next_id: state.next_id, next_scope: state.next_scope, scopes: state.scopes.clone(),
             jobs: state.jobs.clone(), job_bytes: pending_job_bytes(state.jobs),
@@ -814,10 +864,10 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
     let objects = move s.objects
     let timers = move s.timers
     let changes = commit(mut doc, mut state, move writes, move dom)?
-    if !changes.inserted.is_empty() { doc.remap_languages(changes) }
     if move s.storage is .Some(data) { doc.storage = move data }
     changes.prevented = prevented
     state.functions = s.functions
+    state.symbols = s.symbols
     state.random = move s.random
     state.objects = move objects
     state.workers = move s.workers

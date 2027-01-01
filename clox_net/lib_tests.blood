@@ -120,9 +120,8 @@ test "gzip HTML applies the document limit after decompression" {
 
 test "form bodies and subresources keep separate transfer limits" {
     let url = std.url.parse("https://example.org/")?
-    for kind in [Kind.Style, Kind.Script] {
-        assert request(url, kind, .None, .None, 4000)?.max_response_bytes == 65_536
-    }
+    assert request(url, .Style, .None, .None, 4000)?.max_response_bytes == 1_048_576
+    assert request(url, .Script, .None, .None, 4000)?.max_response_bytes == 65_536
     assert request(url, .Media, .None, .None, 4000)?.max_response_bytes == 524_288
     let reply = http.ClientResponse { status: 200, body: Vec.filled(524_289, 0u8) }
     reply.headers.set("Content-Type", "image/png")?
@@ -195,9 +194,10 @@ test "web Latin-1 labels decode Windows-1252 bytes unless UTF-8 has a byte order
 }
 
 test "transcoded text must fit the resource byte cap" {
-    let reply = http.ClientResponse { status: 200, body: Vec.filled(MAX_RESOURCE / 2, 0xe9u8) }
+    let limit = 1_048_576u64
+    let reply = http.ClientResponse { status: 200, body: Vec.filled(limit / 2, 0xe9u8) }
     reply.headers.set("Content-Type", "text/css; charset=ISO-8859-1")?
-    assert decode(reply.clone(), .Style)?.len() == MAX_RESOURCE
+    assert decode(reply.clone(), .Style)?.len() == limit
     reply.body.push(0x80)
     assert (try decode(move reply, .Style)) is .Err(.TooLarge)
 }
@@ -237,7 +237,7 @@ test "compressed resources enforce their own MIME type and decoded byte cap" {
     reply.headers.set("Content-Encoding", "deflate")?
     reply.body = std.compress.deflate.deflate_zlib(b"ABC")
     assert decode(reply.clone(), .Style)? == "ABC"
-    let huge = "x".repeat(MAX_RESOURCE + 1)
+    let huge = "x".repeat(1_048_577)
     reply.body = std.compress.deflate.deflate_zlib(huge)
     assert (try decode(move reply, .Style)) is .Err(.TooLarge)
 }

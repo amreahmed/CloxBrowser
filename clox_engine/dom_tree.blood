@@ -208,7 +208,9 @@ fn Script.create_element(mut s: Script, doc: Document, tag: str) -> ScriptValue 
         _ => {},
     }
     s.begin_tree(doc)?
-    let id = s.create_node(Node { parent: DETACHED, tag: move name })?
+    let node = Node { parent: DETACHED, tag: move name }
+    if node.tag == "table" { node.table_spacing = .Some(2) }
+    let id = s.create_node(move node)?
     .Element(id)
 }
 

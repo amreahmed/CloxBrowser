@@ -1,0 +1,66 @@
+namespace clox_engine
+
+struct BoundFunction {
+    target: ScriptValue,
+    receiver: ScriptValue,
+    args: Vec<ScriptValue>,
+}
+
+// Flatten nested binds. The first receiver wins, and later arguments follow
+// earlier ones in the same order used for calls and construction.
+fn Script.bound_call(mut s: Script, id: u64, move args: Vec<ScriptValue>) -> BoundFunction fails { RenderError } {
+    let bound = s.objects[id].bound.clone() ?? fail .UnsupportedScript
+    if bound.args.len() + args.len() > MAX_ARGUMENTS { fail .Limit }
+    s.charge(bound.target)?
+    s.charge(bound.receiver)?
+    for item in bound.args { s.charge(item)? }
+    for item in move args { bound.args.push(move item) }
+    bound
+}
+
+fn Script.create_bound(mut s: Script, move target: ScriptValue, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    if !target.callable() { return s.raise("TypeError", "TypeError")? }
+    let receiver = args.try_remove(0) ?? ScriptValue.Undefined
+    let bound = if target is .Bound(id) { s.bound_call(id, move args)? }
+        else { BoundFunction { target: move target, receiver: move receiver, args: move args } }
+    let id = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), bound: .Some(move bound) })?
+    .Bound(id)
+}
+
+// Read each index through ordinary lookup. This visits inherited entries,
+// treats holes as undefined and takes a single snapshot of length.
+fn Script.apply_function(mut s: Script, doc: Document, move target: ScriptValue, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    if !target.callable() { return s.raise("TypeError", "TypeError")? }
+    let receiver = args.try_remove(0) ?? ScriptValue.Undefined
+    let list = args.try_remove(0) ?? ScriptValue.Undefined
+    let values: Vec<ScriptValue> = []
+    if !list.nullish() {
+        if list is .Text(_) || list is .Boolean(_) || list is .Number(_) || list is .Decimal(_)
+                || list is .NaN || list is .Symbol(_) {
+            return s.raise("TypeError", "TypeError")?
+        }
+        let length = s.get_property(doc, list, "length")?
+        if s.skipping() { return .Undefined }
+        let primitive = s.primitive(move length)
+        if primitive is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+        let size = primitive.numeric()?.trunc()
+        // Native character conversion can consume a bounded block of
+        // UTF-16 units without creating a JavaScript parameter frame.
+        let limit = if target is .FromCharCode { 8192u64 } else { MAX_ARGUMENTS }
+        if size > limit.to_f64() { fail .Limit }
+        let count = if size > 0.0 { size.to_u64() } else { 0u64 }
+        if count > s.bytes_left { fail .Limit }
+        s.bytes_left -= count
+        for i in 0..count {
+            values.push(s.get_property(doc, list, "$i")?)
+            if s.skipping() { return .Undefined }
+        }
+    }
+    // apply itself is callable and can be passed back through an alias.
+    s.enter()?
+    let result = s.call_with_args(doc, move target, move values, move receiver)?
+    s.nesting -= 1
+    result
+}

@@ -1,0 +1,134 @@
+namespace clox_engine
+
+test "function bind retains a live pop receiver across callbacks and handles sparse tails" {
+    let doc = parse_local(r#"<script>
+        const stack = Array(2);
+        stack[0] = 'first';
+        const take = stack.pop.bind(stack);
+        stack.push('last');
+        setTimeout(() => {
+            document.title = take() + '/' + take.call([]) + '/' + take() + '/' + take() + '/' + stack.length;
+        }, 1);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "last/undefined/first/undefined/0"
+}
+
+test "function bind preserves the first receiver and appends arguments across nested binds" {
+    let doc = parse_local(r#"<script>
+        function add(a, b, c) { return this.base + a + b + c; }
+        const first = add.bind({base: 'A'}, 1);
+        const second = first.bind({base: 'B'}, 2);
+        if (typeof second === 'function' && first !== second) {
+            document.title = second.apply(null, [3]) + '/' + first(4, 5);
+        }
+    </script>"#)?
+    assert doc.title == "A123/A145"
+}
+
+test "function bind constructors keep leading arguments and create fresh receivers" {
+    let doc = parse_local(r#"<script>
+        function Pair(left, right) { this.sum = left + right; }
+        const receiver = {};
+        const Add = Pair.bind(receiver, 40);
+        const value = new Add(2);
+        if (value instanceof Pair && value instanceof Add && receiver.sum === undefined) document.title = value.sum;
+    </script>"#)?
+    assert doc.title == "42"
+}
+
+test "function bind retains receivers through timers and promise reactions" {
+    let doc = parse_local(r#"<script>
+        function append(prefix, n) { return this.text + prefix + n; }
+        function show(text) { document.title += this.text + text; }
+        Promise.resolve(7).then(append.bind({text: 'A'}, '-')).then(show.bind({text: '>'}));
+        setTimeout(show.bind({text: '/'}), 1, 'done');
+    </script>"#)?
+    assert doc.title == ">A-7"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == ">A-7/done"
+}
+
+test "function bind rolls back receiver changes from a failed bound timer" {
+    let doc = parse_local(r#"<script>
+        const state = {n: 1};
+        function fail() { this.n++; throw 'cancel'; }
+        setTimeout(fail.bind(state), 1);
+        setTimeout(() => { document.title = state.n; }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "1"
+}
+
+test "function bind retains captured scopes and remaps receivers and arguments after DOM insertion" {
+    let doc = parse_local(r#"<p id=first></p><p id=a>A</p><p id=b>B</p><script>
+        function make(prefix) {
+            const read = function (other) { return prefix + this.textContent + other.textContent; };
+            return read.bind(document.getElementById('a'), document.getElementById('b'));
+        }
+        const saved = make('>');
+        document.getElementById('first').textContent = 'inserted';
+        setTimeout(() => { document.title = saved(); }, 1);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == ">AB"
+}
+
+test "function bind bounds total arguments after repeated binding" {
+    let list = ",0".repeat(63)
+    let source = "function f() {} const bound = f.bind(null$list);"
+    assert (try parse_local("<script>$source bound(1,2);</script>")) is .Err(.Limit)
+}
+
+test "function apply reads inherited indices, holes and a truncated array-like length" {
+    let doc = parse_local(r#"<script>
+        function read(first, second, third) {
+            return this.name + '/' + first + '/' + second + '/' + third;
+        }
+        const list = Object.create({0: 4});
+        list.length = '3.5';
+        list[2] = 7;
+        const target = {name: 'ok'};
+        document.title = read.apply(target, list);
+    </script>"#)?
+    assert doc.title == "ok/4/undefined/7"
+}
+
+test "function apply handles builtins, aliases and omitted argument lists" {
+    let doc = parse_local(r#"<script>
+        const apply = Math.min.apply;
+        const low = apply.call(Math.min, null, [8, 3, 7]);
+        const high = Math.max.apply(null, [8, 3, 7]);
+        if (Math.min.apply(null) === Infinity && Math.max.apply(null, null) === -Infinity) {
+            document.title = low + '/' + high + '/' + String.fromCharCode.apply(null, [65, 66]);
+        }
+    </script>"#)?
+    assert doc.title == "3/8/AB"
+}
+
+test "function apply validates the argument list after evaluating all call arguments" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        false && Math.min.apply(null, n++);
+        try { Math.max.apply(null, 'bad', ++n); }
+        catch (error) { document.title = error.name + '/' + n; }
+        function read() { return 'original'; }
+        read.apply = function () { return 'override'; };
+        document.title += '/' + read.apply();
+    </script>"#)?
+    assert doc.title == "TypeError/1/override"
+}
+
+test "function apply enforces ordinary argument and native character conversion limits" {
+    let doc = parse_local(r#"<script>
+        const data = Array(8192);
+        data[8191] = 90;
+        const text = String.fromCharCode.apply(null, data);
+        document.title = text.length + '/' + text.charAt(8191);
+    </script>"#)?
+    assert doc.title == "8192/Z"
+    for source in ["Math.min.apply(null, Array(65))", "String.fromCharCode.apply(null, Array(8193))"] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
+    }
+}

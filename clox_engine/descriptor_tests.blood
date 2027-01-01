@@ -1,0 +1,89 @@
+namespace clox_engine
+
+test "descriptors default to nonenumerable, readonly and permanent data properties" {
+    let doc = parse_local(r#"<script>
+        const obj = Object.create(null, {id: {value: 7}, empty: {}});
+        obj.id = 8;
+        if (Object.hasOwn(obj, 'empty') && !Object.keys(obj).length) {
+            document.title = obj.id + '/' + (delete obj.id) + '/' + obj.empty;
+        }
+    </script>"#)?
+    assert doc.title == "7/false/undefined"
+}
+
+test "descriptors honor independent writable, enumerable and configurable flags" {
+    let doc = parse_local(r#"<script>
+        const obj = Object.create({}, {
+            value: {value: 10, writable: true, enumerable: true},
+            read: {value: function () { return this.value; }, configurable: true}
+        });
+        obj.value++;
+        document.title = Object.keys(obj).join() + '/' + obj.read() + '/' + (delete obj.read) + '/' + ('read' in obj);
+    </script>"#)?
+    assert doc.title == "value/11/true/false"
+}
+
+test "descriptors pass the original receiver to inherited getters and setters" {
+    let doc = parse_local(r#"<script>
+        const base = Object.create(null, {
+            doubled: {
+                get: function () { return this.n * 2; },
+                set: function (v) { this.n = v / 2; },
+                enumerable: true
+            }
+        });
+        const obj = Object.create(base);
+        obj.doubled = 14;
+        if (!Object.hasOwn(obj, 'doubled') && !('n' in base)) {
+            document.title = obj.n + '/' + obj.doubled + '/' + Object.keys(base).join();
+        }
+    </script>"#)?
+    assert doc.title == "7/14/doubled"
+}
+
+test "descriptors defer a bound pop getter and retain its stack across tasks" {
+    let doc = parse_local(r#"<script>
+        function make() {
+            const stack = [1, 2];
+            return Object.create(null, {next: {get: stack.pop.bind(stack), enumerable: true}});
+        }
+        const obj = make();
+        if ('next' in obj && Object.keys(obj)[0] === 'next') {
+            document.title = obj.next;
+            setTimeout(() => { document.title += '/' + obj.next; }, 1);
+        }
+    </script>"#)?
+    assert doc.title == "2"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "2/1"
+}
+
+test "descriptors propagate getter exceptions and reject invalid descriptor objects" {
+    let doc = parse_local(r#"<script>
+        const obj = Object.create(null, {bad: {get: function () { throw 'caught'; }}});
+        try { obj.bad; } catch (error) { document.title = error; }
+    </script>"#)?
+    assert doc.title == "caught"
+    for desc in ["42", "{get: 1}", "{set: null}", "{get: function () {}, value: 1}", "{set: undefined, writable: false}"] {
+        let invalid = parse_local("<script>
+            try { Object.create(null, {x: $desc}); }
+            catch (error) { document.title = error.name; }
+        </script>")?
+        assert invalid.title == "TypeError"
+    }
+}
+
+test "apply reads inherited descriptor getters in order and stops on the first throw" {
+    let doc = parse_local(r#"<script>
+        const proto = Object.create(null, {
+            length: {get: function () { document.title = 'size'; return 3; }},
+            0: {get: function () { document.title += this.id; return 0; }},
+            1: {get: function () { throw 'caught'; }},
+            2: {get: function () { document.title = 'late'; }}
+        });
+        const args = Object.create(proto, {id: {value: 4}});
+        function run() { document.title = 'called'; }
+        try { run.apply(null, args); } catch (err) { document.title += err; }
+    </script>"#)?
+    assert doc.title == "size4caught"
+}

@@ -1,0 +1,115 @@
+namespace clox_net
+
+// Presentation can still work when a different directive prevents active
+// rendering. Keep the permitted origins in the broker, outside renderer IPC.
+pub struct AssetAccess {
+    same_origin: bool = true,
+    inline: bool = false,
+    hosts: Vec<str> = [],
+    local_images: bool = false,
+    image_hosts: Vec<str> = [],
+}
+
+fn AssetAccess.static_policy(access: AssetAccess) -> clox_core.WebPolicy {
+    clox_core.WebPolicy {
+        scripts: false, inline_scripts: false, eval_strings: false, data_workers: false,
+        styles: access.same_origin || !access.hosts.is_empty(), inline_styles: access.inline,
+        images: access.local_images || !access.image_hosts.is_empty(), data_images: false,
+        media: false, data_media: false,
+    }
+}
+
+fn AssetAccess.permits(access: AssetAccess, kind: Kind, url: std.url.Url) -> bool {
+    if url.scheme != "https" || url.host == "127.0.0.1" { return false }
+    if kind != .Image && kind != .Style { return false }
+    let hosts = if kind == .Image { access.image_hosts.view_of() } else { access.hosts.view_of() }
+    for host in hosts {
+        if https_source(host, url) ?? false { return true }
+    }
+    false
+}
+
+fn asset_response(headers: http.ClientHeaders, cors_origin: str) -> bool {
+    if !cors_origin.is_empty() {
+        let allowed = single_header(headers, "Access-Control-Allow-Origin") ?? return false
+        return allowed == "*" || allowed == cors_origin
+    }
+    if !headers.contains("Cross-Origin-Resource-Policy") { return true }
+    let policy = single_header(headers, "Cross-Origin-Resource-Policy") ?? return false
+    policy == "cross-origin"
+}
+
+// Recognize only unambiguous style-src and img-src lists. A host without a scheme
+// inherits HTTPS on a secure document. Never widen an unsupported rule
+// into 'unsafe-inline' or grant permissions from a second policy.
+fn asset_access(headers: http.ClientHeaders, page: std.url.Url) -> AssetAccess {
+    let denied = AssetAccess { same_origin: false }
+    let content = single_header(headers, "Content-Type") ?? return denied
+    let end = content.find(";") ?? content.len()
+    if !std.text.eq_ignore_ascii_case(content[..end].trim_view(), "text/html") { return denied }
+    if !headers.contains("Content-Security-Policy") { return AssetAccess {} }
+    let raw = single_header(headers, "Content-Security-Policy") ?? return denied
+    if raw.len() > 8192 || !std.bytes.is_ascii(raw) || raw.contains(",") { return denied }
+    let policy = std.text.ascii_lower_str(raw)
+    let sources: Option<str> = .None
+    let images: Option<str> = .None
+    let default_sources: Option<str> = .None
+    for part in std.text.split_views(policy, ";") {
+        let directive = part.trim_view()
+        let (_, stop) = std.text.next_word(directive, 0)
+        match directive[..stop] {
+            "style-src" => {
+                if sources is .Some(_) { return denied }
+                sources = .Some(directive[stop..].trim())
+            },
+            "img-src" => {
+                if images is .Some(_) { return denied }
+                images = .Some(directive[stop..].trim())
+            },
+            "default-src" => {
+                if default_sources is .Some(_) { return denied }
+                default_sources = .Some(directive[stop..].trim())
+            },
+            "style-src-attr" | "style-src-elem" | "sandbox" => return denied,
+            _ => {},
+        }
+    }
+    if sources is .None { sources = default_sources.clone() }
+    let list = sources ?? return denied
+    let access = AssetAccess { same_origin: false }
+    access.inline = read_hosts(list, page, mut access.same_origin, mut access.hosts)
+    if images is .None { images = move default_sources }
+    if images is .Some(img) {
+        let _ = read_hosts(img, page, mut access.local_images, mut access.image_hosts)
+    }
+    access
+}
+
+priv fn read_hosts(list: str, page: std.url.Url, mut local_allowed: bool, mut hosts: Vec<str>) -> bool {
+    let inline = false
+    let allow_inline = true
+    let pos = 0u64
+    while pos < list.len() {
+        let (start, stop) = std.text.next_word(list, pos)
+        if start == stop { break }
+        pos = stop
+        let token = list[start..stop]
+        match token {
+            "'self'" => local_allowed = true,
+            "'unsafe-inline'" => inline = true,
+            "'none'" | "data:" | "blob:" => {},
+            _ => {
+                if token.starts_with("'") {
+                    allow_inline = false
+                    continue
+                }
+                if page.scheme != "https" || token.starts_with("/") { continue }
+                let host = if token.starts_with("https://") { token.clone() } else { "https://$token" }
+                let .Some(local) = https_source(host, page) else { continue }
+                if local { local_allowed = true }
+                if hosts.len() < 128 { hosts.push(move host) }
+            },
+        }
+    }
+    inline && allow_inline
+}

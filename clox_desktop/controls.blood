@@ -238,7 +238,8 @@ priv fn Browser.draw_address(mut b: Browser, mut c: clox_engine.Canvas) fails { 
             limit -= 66
             let left = TEXT_LEFT + limit + 13
             rounded(mut c, left, 49, 61, 23, 7, 0xeef1ffff)?
-            let _ = c.label(mut b.fonts, ui(12, true), "Reader", left + 10, 54, 47, ACCENT)?
+            let label = if page.static_web { "Static" } else { "Reader" }
+            let _ = c.label(mut b.fonts, ui(12, true), label, left + 10, 54, 47, ACCENT)?
         }
     }
     let items = b.address_items(limit)
@@ -297,6 +298,7 @@ priv fn Browser.draw_focus(b: Browser, mut c: clox_engine.Canvas, scroll: u64)
         }
     }
     if left == b.width { return }
+    let radius = tab.page.styles[link].border_radius ?? 0u16
     left -= std.num.min(left, 4u64)
     right = std.num.min(b.width, right + 4)
     top = TOOLBAR_BOTTOM + std.num.max(scroll + 2, top) - scroll - 2
@@ -306,6 +308,10 @@ priv fn Browser.draw_focus(b: Browser, mut c: clox_engine.Canvas, scroll: u64)
         let color = if inset == 0 { 0xffffffffu32 } else { ACCENT }
         let width = right - left - 2 * inset
         let height = bottom - top - 2 * inset
+        if radius > 0 {
+            c.rounded_rect(left + inset, top + inset, width, height, radius + 2 - inset.to_u16(), 0, color)?
+            continue
+        }
         c.rect(left + inset, top + inset, width, 1, color)?
         c.rect(left + inset, bottom - inset - 1, width, 1, color)?
         c.rect(left + inset, top + inset, 1, height, color)?
@@ -320,7 +326,7 @@ priv fn Browser.draw_caret(b: Browser, mut c: clox_engine.Canvas, box: clox_engi
     if box.width <= 2 * style.padding { return }
     let start_x = if style.rtl { box.x + box.width - style.padding } else { box.x + style.padding }
     let offset = (tab.selection.focus & 0xffffffff).to_u32()
-    let (x, top) = clox_engine.field_caret(b.layout.input_items(box.node), offset, start_x, box.y + style.padding)
+    let (x, top) = clox_engine.field_caret(b.layout.input_items(box.node), offset, start_x, box.value_top(style, b.fonts))
     x = std.num.min(x, box.x + box.width - 1)
     let bottom = top + b.fonts.line_height(style.face)
     if bottom <= scroll { return }

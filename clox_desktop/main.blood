@@ -97,12 +97,13 @@ priv fn load_worker(request: Pending, renderer: u64, mut browser: Browser, mut w
     let cookies = browser.cookies.clone()
     let local = browser.storage.clone()
     let tab = browser.tabs[browser.owner(request.id) ?? browser.active].session.clone()
+    let viewport = browser.width
     scope {
         let kind = window.ready_event
         let token = (request.id & 0xffffffff).to_u32()
         let job = fork {
             let working = cookies.clone()
-            let reply = fetch_page(request, renderer, mut working, local, tab)
+            let reply = fetch_page(request, renderer, mut working, local, tab, viewport)
             wake_window(kind, token)
             (move reply, move working)
         }

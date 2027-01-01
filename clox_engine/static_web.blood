@@ -1,0 +1,155 @@
+namespace clox_engine
+
+// Static pages retain the site's text, links and CSS hooks. A caption or
+// placeholder is ordinary text, so no control can collect or submit input.
+priv fn static_input(mut reader: Reader, tag: WebTag, move node: Node) fails { RenderError } {
+    let caption = match tag.keyword("type") {
+        "" | "text" | "search" | "url" | "email" | "tel" => tag.raw("placeholder"),
+        "button" | "submit" | "reset" => tag.raw("value"),
+        _ => return,
+    }
+    if caption.trim_view().is_empty() { return }
+    node.tag = "static-input"
+    HtmlTree.append(mut reader.tree, move node)?
+    reader.text(caption)?
+    HtmlTree.close(mut reader.tree, "static-input")
+}
+
+priv fn static_image(mut reader: Reader, tag: WebTag, images: bool) fails { RenderError } {
+    if tag.alt.trim_view().is_empty() && reader.link_label.is_empty() {
+        let parent = reader.tree.parent
+        while parent != 0 {
+            let node = reader.tree.nodes[parent]
+            if !node.href.is_empty() {
+                reader.link_label = image_link_label(node.href)
+                break
+            }
+            parent = node.parent
+        }
+    }
+    let href = tag.value("src").trim()
+    let end = std.num.min(href.find("?") ?? href.len(), href.find("#") ?? href.len())
+    if !images || href.is_empty() || href.len() > 8192 || href.starts_with("data:")
+            || href[..end].ends_with(".svg") || tag.has("crossorigin") {
+        reader.text(tag.alt)?
+        return
+    }
+    let node = Node {
+        parent: 0, tag: "img", href: move href, id: tag.value("id"),
+        classes: tag.value("class"), inline_style: tag.value("style"),
+    }
+    node.dimension("width", tag.raw("width"))
+    node.dimension("height", tag.raw("height"))
+    HtmlTree.append(mut reader.tree, move node)?
+    if tag.alt.trim_view().is_empty() && !reader.link_label.is_empty() {
+        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: std.mem.take(mut reader.link_label) })?
+    } else { reader.text(tag.alt)? }
+    HtmlTree.close(mut reader.tree, "img")
+}
+
+priv fn WebSource.static_element(mut page: WebSource, mut reader: Reader, tag: WebTag)
+        fails { RenderError } {
+    let name = tag.name
+    if name == "a" {
+        reader.finish_link()?
+        if !tag.closing && !tag.href.is_empty() {
+            reader.link_label = web_title(tag.raw("aria-label"))
+            if reader.link_label.is_empty() { reader.link_label = web_title(tag.raw("title")) }
+        }
+    }
+    if tag.closing {
+        if name != "body" { HtmlTree.close(mut reader.tree, if name == "button" { "static-button" } else { name }) }
+        return
+    }
+    if name == "img" {
+        // Leave scarce slots on stylesheet-heavy pages for labelled content.
+        let decorative = tag.has("alt") && tag.alt.is_empty()
+        if !decorative || page.resources.len() < 8 { static_image(mut reader, tag, page.doc.policy.images)? }
+        return
+    }
+    if void_tag(name) && name != "br" && name != "input" && name != "hr" { return }
+    let node = Node {
+        parent: 0, tag: if name == "button" { "static-button" } else { name.clone() },
+        id: tag.value("id"), classes: tag.value("class"), inline_style: tag.value("style"),
+        rtl: tag.rtl, auto_dir: tag.auto_dir, href: tag.href.clone(), code_tabs: tag.code_tabs,
+    }
+    if name == "input" { static_input(mut reader, tag, move node)?; return }
+    if name == "pre" && node.code_tabs is .None { node.code_tabs = .Some(8) }
+    if reader.allow_style && tag.has("align") { node.alignment(tag.value("align").trim_view()) }
+    node.table_attributes(tag)
+    let id = if name == "body" { 1u64 } else { reader.tree.nodes.len() }
+    page.doc.web_attributes(id, tag)
+    if tag.has("aria-label") || tag.has("aria-labelledby") || tag.has("title") {
+        let title: Option<str> = if tag.has("title") { .Some(tag.value("title")) } else { .None }
+        page.doc.labels.push(Label {
+            node: id, title, name: tag.value("aria-label"), labelled_by: tag.value("aria-labelledby"),
+        })
+    }
+    if name == "body" {
+        if node.rtl is .None && !node.auto_dir {
+            node.rtl = reader.tree.nodes[1].rtl
+            node.auto_dir = reader.tree.nodes[1].auto_dir
+        }
+        reader.tree.nodes[1] = move node
+        return
+    }
+    HtmlTree.append(mut reader.tree, move node)?
+    if name == "hr" { HtmlTree.close(mut reader.tree, "hr") }
+}
+
+/// Build a passive web page using the normal stylesheet pipeline. The complete
+/// response is checked before the browser sees any stylesheet requests.
+pub fn prepare_static_web(source: str, policy: clox_core.WebPolicy, viewport: u64 = 960) -> WebSource fails { RenderError } {
+    let reader = Reader.new(source)?
+    reader.allow_style = policy.inline_styles
+    let page = WebSource {}
+    page.doc.policy = policy.clone()
+    page.doc.viewport = viewport
+    let at = 0u64
+    loop {
+        let .Some(tag) = reader.next_tag(source, mut at, .Static)? else { break }
+        if tag.name == "meta" && tag.keyword("http-equiv") == "content-security-policy" {
+            fail .UnsupportedHtml
+        }
+        if tag.name == "base" && (tag.has("href") || tag.has("target")) { fail .UnsupportedHtml }
+        if tag.name == "html" && !tag.closing && reader.skip_depth == 0 {
+            page.doc.root_attributes(tag, mut reader.tree.nodes[0])
+        }
+        match tag.name {
+            "script" | "iframe" | "textarea" | "noembed" | "xmp" => {
+                if !tag.closing { let _ = head_text(source, mut at, tag.name) }
+            },
+            "style" | "title" => {
+                if tag.closing { continue }
+                let raw = head_text(source, mut at, tag.name)
+                if tag.hidden { continue }
+                if reader.skip_depth > 0 {
+                    if reader.skipped == "svg" && tag.name == "title" && reader.link_label.is_empty() {
+                        reader.link_label = web_title(raw)
+                    }
+                    continue
+                }
+                if tag.name == "style" { page.include(tag, raw)? }
+                else if reader.title.is_empty() { reader.title = web_title(raw) }
+            },
+            "link" => {
+                if reader.skip_depth == 0 && !tag.closing { page.include(tag, "")? }
+            },
+            _ => {
+                if tag.name == "dialog" && !tag.has("open") { tag.hidden = true }
+                if !reader.omit(tag, false) { page.static_element(mut reader, tag)? }
+            },
+        }
+    }
+    reader.finish_link()?
+    // Empty app shells can still provide a metadata summary through Reader.
+    for node in reader.tree.nodes {
+        if node.tag == "#text" && !node.text.trim_view().is_empty() {
+            page.doc.nodes = move reader.tree.nodes
+            page.collect_media(MAX_WEB_RESOURCES)
+            page.doc.title = move reader.title
+            return page
+        }
+    }
+    fail .UnsupportedHtml
+}

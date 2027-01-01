@@ -79,6 +79,47 @@ test "the browser rejects malformed page snapshots before layout" {
     assert !update.valid()
 }
 
+test "renderer style tables round trip repeated and distinct computed styles" {
+    let rows = ""
+    for i in 0..300 { rows.push("<div style='padding:${i}px'>Text</div>") }
+    let doc = clox_engine.parse_local("<body><main style='display:grid;grid-template-columns:1fr 2fr'>$rows$rows</main></body>")?
+    let packed = snapshot(doc)?
+    assert packed.style_ids.len() == doc.nodes.len()
+    assert packed.styles.len() > 256 && packed.styles.len() < doc.nodes.len() / 2
+    let update = Update { view_data: .Some(move packed), storage: clox_engine.WebStorage {} }
+    let restored = decode_update(std.json.encode(update)) ?? fail clox_engine.RenderError.InvalidHtml
+    let view = restored.view_data ?? fail clox_engine.RenderError.InvalidHtml
+    assert view.style_ids.is_empty() && view.styles == clox_engine.web_styles(doc)?
+}
+
+test "renderer style tables keep a nearly unique page flat" {
+    let rows = ""
+    for i in 1..101 { rows.push("<div style='padding:${i}px'></div>") }
+    let doc = clox_engine.parse_local("<body>$rows</body>")?
+    let view = snapshot(doc)?
+    assert view.style_ids.is_empty() && view.styles == clox_engine.web_styles(doc)?
+}
+
+test "renderer style tables validate every index and shared style before expansion" {
+    let doc = clox_engine.parse_local("<body><p>Text</p></body>")?
+    let view = snapshot(doc)?
+    let update = Update { view_data: .Some(view.clone()), storage: clox_engine.WebStorage {} }
+    let flat = std.json.encode(update)
+    assert !flat.contains("style_ids") && decode_update(flat) is .Some(_)
+    view.styles = [clox_engine.Style {}]
+    view.style_ids = Vec.filled(view.nodes.len(), 0u16)
+    assert view.valid()
+    view.style_ids[0] = 1
+    update.view_data = .Some(view.clone())
+    assert decode_update(std.json.encode(update)) is .None
+    view.style_ids[0] = 0
+    view.styles[0].face.stack = 1
+    assert !view.valid()
+    view.styles[0].face.stack = 0
+    let _ = view.style_ids.pop()?
+    assert !view.valid()
+}
+
 test "background snapshots never overwrite newer site data or restore a cancelled navigation" {
     provide { Sandbox, std.sys.Host } {
         let b = Browser.new(500, 320)

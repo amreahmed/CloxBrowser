@@ -1,5 +1,21 @@
 namespace clox_engine
 
+// Indirect and bound calls already have an evaluated argument list. Reuse
+// the inline callback queue, limits and shared cancellation ID space.
+fn Script.timer_call(mut s: Script, name: str, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    if s.worker_id is .Some(_) { fail .UnsupportedScript }
+    let first = args.try_remove(0) ?? fail .UnsupportedScript
+    if name == "clearTimeout" || name == "clearInterval" {
+        let .Number(id) = first else { fail .UnsupportedScript }
+        if id > 0 && id < s.timers.next_id { s.timers.cleared.push(id) }
+        return .Undefined
+    }
+    if args.len() > 2 { fail .UnsupportedScript }
+    let delay = args.try_remove(0) ?? ScriptValue.Number(0)
+    let value = args.try_remove(0) ?? ScriptValue.Undefined
+    s.start_timer(name == "setInterval", handler_value(move first)?, delay, move value)?
+}
+
 priv enum TimerAction {
     Run { handler: JobHandler, value: ScriptValue },
     Message(WorkerMessage),

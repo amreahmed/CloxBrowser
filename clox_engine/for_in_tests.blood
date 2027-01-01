@@ -65,6 +65,74 @@ test "for in captures fresh lexical keys and shares one var across iterations" {
     assert (try parse_local("<script>for (const k in {a:1}) k = 1;</script>")) is .Err(.UnsupportedScript)
 }
 
+test "for in visits each prototype in key order and nearer names shadow inherited values" {
+    let doc = parse_local(r#"<script>
+        const root = {2: 'old', 8: 'eight', shared: 'root', tail: 'last'};
+        const parent = Object.create(root);
+        parent.item = 'item';
+        parent[2] = 'two';
+        parent[1] = 'one';
+        parent.shared = 'middle';
+        const child = Object.create(parent);
+        child.name = 'own';
+        child[4] = 'four';
+        child.shared = undefined;
+        const trace = [];
+        for (const key in child) trace.push(key + '=' + child[key]);
+        document.title = trace.join('/');
+    </script>"#)?
+    assert doc.title == "4=four/name=own/shared=undefined/1=one/2=two/item=item/8=eight/tail=last"
+}
+
+test "for in observes parent deletions and revealed values without admitting new names" {
+    let doc = parse_local(r#"<script>
+        const parent = {first: 'again', keep: 'parent', remove: 'unused', last: 'old'};
+        const child = Object.create(parent);
+        child.first = 'first';
+        child.keep = 'child';
+        child.own = 'own';
+        const trace = [];
+        for (const key in child) {
+            trace.push(child[key]);
+            if (key === 'first') {
+                delete child.first;
+                delete child.keep;
+                delete parent.remove;
+                parent.last = 'updated';
+                parent.later = 'added';
+            }
+        }
+        document.title = trace.join('/');
+    </script>"#)?
+    assert doc.title == "first/parent/own/updated"
+}
+
+test "for in excludes non-enumerable shadows and lists boxed string indices" {
+    let doc = parse_local(r#"<script>
+        const box = new String('🌐a');
+        box.extra = 1;
+        box[5] = 2;
+        Object.setPrototypeOf(box, {length: 0, 2: 'old', inherited: 'visible'});
+        const trace = [];
+        for (const key in box) trace.push(key);
+        document.title = trace.join('/');
+    </script>"#)?
+    assert doc.title == "0/1/2/5/extra/inherited"
+}
+
+test "for in enumerates function properties and excludes its prototype property" {
+    let doc = parse_local(r#"<script>
+        function C() {}
+        C.kind = 'value';
+        C.prototype.data = 1;
+        const trace = [];
+        for (const key in C) trace.push(key);
+        for (const key in new C()) trace.push(key);
+        document.title = trace.join('/');
+    </script>"#)?
+    assert doc.title == "kind/data"
+}
+
 test "for in validates empty bodies and bounds iteration even without a statement" {
     let text = "a".repeat(256)
     assert (try parse_local("<script>for (let k in '$text');</script>")) is .Err(.Limit)

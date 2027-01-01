@@ -1,0 +1,59 @@
+namespace clox_engine
+
+test "table groups share columns with omitted closing tags and hidden cells" {
+    let doc = parse_local(r#"<table cellspacing="5" style="border-collapse:collapse">
+        <thead><tr><th width="25%">N<th>Item
+        <tbody id="body"><tr><td>1<td style="display:none">hidden<td>A
+        <tr id="last"><td>2<td>B</table>"#)?
+    let styles = compute_page_styles(doc)?
+    let page = layout(doc, styles, 120, 100)?
+    assert page.content_height == 24
+    assert page.fragment_top(doc, "body") == .Some(8)
+    assert page.fragment_top(doc, "last") == .Some(16)
+    assert page.items.len() == 9
+    assert page.items[0] is .Glyph { x: 12, y: 0, code: 'N', .. }
+    assert page.items[6] is .Glyph { x: 30, y: 8, code: 'A', .. }
+    assert page.items[8] is .Glyph { x: 30, y: 16, code: 'B', .. }
+}
+
+test "table rows stretch cells and span gaps without shifting nested columns" {
+    let doc = parse_local(r#"<table cellspacing="6" style="border-spacing:2px">
+        <tr style="background:#123"><td style="background:#456">A<td>B<br>C
+        <tr><td colspan="2"><table cellspacing="0"><tr><td>D<td>E</table>
+        <tr><td>F<td>G</table>"#)?
+    let page = layout(doc, compute_page_styles(doc)?, 66, 100)?
+    assert page.content_height == 40
+    assert page.items[0] is .Rect { x: 2, y: 2, width: 62, height: 16, color: 0x112233ff }
+    assert page.items[1] is .Rect { x: 2, y: 2, width: 30, height: 16, color: 0x445566ff }
+    assert page.items[5] is .Glyph { x: 2, y: 20, code: 'D', .. }
+    assert page.items[6] is .Glyph { x: 33, y: 20, code: 'E', .. }
+    assert page.items[8] is .Glyph { x: 34, y: 30, code: 'G', .. }
+}
+
+test "table links and controls preserve document order when scrolling in RTL" {
+    let doc = parse_local(r#"<table dir="rtl" cellspacing="0">
+        <tr><td width="50%"><a href="first">A</a><td><a href="second">B</a>
+        <tr><td align="center"><input style="width:12px;margin:0"><td>Text</table>"#)?
+    let styles = compute_page_styles(doc)?
+    let fonts = Fonts.new()
+    let page = layout_editable(doc, styles, fonts, 120, 8, 0, 0, 0)?
+    assert page.controls.is_empty() && page.links.len() == 3
+    assert doc.nodes[page.links[0].node].href == "first"
+    assert doc.nodes[page.links[1].node].href == "second"
+    page.scroll_to(doc, styles, fonts, 24, 8, 0, 0)?
+    let expected = layout_editable(doc, styles, fonts, 120, 24, 8, 0, 0)?
+    assert page.items == expected.items && page.links == expected.links
+    assert page.controls == expected.controls && page.controls[0].x == 76
+}
+
+test "table preserves linear reading on tiny screens and in Reader" {
+    let source = "<table cellspacing='0'><tr><td>A<td>B</table>"
+    let active = prepare_web(source)?.doc
+    let styles = web_styles(active)?
+    assert layout(active, styles, 120, 100)?.content_height == 24
+    assert layout(active, styles, 24, 100)?.content_height == 32
+    let reader = read_web(source)?
+    assert layout(reader, compute_page_styles(reader)?, 120, 100)?.content_height == 32
+    let huge = parse_local("<table><tr><td colspan='1000'>A<td>B</table>")?
+    assert layout(huge, compute_page_styles(huge)?, 120, 100)?.content_height == 16
+}

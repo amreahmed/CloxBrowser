@@ -109,7 +109,8 @@ fn Browser.reflow(mut b: Browser) fails { clox_engine.RenderError } {
         return
     }
     // The reader creates a synthetic body directly under the document root.
-    if is_web(b.tabs[b.active].page.path) && !b.tabs[b.active].page.active_web {
+    if is_web(b.tabs[b.active].page.path) && !b.tabs[b.active].page.active_web
+            && !b.tabs[b.active].page.static_web {
         let margin = if b.width > 800 { (b.width - 720) / 2 } else { b.width / 20 }
         b.tabs[b.active].page.styles[1].margin = margin
     }

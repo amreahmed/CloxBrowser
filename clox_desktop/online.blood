@@ -150,6 +150,7 @@ fn Browser.receive(mut b: Browser, id: u64, move result: WebResult) needs { Sand
             let keep = !update.events.is_empty() || update.deadline is .Some(_) || !doc.fields.is_empty()
             let page = Page {
                 path: move url, title, doc: move doc, styles: move styles, active_web: !update.reader,
+                static_web: update.static_web,
                 renderer: if keep { renderer } else { 0 }, events: move update.events, deadline: update.deadline,
             }
             b.commit(index, move page, destination)?

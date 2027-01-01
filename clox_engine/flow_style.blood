@@ -1,22 +1,24 @@
 namespace clox_engine
 
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 enum Display { Block, Flex, Grid, Hidden }
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 enum Axis { Row, Reverse, Column }
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 enum Justify { Start, End, Center, Between, Around, Evenly }
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 enum Align { Start, End, Center, Stretch }
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 enum TextAlign { Start, End, Center, Left, Right }
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
+enum FloatSide { Left, Right, Both }
+@derive(Copy, Eq, Hash, std.Json)
 enum Leading { Normal, Pixels(u16), Hundredths(u16) }
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, Hash, std.Json)
 enum Track { Pixels(u16), Fraction(u16) }
 
 // Retain a container description only on nodes which establish one.
-@derive(std.Json)
+@derive(Eq, Hash, std.Json)
 struct Container {
     display: Display = .Block,
     axis: Axis = .Row,
@@ -30,6 +32,11 @@ struct Container {
 
 pub fn Style.valid_flow(style: Style) -> bool {
     if style.tab_size > 32 { return false }
+    if style.float_side == .Some(.Both) { return false }
+    if style.width_percent is .Some(n) && (n == 0 || n > 10000 || style.width != 0) { return false }
+    if style.max_width is .Some(n) && (n == 0 || n > 16384) { return false }
+    if style.border_spacing is .Some(n) && n > 16384 { return false }
+    if style.border_radius is .Some(n) && n > 16384 { return false }
     if style.basis is .Some(n) && n > 16384 { return false }
     if style.leading is .Pixels(n) && (n == 0 || n > 16384) { return false }
     if style.leading is .Hundredths(n) && (n == 0 || n > 1000) { return false }
@@ -129,6 +136,17 @@ priv fn css_flex(value: str, mut d: Declarations) fails { RenderError } {
 
 priv fn flow_declaration(key: str, value: str, mut d: Declarations) fails { RenderError } {
     match key {
+        "float" | "clear" => {
+            let side: Option<FloatSide> = match value {
+                "left" => .Some(.Left),
+                "right" => .Some(.Right),
+                "both" if key == "clear" => .Some(.Both),
+                "none" => .None,
+                _ => fail .UnsupportedCss,
+            }
+            if key == "float" { d.float_side = .Some(side) }
+            else { d.clear_side = .Some(side) }
+        },
         "display" => d.display = .Some(match value {
             "block" => .Block, "grid" => .Grid, "flex" => .Flex, "none" => .Hidden,
             _ => fail .UnsupportedCss,
@@ -136,11 +154,11 @@ priv fn flow_declaration(key: str, value: str, mut d: Declarations) fails { Rend
         "grid-template-columns" => d.tracks = .Some(css_tracks(value)?),
         "gap" => {
             let end = value.skip_bytes(0) { b => !std.text.is_ascii_space(b) }
-            d.row_gap = .Some(css_pixels(value[..end])?)
-            d.column_gap = if end == value.len() { d.row_gap } else { .Some(css_pixels(value[end..].trim_view())?) }
+            d.row_gap = .Some(css_length(value[..end])?)
+            d.column_gap = if end == value.len() { d.row_gap } else { .Some(css_length(value[end..].trim_view())?) }
         },
-        "row-gap" => d.row_gap = .Some(css_pixels(value)?),
-        "column-gap" => d.column_gap = .Some(css_pixels(value)?),
+        "row-gap" => d.row_gap = .Some(css_length(value)?),
+        "column-gap" => d.column_gap = .Some(css_length(value)?),
         "flex-direction" => d.axis = .Some(match value {
             "row" => .Row, "row-reverse" => .Reverse, "column" => .Column,
             _ => fail .UnsupportedCss,

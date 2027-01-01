@@ -4,6 +4,8 @@ namespace clox_engine
 // retain the smaller aggregate limit used for safe query-only navigation.
 const MAX_WEB_SCRIPT_BYTES: u64 = 65_536
 const MAX_WEB_SCRIPT_TOTAL: u64 = 131_072
+const MAX_WEB_CSS_BYTES: u64 = 3_145_728
+pub const MAX_WEB_RESOURCES: u64 = 24
 
 @derive(Copy)
 priv struct ScriptBudget {
@@ -25,9 +27,11 @@ pub struct Resource {
     pub script: bool,
     pub media: bool = false,
     pub image: bool = false,
+    pub cors: bool = false,
 }
 
 pub fn Resource.permitted(item: Resource, policy: clox_core.WebPolicy) -> bool {
+    if item.cors && (item.script || item.media) { return false }
     if item.media {
         if item.script { return false }
         return if item.image { policy.images } else { policy.media }
@@ -47,7 +51,7 @@ pub struct WebSource {
     parts: Vec<SourcePart> = [],
     media_nodes: Vec<u64> = [],
     missing_script: bool = false,
-    has_noscript: bool = false,
+    pub has_noscript: bool = false,
     inline_budget: ScriptBudget = ScriptBudget {},
     doc: Document = Document { nodes: [], css: "" },
 }
@@ -83,6 +87,17 @@ fn WebTag.keyword(tag: WebTag, name: str) -> str {
     std.text.ascii_lower_str(tag.value(name).trim())
 }
 
+fn Document.web_attributes(mut doc: Document, id: u64, tag: WebTag) {
+    if tag.has("lang") {
+        let language = tag.value("lang")
+        if language.len() <= 128 { doc.languages.insert(id, move language) }
+    }
+    if tag.has("typeof") {
+        let types = tag.value("typeof")
+        if types.len() <= 8192 { doc.typeof_values.insert(id, move types) }
+    }
+}
+
 priv fn WebTag.matches_script_nonce(tag: WebTag, nonce: str) -> bool {
     if tag.value("nonce") != nonce { return false }
     // A dangling start tag can swallow a later element's nonce. The reader
@@ -97,7 +112,7 @@ priv fn WebTag.matches_script_nonce(tag: WebTag, nonce: str) -> bool {
     true
 }
 
-priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fails { RenderError } {
+fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fails { RenderError } {
     let script = tag.name == "script"
     let kind = tag.keyword("type")
     if script {
@@ -106,7 +121,7 @@ priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fail
     } else {
         if !kind.is_empty() && kind != "text/css" { return }
         let media = tag.keyword("media")
-        if !media.is_empty() && media != "all" && media != "screen" { return }
+        if !media.is_empty() && !web_media(media, page.doc.viewport) { return }
         if tag.name == "link" && tag.keyword("rel") != "stylesheet" { return }
     }
     let external = tag.name == "link" || (script && tag.has("src"))
@@ -125,19 +140,22 @@ priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fail
     if page.parts.len() >= 256 { fail .Limit }
     if external {
         let href = web_href(tag.raw(if script { "src" } else { "href" }))
-        if href.is_empty() || page.resources.len() >= 8 {
+        let slots = if script { 8u64 } else { MAX_WEB_RESOURCES }
+        if href.is_empty() || page.resources.len() >= slots {
             if script { page.missing_script = true }
             return
         }
+        let cors = !script && tag.has("crossorigin")
+        if cors && tag.keyword("crossorigin") == "use-credentials" { return }
         page.parts.push(SourcePart { script, request: .Some(page.resources.len()) })
-        page.resources.push(Resource { script, href: move href })
+        page.resources.push(Resource { script, href: move href, cors })
     } else if !code.is_empty() {
         // Keep the source slot, but only copy code we can use. Overrunning
         // the script budget blocks execution of earlier scripts too.
         let retain = if script {
             page.inline_budget.add(code.len())
             !page.inline_budget.exceeded
-        } else { code.len() < 65536 }
+        } else { code.len() <= MAX_WEB_CSS_BYTES }
         let inline = if retain { code.to_owned() } else { "" }
         page.parts.push(SourcePart { script, inline: move inline })
     }
@@ -155,10 +173,11 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
     // wrappers as DOM nodes so that styles and getElementById can target them.
     if name != "body" && name != "form" && name != "label" && !control && !media && !supported_tag(name) {
         let block = match name {
-            "table" | "tr" | "td" | "th" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
-            _ => false,
+            "figure" | "figcaption" | "dt" | "dd" | "address" => true,
+            _ => table_tag(name),
         }
-        if !block && !tag.closing && !tag.has("id") && !tag.has("class") && !tag.has("style") { return }
+        if !block && !tag.closing && !tag.has("id") && !tag.has("class") && !tag.has("style")
+                && !tag.has("typeof") { return }
     }
     if tag.closing {
         HtmlTree.close(mut reader.tree, name)
@@ -171,6 +190,7 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
         id: tag.value("id"), classes: tag.value("class"), inline_style: tag.value("style"),
     }
     if reader.allow_style && tag.has("align") { node.alignment(tag.value("align").trim_view()) }
+    node.table_attributes(tag)
     let form = parent_form(reader.tree.nodes, tree_parent)
     if name == "form" {
         if form != 0 { fail .UnsupportedHtml }
@@ -179,6 +199,7 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
     }
     let submit_input = false
     if control {
+        if name == "input" { node.input_kind = tag.keyword("type") }
         let ancestor = tree_parent
         while ancestor != 0 {
             if reader.tree.nodes[ancestor].tag == "a" { fail .UnsupportedHtml }
@@ -187,10 +208,7 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
         if !page.doc.web_control(tag, form, id, source, mut at, mut node)? { return }
         submit_input = name == "input" && node.tag == "button"
     }
-    if tag.has("lang") {
-        let language = tag.value("lang")
-        if language.len() <= 128 { page.doc.languages.insert(id, move language) }
-    }
+    page.doc.web_attributes(id, tag)
     if tag.has("title") || tag.has("aria-label") || tag.has("aria-labelledby") || tag.has("alt") {
         let title: Option<str> = if tag.has("title") { .Some(tag.value("title")) } else { .None }
         page.doc.labels.push(Label {
@@ -229,14 +247,19 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
 
 /// Parse once inside the renderer. No script runs and no request leaves the
 /// renderer until the entire document has been checked for an unsupported policy.
-pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolicy {}) -> WebSource fails { RenderError } {
+pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolicy {}, viewport: u64 = 960)
+        -> WebSource fails { RenderError } {
     let reader = Reader.new(source)?
     reader.allow_style = policy.inline_styles
     let page = WebSource {}
     page.doc.policy = policy.clone()
+    page.doc.viewport = viewport
     let at = 0u64
     loop {
-        let .Some(tag) = reader.next_tag(source, mut at, true)? else { break }
+        let .Some(tag) = reader.next_tag(source, mut at, .Active)? else { break }
+        if tag.name == "html" && !tag.closing && reader.skip_depth == 0 {
+            page.doc.root_attributes(tag, mut reader.tree.nodes[0])
+        }
         if tag.name == "meta" && tag.keyword("http-equiv") == "content-security-policy" {
             fail .UnsupportedHtml
         }
@@ -263,7 +286,15 @@ pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolic
         }
     }
     page.doc.nodes = move reader.tree.nodes
+    page.collect_media()
+    page.doc.title = move reader.title
+    page.doc.normalize_radios()
+    page
+}
+
+fn WebSource.collect_media(mut page: WebSource, slots: u64 = 8) {
     // Preserve script and stylesheet slots when a page has many pictures.
+    let policy = page.doc.policy
     for i in 0..page.doc.nodes.len() {
         if !page.doc.nodes[i].media_element() { continue }
         let href = std.mem.take(mut page.doc.nodes[i].href)
@@ -271,16 +302,13 @@ pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolic
         if href.starts_with("data:") {
             if (image && !policy.data_images) || (!image && !policy.data_media) { continue }
             add_media(mut page.doc.media, i, page.doc.nodes[i].tag, href)
-        } else if !href.is_empty() && href.len() <= 8192 && page.resources.len() < 8 {
+        } else if !href.is_empty() && href.len() <= 8192 && page.resources.len() < slots && page.media_nodes.len() < 8 {
             let request = Resource { href: move href, script: false, media: true, image }
             if !request.permitted(policy) { continue }
             page.media_nodes.push(i)
             page.resources.push(move request)
         }
     }
-    page.doc.title = move reader.title
-    page.doc.normalize_radios()
-    page
 }
 
 /// Empty response slots stand for blocked or unavailable resources. Execute
@@ -305,7 +333,7 @@ pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebS
     doc
 }
 
-priv fn Document.has_body_content(doc: Document) -> bool {
+pub fn Document.has_body_content(doc: Document) -> bool {
     if !doc.fields.is_empty() { return true }
     for node in doc.nodes {
         if node.media_element() || !node.href.is_empty() || !node.text.trim_view().is_empty() { return true }
@@ -336,7 +364,7 @@ priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], ski
                 budget.add(code.len())
             }
             if !budget.exceeded { scripts.push(code) }
-        } else if doc.css.len() + code.len() + 1 <= 65536 {
+        } else if doc.css.len() + code.len() + (if doc.css.is_empty() { 0u64 } else { 1u64 }) <= MAX_WEB_CSS_BYTES {
             if !doc.css.is_empty() { doc.css.push("\n") }
             doc.css.push(code)
         }

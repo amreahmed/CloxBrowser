@@ -5,6 +5,7 @@ pub struct Response {
     pub source: str,
     pub image: bool = false,
     pub passive: bool = false,
+    pub access: AssetAccess = AssetAccess {},
     pub policy: clox_core.WebPolicy = clox_core.WebPolicy {},
 }
 
@@ -23,12 +24,13 @@ priv const TOTAL_MS: u64 = 12_000
 priv const MAX_RESOURCE: u64 = 65_536
 
 @derive(Copy, Eq)
-pub enum Kind { Document, Style, Script, Media }
+pub enum Kind { Document, Style, Script, Media, Image }
 
 priv fn Kind.limit(kind: Kind) -> u64 {
     match kind {
         .Document => MAX_DOCUMENT_BYTES,
-        .Media => 524288,
+        .Media | .Image => 524288,
+        .Style => 1_048_576,
         _ => MAX_RESOURCE,
     }
 }
@@ -165,6 +167,7 @@ fn decode_payload(move reply: http.ClientResponse, kind: Kind) -> Payload fails 
     let valid = match kind {
         .Document => raster || media == "text/html" || media == "application/xhtml+xml",
         .Style => media == "text/css",
+        .Image => raster,
         .Script => media == "text/javascript" || media == "application/javascript",
         .Media => match media {
             "audio/wav" | "audio/x-wav" | "audio/wave" | "video/x-msvideo" => true,
@@ -237,6 +240,7 @@ fn request(url: std.url.Url, kind: Kind, post: Option<str>, cookies: Option<str>
     let accept = match kind {
         .Document => "text/html, application/xhtml+xml, image/png, image/jpeg, image/webp, image/gif, image/bmp",
         .Style => "text/css",
+        .Image => "image/png, image/jpeg, image/webp, image/gif, image/bmp",
         .Script => "text/javascript, application/javascript",
         .Media => "image/png, image/jpeg, image/webp, image/gif, image/bmp, audio/wav, video/x-msvideo",
     }
@@ -275,10 +279,19 @@ pub fn navigate(mut session: Session, url: str, post: Option<str>, initiator: st
         session.receive(load.current, reply.headers, std.time.wall_ns() / 1_000_000_000)?
         if !http.is_redirect(reply.status) {
             let policy = document_policy(reply.headers, load.current)
+            let access = asset_access(reply.headers, load.current)
+            if policy is .Some(active) {
+                access.same_origin = active.styles
+                access.local_images = active.images
+                access.image_hosts = []
+            }
             let payload = decode_payload(move reply, .Document)?
+            let passive = payload.image || policy is .None
+            let effective = (move policy) ?? access.static_policy()
+            if !access.hosts.is_empty() { effective.styles = true }
             return Response {
                 url: move load.current.text, source: move payload.source, image: payload.image,
-                passive: payload.image || policy is .None, policy: policy ?? clox_core.WebPolicy {},
+                passive, policy: move effective, access: move access,
             }
         }
         load.follow(reply)?
@@ -287,16 +300,21 @@ pub fn navigate(mut session: Session, url: str, post: Option<str>, initiator: st
 
 /// Read-only cookie snapshots let sibling loads run in parallel without
 /// exchanging credentials or overwriting cookies set by a new navigation.
-pub fn resource(session: Session, base: str, href: str, kind: Kind) -> str
+pub fn resource(session: Session, base: str, href: str, kind: Kind,
+                access: AssetAccess = AssetAccess {}, cors: bool = false) -> str
         needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls }
         fails { FetchError } {
     if kind == .Document { fail .Blocked }
-    let load = Load.start(base, href, kind, .None, false)?
+    let load = Load.start(base, href, kind, .None, false, access)?
+    if cors { load.cors_origin = origin(base)? }
     let timer = std.time.Timer.start()
     loop {
         let reply = load.submit(session, timer)?
+        if !load.cookies && !asset_response(reply.headers, load.cors_origin) {
+            fail .Blocked
+        }
         if !http.is_redirect(reply.status) { return decode(move reply, kind)? }
-        load.follow(reply)?
+        load.follow(reply, access)?
     }
 }
 
@@ -306,15 +324,19 @@ struct Load {
     kind: Kind = .Document,
     post: Option<str> = .None,
     cookies: bool = true,
+    cors_origin: str = "",
     hops: u64 = 0,
 }
 
-fn Load.start(base: str, href: str, kind: Kind, post: Option<str>, form: bool) -> Load fails { FetchError } {
+fn Load.start(base: str, href: str, kind: Kind, post: Option<str>, form: bool,
+              access: AssetAccess = AssetAccess {}) -> Load fails { FetchError } {
     let current = target(base, href)?
     let restricted = kind != .Document || form || post is .Some(_)
     if restricted && base.is_empty() { fail .Blocked }
     let same = base.is_empty() || origin(base)? == current.origin()
-    if restricted && !same { fail .Blocked }
+    if restricted && !same && !access.permits(kind, current) { fail .Blocked }
+    if kind == .Style && same && !access.same_origin { fail .Blocked }
+    if kind == .Image && same && !access.local_images { fail .Blocked }
     Load { current, restricted, kind, cookies: same, post: post.clone() }
 }
 
@@ -327,14 +349,18 @@ priv fn Load.submit(load: Load, session: Session, timer: std.time.Timer) -> http
         session.header(load.current, std.time.wall_ns() / 1_000_000_000)
     } else { .None }
     let req = request(load.current, load.kind, load.post, header, TOTAL_MS - elapsed_ms)?
+    if !load.cookies && !load.cors_origin.is_empty() {
+        req.headers.set("Origin", load.cors_origin) ?? fail .Network
+    }
     send(load.current, req)?
 }
 
-fn Load.follow(mut load: Load, reply: http.ClientResponse) fails { FetchError } {
+fn Load.follow(mut load: Load, reply: http.ClientResponse, access: AssetAccess = AssetAccess {})
+        fails { FetchError } {
     if load.hops == MAX_REDIRECTS { fail .Redirect }
     let next = redirect(load.current.text, reply.headers)?
     if load.current.origin() != next.origin() {
-        if load.restricted { fail .Blocked }
+        if load.restricted && !access.permits(load.kind, next) { fail .Blocked }
         load.cookies = false
     }
     if http.redirects_to_get(reply.status, .Post) { load.post = .None }
