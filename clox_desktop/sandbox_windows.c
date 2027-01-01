@@ -200,7 +200,9 @@ static bool launch(Child *child, PCWSTR image, HANDLE client, PSID sid) {
     DWORD64 mitigation = PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON |
         PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON;
     PROCESS_INFORMATION process = {0};
-    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    // A console host cannot start in this single-process job. Use the
+    // inherited pipe for standard handles and detach from the console.
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS;
     bool initialized = InitializeProcThreadAttributeList(list, 5, 0, &size);
     bool configured = initialized &&
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &client, sizeof(client), NULL, NULL) &&

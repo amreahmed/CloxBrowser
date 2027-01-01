@@ -108,13 +108,7 @@ jobs:
             icacls.exe $desktop /grant '*S-1-15-2-2:(OI)(CI)(RX)' /T
             # Collect both the sandbox and local UI results when a probe fails.
             try { & ./build/windows-sandbox.exe "$desktop\clox-browser.exe" }
-            catch {
-              $sandboxError = $_
-              dumpbin.exe /dependents "$desktop\clox-browser.exe"
-              icacls.exe "$desktop\clox-browser.exe"
-              icacls.exe "$desktop\SDL3.dll"
-              icacls.exe "$env:SystemRoot\System32\vcruntime140*.dll"
-            }
+            catch { $sandboxError = $_ }
             cl.exe /nologo /std:c11 /Fobuild\windows-smoke.obj /Febuild\windows-smoke.exe packaging\windows-smoke.c user32.lib shcore.lib oleacc.lib oleaut32.lib ole32.lib uuid.lib
             $probe = (Resolve-Path build\windows-smoke.exe).Path
             Push-Location $desktop
