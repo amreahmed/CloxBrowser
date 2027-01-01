@@ -323,3 +323,57 @@ test "language load time function expressions retain identity and support direct
     assert doc.title == "16"
     assert (try parse_local("<script>let fn = function local() {}; local();</script>")) is .Err(.UnsupportedScript)
 }
+
+test "language nested immediate calls short-circuit an unavailable method before the next script" {
+    let doc = parse_local(r#"<script>
+        (function(){var enabled=false;(function(){enabled&&example.tick('load','stamp');}).call(this);})();
+    </script><script>document.title = 'Ready';</script>"#)?
+    assert doc.title == "Ready"
+}
+
+test "language nested immediate functions update the enclosing local and preserve the global" {
+    let doc = parse_local(r#"<script>
+        let count = 100;
+        (function () {
+            var count = 2;
+            (function (delta) { count += delta; })(3);
+            document.title = count;
+        })();
+        document.title += '/' + count;
+    </script>"#)?
+    assert doc.title == "5/100"
+}
+
+test "language function call passes the receiver and ordered arguments in expressions and statements" {
+    let doc = parse_local(r#"<script>
+        const box = {total: 4};
+        function add(tens, ones) {
+            this.total += tens * 10 + ones;
+            return this.total;
+        }
+        const result = add.call(box, 2, 5);
+        add.call(box, 1, 2);
+        document.title = result + '/' + box.total;
+    </script>"#)?
+    assert doc.title == "29/41"
+}
+
+test "language classic scripts distinguish method receivers from detached and explicit calls" {
+    let doc = parse_local(r#"<script>
+        const holder = {who: function () { return this; }};
+        const other = {};
+        const who = holder.who;
+        document.title = (this === window) + '/' + (holder.who() === holder)
+            + '/' + (who() === globalThis) + '/' + (holder.who.call(other) === other)
+            + '/' + (holder.who?.() === holder);
+    </script>"#)?
+    assert doc.title == "true/true/true/true/true"
+}
+
+test "language method receiver preserves all 64 local slots" {
+    let declarations = ""
+    for i in 0..64 { declarations.push("var local$i = $i;") }
+    let source = "<script>const box = {run: function () { $declarations this.answer = local63; }};"
+    let doc = parse_local("$source box.run?.(); document.title = box.answer;</script>")?
+    assert doc.title == "63"
+}

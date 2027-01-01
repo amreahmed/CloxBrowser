@@ -1,5 +1,12 @@
 namespace clox_engine
 
+test "active scripts require a tag boundary and unambiguous attribute names" {
+    for source in ["<script? nonce=Ab1>run()</script>", "<script =nonce=Ab1>run()</script>"] {
+        assert (try prepare_web(source)) is .Err(.InvalidHtml)
+        assert read_web(source)?.nodes.len() == 2
+    }
+}
+
 test "web reader keeps the Example Domain article and drops external resources" {
     let doc = read_web(r#"<!doctype html><html lang=en><head><meta charset=utf-8>
 <link rel=icon href=data:,><meta name=viewport content="width=device-width,initial-scale=1">

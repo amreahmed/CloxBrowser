@@ -119,7 +119,7 @@ fn Script.new_worker(mut s: Script, url: str) -> ScriptValue fails { RenderError
 fn Script.message_handler(mut s: Script, doc: Document) -> MessageHandler fails { RenderError } {
     if s.mode != .Load || !s.take('=')? { fail .UnsupportedScript }
     if s.take_keyword("function")? {
-        let callback = s.function_literal(doc, "", false)?
+        let callback = s.function_literal(doc, "", .Expression)?
         let .Function { params, body, .. } = move callback else { fail .UnsupportedScript }
         if params.len() > 1 { fail .UnsupportedScript }
         return MessageHandler { param: params.pop() ?? "", body: move body }
@@ -192,7 +192,7 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
         return s.run_message(doc, callback.clone(), message)?
     }
     let empty: Map<str, Binding> = Map.new()
-    let blank = Document { nodes: [], css: "", policy: doc.policy }
+    let blank = Document { nodes: [], css: "", policy: doc.policy.clone() }
     let jobs = std.mem.take(mut s.workers[id].jobs)
     let worker = Script {
         source: "", worker_id: .Some(id), globals: empty, locals: Map.new(),

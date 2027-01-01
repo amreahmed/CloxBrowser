@@ -14,6 +14,101 @@ test "local script elements share bindings and apply in order after parsing" {
     assert !layout(doc, compute_page_styles(doc)?, 320, 200)?.items.is_empty()
 }
 
+test "window and globalThis share nested objects with bare names across scripts and timers" {
+    let doc = parse_local(r#"<script>
+        window.example = window.example || {};
+        window.example.c = window.example.c || {cap: 0};
+        example.c.cap += 2;
+    </script><script>
+        window.example.c = window.example.c || {cap: 99};
+        example.c.cap += 3;
+        document.title = globalThis.example.c.cap;
+        setTimeout(() => {
+            globalThis.example.c.cap += 4;
+            document.title += '/' + example.c.cap;
+        }, 5);
+    </script>"#)?
+    assert doc.title == "5"
+    let _ = run_task(mut doc, .Timer, 5)?
+    assert doc.title == "5/9" && next_deadline(doc) is .None
+}
+
+test "window exposes top-level var but skips lexical declarations and shadowing locals" {
+    let doc = parse_local(r#"<script>
+        var count = 2;
+        let step = 3;
+        const limit = 10;
+        window.count += step;
+        document.title = count + '/' + window.step + '/' + globalThis.limit;
+        setTimeout(() => {
+            let count = limit;
+            globalThis.count += count;
+            document.title += '/' + count + '/' + window.count;
+        }, 1);
+    </script>"#)?
+    assert doc.title == "5/undefined/undefined"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "5/undefined/undefined/10/15"
+}
+
+test "window aliases keep properties separate from same-named lexical and local bindings" {
+    let doc = parse_local(r#"<script>
+        const root = window;
+        let value = 'lexical';
+        const key = 'value';
+        root[key] = 'global';
+        document.title = (window === globalThis) + '/' + value + '/' + globalThis.value;
+        setTimeout(() => {
+            const window = {value: 'local'};
+            window.value += '!';
+            root[key] += '?';
+            document.title += '/' + window.value + '/' + globalThis.value + '/' + value;
+        }, 1);
+    </script>"#)?
+    assert doc.title == "true/lexical/global"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "true/lexical/global/local!/global?/lexical"
+}
+
+test "implicit globals and window properties share 64 slots across dispatches" {
+    let declarations = ""
+    for i in 0..62 { declarations.push("var item$i = 0;") }
+    let timers = r#"
+        count = 1;
+        setTimeout(() => {
+            window.count += 2;
+            window.last = 4;
+            document.title = count + '/' + last;
+        }, 1);
+        setTimeout(() => { window.overflow = 5; }, 2);
+    "#
+    let doc = parse_local("<script>$declarations$timers</script>")?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "3/4"
+    assert (try run_task(mut doc, .Timer, 2)) is .Err(.Limit)
+}
+
+test "failed timers roll back new window properties and changes to existing globals" {
+    let doc = parse_local(r#"<title>Safe</title><script>
+        var count = 1;
+        window.example = {cap: 2};
+        setTimeout(() => {
+            window.count = 7;
+            example.cap = 8;
+            globalThis.extra = 9;
+            document.title = 'Changed';
+            throw 'stop';
+        }, 1);
+        setTimeout(() => {
+            document.title = count + '/' + window.example.cap + '/' + window.extra;
+        }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    assert doc.title == "Safe"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "1/2/undefined"
+}
+
 test "only the local page parser evaluates scripts" {
     let html = r#"<title>Original</title><p id=p>static</p><script>
     document.title='new'; document.getElementById('p').textContent='dynamic'</script>"#

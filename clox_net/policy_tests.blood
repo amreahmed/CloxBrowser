@@ -8,6 +8,7 @@ test "CSP resolves resource directives independently of order and falls back to 
     reply.headers.set(key, "SCRIPT-SRC 'Self'; style-src 'unsafe-inline'; default-src 'none'; img-src data:; form-action 'self'")?
     let .Some(policy) = document_policy(reply.headers, page) else { assert false; return }
     assert policy.scripts && !policy.inline_scripts && !policy.eval_strings
+    assert policy.script_nonce.is_empty()
     assert !policy.styles && policy.inline_styles && !policy.data_workers
     assert !policy.images && policy.data_images && !policy.media && !policy.data_media
     reply.headers.set(key, "default-src 'self' 'unsafe-inline' 'unsafe-eval'; child-src data:; worker-src 'none'")?
@@ -17,6 +18,42 @@ test "CSP resolves resource directives independently of order and falls back to 
     reply.headers.set(key, "script-src 'self'; child-src data:")?
     let .Some(child) = document_policy(reply.headers, page) else { assert false; return }
     assert child.data_workers && child.data_images && child.data_media
+}
+
+test "CSP strict-dynamic preserves the nonce and ignores legacy script fallbacks" {
+    let page = std.url.parse("https://example.org/")?
+    let reply = http.ClientResponse { status: 200 }
+    reply.headers.set("Content-Type", "text/html")?
+    let key = "Content-Security-Policy"
+    reply.headers.set(key, "object-src 'none'; base-uri 'self'; script-src 'nonce-MiXeD123_-+/==' 'strict-dynamic' 'report-sample' 'unsafe-eval' 'unsafe-inline' https: http:; report-uri /report")?
+    let .Some(policy) = document_policy(reply.headers, page) else { assert false; return }
+    assert policy.script_nonce == "MiXeD123_-+/=="
+    assert !policy.scripts && !policy.inline_scripts && policy.eval_strings
+    assert policy.styles && policy.inline_styles && !policy.data_workers
+    reply.headers.set(key, "default-src 'none'; SCRIPT-SRC HTTPS: 'unsafe-inline' 'STRICT-DYNAMIC' 'NONCE-aB9'; worker-src data:; style-src 'Self'")?
+    let .Some(reordered) = document_policy(reply.headers, page) else { assert false; return }
+    assert reordered.script_nonce == "aB9"
+    assert !reordered.scripts && !reordered.inline_scripts && !reordered.eval_strings
+    assert reordered.styles && !reordered.inline_styles && reordered.data_workers
+}
+
+test "CSP strict-dynamic requires one valid nonce in script-src" {
+    let page = std.url.parse("https://example.org/")?
+    let reply = http.ClientResponse { status: 200 }
+    reply.headers.set("Content-Type", "text/html")?
+    let key = "Content-Security-Policy"
+    for token in [
+        "'nonce-'", "'nonce-='", "'nonce-a=b'", "'nonce-ab==='", "'nonce-a.b'", "'nonce-ab",
+        "'nonce-ab' 'nonce-ab'", "'nonce-ab' 'nonce-cd'", "'nonce-ab' 'strict-dynamic'",
+        "'nonce-ab' 'sha256-ab'", "'nonce-ab' data:", "'nonce-ab' 'strict-dynamic'junk",
+    ] {
+        reply.headers.set(key, "script-src 'strict-dynamic' $token 'unsafe-inline' https:")?
+        assert document_policy(reply.headers, page) is .None
+    }
+    for directive in ["default-src", "style-src", "worker-src"] {
+        reply.headers.set(key, "$directive 'nonce-ab' 'strict-dynamic'")?
+        assert document_policy(reply.headers, page) is .None
+    }
 }
 
 test "CSP unsupported directives and multiple policies keep the document in Reader" {

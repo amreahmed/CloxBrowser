@@ -2,33 +2,44 @@ namespace clox_desktop
 
 const RENDERER_ERROR: str = "Page process stopped. Press Ctrl+R to reload."
 
-priv fn asset(session: clox_net.Session, url: str, item: clox_engine.Resource) -> str needs {
+priv struct Asset {
+    body: str,
+    script_limit_exceeded: bool = false,
+}
+
+priv fn asset(session: clox_net.Session, url: str, item: clox_engine.Resource) -> Asset needs {
         std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let kind: clox_net.Kind = if item.media { .Media } else if item.script { .Script } else { .Style }
-    let body = clox_net.resource(session, url, item.href, kind) ?? return ""
+    let body = clox_net.resource(session, url, item.href, kind) catch {
+        error => return Asset { body: "", script_limit_exceeded: item.script && (error is .TooLarge) },
+    }
     // An empty slot signals a failed load. A valid empty script is a no-op.
-    if item.script && body.is_empty() { return " " }
-    body
+    if item.script && body.is_empty() { return Asset { body: " " } }
+    Asset { body: move body }
+}
+
+priv fn RenderInput.add_asset(mut input: RenderInput, move result: Asset) {
+    if result.script_limit_exceeded { input.script_limit_exceeded = true }
+    input.bodies.push(move result.body)
 }
 
 // A maximum of two concurrent transfers. Join in document order even when
 // the second response arrives first. A blocked request keeps its empty slot.
-priv fn assets(session: clox_net.Session, url: str, requests: Vec<clox_engine.Resource>) -> Vec<str> needs {
+priv fn RenderInput.fetch_assets(mut input: RenderInput, session: clox_net.Session, url: str,
+                                requests: Vec<clox_engine.Resource>) needs {
         std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
         std.sys.Dns, tls.Tls } {
-    let bodies: Vec<str> = []
     let i = 0u64
     while i + 1 < requests.len() {
         scope {
             let job = fork { asset(session, url, requests[i]) }
             let second = asset(session, url, requests[i + 1])
-            bodies.push(std.tasks.Task.join_ok(move job))
-            bodies.push(move second)
+            input.add_asset(std.tasks.Task.join_ok(move job))
+            input.add_asset(move second)
         }
         i += 2
     }
-    if i < requests.len() { bodies.push(asset(session, url, requests[i])) }
-    bodies
+    if i < requests.len() { input.add_asset(asset(session, url, requests[i])) }
 }
 
 priv fn receive_update(renderer: u64) -> Option<Update> needs { Sandbox } {
@@ -49,7 +60,7 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
         return .Failed(RENDERER_ERROR)
     }
     let secure = reply.url.starts_with("https://")
-    let mode = if reply.passive { "reader" } else { std.json.encode(RenderMode { secure, policy: reply.policy }) }
+    let mode = if reply.passive { "reader" } else { std.json.encode(RenderMode { secure, policy: reply.policy.clone() }) }
     if !send_frame(renderer, mode) || !send_frame(renderer, reply.source) { return .Failed(RENDERER_ERROR) }
     let raw = read_frame(renderer) ?? return .Failed(RENDERER_ERROR)
     if raw.len() > 524288 { return .Failed(RENDERER_ERROR) }
@@ -60,8 +71,8 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
     }
     let origin = clox_net.origin(reply.url) ?? return .Failed(fetch_message(.InvalidUrl))
     let before = if reply.passive { clox_engine.WebStorage {} } else { storage_for(local, tab, origin) }
-    let bodies = assets(cookies, reply.url, resources)
-    let input = RenderInput { bodies: move bodies, storage: before.clone() }
+    let input = RenderInput { bodies: [], storage: before.clone() }
+    input.fetch_assets(cookies, reply.url, resources)
     if !send_frame(renderer, std.json.encode(input)) { return .Failed(RENDERER_ERROR) }
     let .Some(update) = receive_update(renderer) else { return .Failed(RENDERER_ERROR) }
     let .Some(view_data) = update.view_data else { return .Failed(RENDERER_ERROR) }

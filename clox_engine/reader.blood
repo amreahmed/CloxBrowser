@@ -122,6 +122,11 @@ priv fn reader_attribute(tag: str, name: str) -> bool {
 priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_style: bool)
         -> WebTag fails { RenderError } {
     let tag = WebTag { name: html_name(source, mut at)?, closing }
+    let script = active && !closing && tag.name == "script"
+    if script && at < source.len() {
+        let end = source.byte(at)
+        if !std.text.is_ascii_space(end) && end != '>' && end != '/' { fail .InvalidHtml }
+    }
     let saw_href = false
     while at < source.len() {
         at = source.skip_bytes(at, std.text.is_ascii_space)
@@ -138,6 +143,8 @@ priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_sty
         let start = at
         at = source.skip_bytes(at) { ch => !std.text.is_ascii_space(ch) && ch != '=' && ch != '>' && ch != '/' }
         if at == start {
+            // Skipping a leading '=' would turn '=nonce' into 'nonce'.
+            if script && source.byte(at) == '=' { fail .InvalidHtml }
             at += 1
             continue
         }
@@ -147,7 +154,9 @@ priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_sty
             at = source.len()
             break
         }
-        if !allow_style && std.text.eq_ignore_ascii_case(name, "style") { continue }
+        // Nonce checks need every script attribute, even a blocked style.
+        let style = std.text.eq_ignore_ascii_case(name, "style")
+        if !allow_style && style && !script { continue }
         if active && !closing {
             if tag.attributes.len() >= 64 { fail .Limit }
             tag.attributes.push((std.text.ascii_lower_str(name.to_owned()), value.to_owned()))
@@ -161,7 +170,7 @@ priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_sty
             }
         }
         if std.text.eq_ignore_ascii_case(name, "hidden")
-                || (std.text.eq_ignore_ascii_case(name, "style") && hidden_style(value)) {
+                || (allow_style && style && hidden_style(value)) {
             tag.hidden = true
         } else if !active && std.text.eq_ignore_ascii_case(name, "aria-hidden") {
             tag.aria_hidden = std.text.eq_ignore_ascii_case(value.trim_view(), "true")

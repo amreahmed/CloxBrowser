@@ -3,11 +3,14 @@ namespace clox_core
 // The broker resolves a document's CSP once. The renderer receives only
 // decisions about features it implements. Network permissions are always
 // limited to same-origin requests, including each redirect.
-@derive(Copy, Eq, std.Json)
+@derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct WebPolicy {
     pub scripts: bool = true,
     pub inline_scripts: bool = true,
+    // An exact match can authorize a classic inline script independently
+    // of the blanket permissions above. Empty means no nonce source.
+    pub script_nonce: str = "",
     pub eval_strings: bool = true,
     pub data_workers: bool = true,
     pub styles: bool = true,

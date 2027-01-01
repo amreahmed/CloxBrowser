@@ -72,7 +72,7 @@ enum ScriptValue {
     Element(u64), Elements(Vec<u64>), Event(u64),
     Function { id: u64, self_name: str, params: Vec<str>, body: str },
     Resolver { target: u64, reject: bool },
-    Object(u64),
+    Object(u64), Window,
 }
 
 struct ScriptObject {
@@ -109,6 +109,7 @@ struct Script {
     at: u64 = 0,
     mode: ScriptMode = .Load,
     globals: view Map<str, Binding>,
+    window: Binding = Binding { constant: true, value: .Window },
     scope: i64 = 0,
     bindings: Map<str, Binding>,
     locals: Map<str, Binding>,
@@ -287,12 +288,24 @@ priv fn has_child(doc: Document, node: u64) -> bool {
     node + 1 < doc.nodes.len() && doc.nodes[node + 1].parent == node
 }
 
-fn Script.binding(s: Script, name: str) -> view Binding fails { RenderError } {
-    if s.block_index(name) is .Some(i) { return s.blocks[i].get_view(name) ?? fail .UnsupportedScript }
-    if s.locals.get_view(name) is .Some(local) { return local }
-    if s.capture(name) is .Some(i) { return s.timers.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript }
-    if s.bindings.get_view(name) is .Some(pending) { return pending }
-    if s.globals.get_view(name) is .Some(global) { return global }
+// A leading dot cannot occur in an identifier. Keep own properties and
+// lexical declarations in the same staged map without conflating their names.
+fn Script.binding(s: Script, name: str, property: bool = false) -> view Binding fails { RenderError } {
+    if !property {
+        if s.block_index(name) is .Some(i) { return s.blocks[i].get_view(name) ?? fail .UnsupportedScript }
+        if s.locals.get_view(name) is .Some(local) { return local }
+        if s.capture(name) is .Some(i) { return s.timers.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript }
+        if name == "this" {
+            if s.worker_id is .Some(_) { fail .UnsupportedScript }
+            return s.window
+        }
+        if s.bindings.get_view(name) is .Some(pending) { return pending }
+        if s.globals.get_view(name) is .Some(global) { return global }
+    }
+    let key = ".$name"
+    if s.bindings.get_view(key) is .Some(pending) { return pending }
+    if s.globals.get_view(key) is .Some(global) { return global }
+    if s.worker_id is .None && (name == "window" || name == "globalThis") { return s.window }
     fail .UnsupportedScript
 }
 
@@ -349,6 +362,15 @@ fn Script.callback(mut s: Script, doc: Document, param: str) -> str fails { Rend
 }
 
 fn Script.callback_body(mut s: Script, doc: Document, param: str, concise: bool = false) -> str fails { RenderError } {
+    let bindings: Map<str, Binding> = Map.new()
+    if !param.is_empty() {
+        bindings.insert(param.clone(), Binding { constant: false, variable: true, value: .Undefined })
+    }
+    s.checked_body(doc, move bindings, concise)?
+}
+
+fn Script.checked_body(mut s: Script, doc: Document, move bindings: Map<str, Binding>, concise: bool)
+        -> str fails { RenderError } {
     if !concise && !s.take('{')? { fail .UnsupportedScript }
     // Parse with the same grammar and limits, deferring reads until dispatch.
     let start = s.at
@@ -357,10 +379,6 @@ fn Script.callback_body(mut s: Script, doc: Document, param: str, concise: bool 
     // Declarations inside the callback belong to its own function scope.
     let var_block = s.var_block
     s.var_block = .Some(s.blocks.len())
-    let bindings: Map<str, Binding> = Map.new()
-    if !param.is_empty() {
-        bindings.insert(param.clone(), Binding { constant: false, variable: true, value: .Undefined })
-    }
     s.blocks.push(move bindings)
     s.mode = .CheckBody
     if concise { let _ = s.expression(doc)? }
@@ -442,7 +460,8 @@ fn Script.statement(mut s: Script, doc: Document) fails { RenderError } {
         return
     }
     s.skip()?
-    if first == "new" || first == "navigator" || (first == "Promise" && (try s.binding(first)) is .Err(_))
+    if first == "new" || first == "this" || first == "navigator" || (first == "Promise" && (try s.binding(first)) is .Err(_))
+            || s.source.matches_at(s.at, "&&") || s.source.matches_at(s.at, "||")
             || s.source.matches_at(s.at, "(") || s.source.matches_at(s.at, "==")
             || s.source.matches_at(s.at, "?")
             || s.source.matches_at(s.at, "!=") || s.source.matches_at(s.at, ";")

@@ -124,12 +124,38 @@ class Site(BaseHTTPRequestHandler):
                 <script src="/status.js"></script>
                 <script>document.getElementById('result').textContent = 'Inline ran';</script>""",
                          **{"Content-Security-Policy": policy})
+        elif self.path == "/policy-nonce":
+            nonce = "Q2xveE5vbmNlVGVzdDEyMw=="
+            policy = f"script-src 'nonce-{nonce}' 'strict-dynamic' 'unsafe-inline' http: https:; style-src 'none'"
+            # Match a search page's 92,780 inline bytes. Each source contributes to the result.
+            parts = [
+                (81, "const result = document.getElementById('result');"),
+                (92, "let message = 'Matching';"),
+                (65_020, "message += ' nonce';"),
+                (27_351, "message += ' ran';"),
+                (236, "result.textContent = message;"),
+            ]
+            scripts = "".join(f'<script nonce="{nonce}">{code.rjust(size)}</script>' for size, code in parts)
+            self.respond(f"""<style>p {{ display: none }}</style><p id="result">Waiting</p>
+                {scripts}
+                <script nonce="{nonce.lower()}">document.getElementById('result').textContent = 'Wrong case ran';</script>
+                <script>document.getElementById('result').textContent = 'Missing nonce ran';</script>
+                <script src="/blocked-by-nonce.js"></script>""",
+                         **{"Content-Security-Policy": policy})
         elif self.path == "/theme.css":
             self.respond("main > h1.status { background: #247b59; padding: 8px }", "text/css")
-        elif self.path == "/status.js":
+        elif self.path in ("/status.js", "/blocked-by-nonce.js"):
             script = """const source = document.querySelector('#missing')?.textContent ?? 'External';
                 document.getElementById('result').textContent = `${source} ran`;"""
             self.respond("/*" + "x" * 20000 + "*/" + script, "text/javascript")
+        elif self.path in ("/oversized-script", "/missing-script"):
+            self.respond(f"""<p id="result">Static result</p>
+                <script>document.getElementById('result').textContent = 'Earlier script ran';</script>
+                <script src="{self.path}.js"></script>
+                <link rel="stylesheet" href="/theme.css">""")
+        elif self.path == "/oversized-script.js":
+            # The gzip transfer fits, but decoding exceeds the script limit by one byte.
+            self.respond(" " * 65_537, "text/javascript")
         elif self.path == "/password":
             self.respond('<p>HTTP only</p><form method="post"><input type="password"></form>' + PAGE)
         elif self.path == "/secure":
@@ -356,6 +382,19 @@ def check_policy(ui, server, cookie):
     assert ui.command("grim", "-t", "ppm", "-").count(bytes.fromhex("247b59")) > 1000
     assert sorted(server.requests[before:]) == [
         ("/policy-active", cookie), ("/status.js", cookie), ("/theme.css", cookie)]
+    before = len(server.requests)
+    ui.visit(server.origin + "/policy-nonce")
+    ui.expect("Matching nonce ran")
+    assert server.requests[before:] == [("/policy-nonce", cookie)], server.requests[before:]
+
+
+def check_script_budget(ui, server):
+    for path, expected in [("/oversized-script", "Static result"), ("/missing-script", "Earlier script ran")]:
+        before = len(server.requests)
+        ui.visit(server.origin + path)
+        ui.expect(expected)
+        paths = [request for request, _ in server.requests[before:]]
+        assert paths[0] == path and sorted(paths[1:]) == [path + ".js", "/theme.css"], paths
 
 
 def check(env, first, second):
@@ -414,6 +453,7 @@ def check(env, first, second):
             assert first.requests[before:] == [(path, "trip=7")]
             assert ui.worker() == confirmation
         check_policy(ui, first, "trip=7")
+        check_script_budget(ui, first)
         print("Tab and origin separation, blocked form, resource redirects and reader policies passed")
         ui.visit(url + "/slow")
         assert first.waiting.wait(2)
@@ -480,6 +520,7 @@ def check_tls(env, certs):
                 ("/submit", server.origin, "__Host-trip=8", b"sample=demo42")
             ], server.submissions
             check_policy(ui, server, "__Host-trip=8")
+            check_script_budget(ui, server)
             check_search(ui, server)
             check_post_history(ui, server)
             check_fragments(ui, server)

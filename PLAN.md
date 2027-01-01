@@ -225,7 +225,7 @@ Use a fresh profile and a matching viewport, language, fonts and network for eac
 
 ### Live browsing checks
 
-Google Search used script nonces and `strict-dynamic` with about 91 KiB of inline code in the 1 January Linux sample. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts. Next, implement `async`/`await` using the Promise queue, then load modules with the required origin and policy checks. Measure execution costs before raising the current 64 KiB script budget. [Response samples](REPORT.md#live-site-requirements)
+The 1 January Linux build accepts Google Search’s single nonce and `strict-dynamic` policy. In a replay of the five inline scripts, the first two ran together. The third, 65,020 bytes long, uses nested function expressions, statement blocks and bitwise operators. Implement those language features next and repeat the replay before testing both live queries. Keep the 64 KiB per-script limit and the 128 KiB total on pages without forms while measuring CPU and memory. Then add `async`/`await` using the Promise queue and load modules with origin and policy checks. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts. [Response samples](REPORT.md#live-site-requirements)
 
 - **DuckDuckGo Lite** — repeat the same-tab Back check with an Arabic query when the service returns listings. The latest packaged run received a human-verification prompt for both languages.
 - **Google** — submit a query with Enter and the button, see actual results, open one and return. Repeat with Arabic and English.

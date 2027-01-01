@@ -1,8 +1,20 @@
 namespace clox_engine
 
-// Top-level web scripts share this budget across inline and external
-// sources. Callbacks, eval and worker payloads retain their own limits.
+// Keep each source within the network resource limit. Pages with forms
+// retain the smaller aggregate limit used for safe query-only navigation.
 const MAX_WEB_SCRIPT_BYTES: u64 = 65_536
+const MAX_WEB_SCRIPT_TOTAL: u64 = 131_072
+
+@derive(Copy)
+priv struct ScriptBudget {
+    bytes: u64 = 0,
+    exceeded: bool = false,
+}
+
+priv fn ScriptBudget.add(mut budget: ScriptBudget, size: u64) {
+    budget.bytes += size
+    if size > MAX_WEB_SCRIPT_BYTES || budget.bytes > MAX_WEB_SCRIPT_TOTAL { budget.exceeded = true }
+}
 
 // The renderer can describe a request. Only the browser resolves a destination
 // and checks the response type, origin and redirects.
@@ -21,7 +33,7 @@ pub fn Resource.permitted(item: Resource, policy: clox_core.WebPolicy) -> bool {
         return if item.image { policy.images } else { policy.media }
     }
     if item.image { return false }
-    if item.script { policy.scripts } else { policy.styles }
+    if item.script { policy.scripts && policy.script_nonce.is_empty() } else { policy.styles }
 }
 
 priv struct SourcePart {
@@ -35,7 +47,8 @@ pub struct WebSource {
     parts: Vec<SourcePart> = [],
     media_nodes: Vec<u64> = [],
     missing_script: bool = false,
-    inline_script_bytes: u64 = 0,
+    has_noscript: bool = false,
+    inline_budget: ScriptBudget = ScriptBudget {},
     doc: Document = Document { nodes: [], css: "" },
 }
 
@@ -70,6 +83,20 @@ fn WebTag.keyword(tag: WebTag, name: str) -> str {
     std.text.ascii_lower_str(tag.value(name).trim())
 }
 
+priv fn WebTag.matches_script_nonce(tag: WebTag, nonce: str) -> bool {
+    if tag.value("nonce") != nonce { return false }
+    // A dangling start tag can swallow a later element's nonce. The reader
+    // retains up to 64 attributes with lowercased names, including duplicates.
+    for i in 0..tag.attributes.len() {
+        let name = tag.attributes[i].0
+        for j in 0..i {
+            if tag.attributes[j].0 == name { return false }
+        }
+        if name.contains("<") || tag.value(name).contains("<") { return false }
+    }
+    true
+}
+
 priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fails { RenderError } {
     let script = tag.name == "script"
     let kind = tag.keyword("type")
@@ -84,7 +111,9 @@ priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fail
     }
     let external = tag.name == "link" || (script && tag.has("src"))
     let policy = page.doc.policy
-    let allowed = if script {
+    let allowed = if script && !policy.script_nonce.is_empty() {
+        !external && tag.matches_script_nonce(policy.script_nonce)
+    } else if script {
         if external { policy.scripts } else { policy.inline_scripts }
     } else {
         if external { policy.styles } else { policy.inline_styles }
@@ -106,8 +135,8 @@ priv fn WebSource.include(mut page: WebSource, tag: WebTag, code: view str) fail
         // Keep the source slot, but only copy code we can use. Overrunning
         // the script budget blocks execution of earlier scripts too.
         let retain = if script {
-            page.inline_script_bytes += code.len()
-            page.inline_script_bytes <= MAX_WEB_SCRIPT_BYTES
+            page.inline_budget.add(code.len())
+            !page.inline_budget.exceeded
         } else { code.len() < 65536 }
         let inline = if retain { code.to_owned() } else { "" }
         page.parts.push(SourcePart { script, inline: move inline })
@@ -203,7 +232,7 @@ pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolic
     let reader = Reader.new(source)?
     reader.allow_style = policy.inline_styles
     let page = WebSource {}
-    page.doc.policy = policy
+    page.doc.policy = policy.clone()
     let at = 0u64
     loop {
         let .Some(tag) = reader.next_tag(source, mut at, true)? else { break }
@@ -218,6 +247,7 @@ pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolic
                 let raw = head_text(source, mut at, tag.name)
                 if reader.skip_depth > 0 || tag.hidden || start + raw.len() == source.len() { continue }
                 if tag.name == "title" && reader.title.is_empty() { reader.title = web_title(raw) }
+                if tag.name == "noscript" && !reader.in_head && !raw.is_empty() { page.has_noscript = true }
                 if tag.name == "script" || tag.name == "style" { page.include(tag, raw)? }
             },
             "link" => {
@@ -254,7 +284,7 @@ pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolic
 
 /// Empty response slots stand for blocked or unavailable resources. Execute
 /// separate script sources, in order, only after all responses have arrived.
-pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebStorage)
+pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebStorage, script_limit_exceeded: bool = false)
         -> Document fails { RenderError } {
     if bodies.len() != prepared.resources.len() { fail .InvalidHtml }
     let doc = move prepared.doc
@@ -264,8 +294,20 @@ pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebS
         add_media(mut doc.media, node, doc.nodes[node].tag, bodies[first + i])
     }
     doc.storage = move storage
-    apply_sources(mut doc, prepared.parts, bodies, prepared.missing_script, prepared.inline_script_bytes)
+    if script_limit_exceeded { prepared.inline_budget.exceeded = true }
+    let executed = apply_sources(mut doc, prepared.parts, bodies, prepared.missing_script, prepared.inline_budget)
+    // An otherwise empty body can still offer links inside noscript. Only
+    // switch to Reader when no script committed, including timers or storage.
+    if !executed && prepared.has_noscript && !doc.has_body_content() { fail .UnsupportedScript }
     doc
+}
+
+priv fn Document.has_body_content(doc: Document) -> bool {
+    if !doc.fields.is_empty() { return true }
+    for node in doc.nodes {
+        if node.media_element() || !node.href.is_empty() || !node.text.trim_view().is_empty() { return true }
+    }
+    false
 }
 
 priv fn source_text(part: SourcePart, bodies: [str]) -> view str from { part, bodies } {
@@ -274,11 +316,11 @@ priv fn source_text(part: SourcePart, bodies: [str]) -> view str from { part, bo
 }
 
 priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], skipped_script: bool,
-                      inline_script_bytes: u64) {
+                      inline_budget: ScriptBudget) -> bool {
     let missing_script = skipped_script
     let scripts: Vec<view str> = []
     let external_script = false
-    let bytes = inline_script_bytes
+    let budget = inline_budget
     for i in 0..parts.len {
         let code = source_text(parts[i], bodies)
         if code.is_empty() {
@@ -288,9 +330,9 @@ priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], ski
         if parts[i].script {
             if parts[i].request is .Some(_) {
                 external_script = true
-                bytes += code.len()
+                budget.add(code.len())
             }
-            if bytes <= MAX_WEB_SCRIPT_BYTES { scripts.push(code) }
+            if !budget.exceeded { scripts.push(code) }
         } else if doc.css.len() + code.len() + 1 <= 65536 {
             if !doc.css.is_empty() { doc.css.push("\n") }
             doc.css.push(code)
@@ -298,13 +340,15 @@ priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], ski
     }
     // A script expected to cancel submit may have failed to install. In that
     // case retain the static document but prevent accidental form navigation.
-    if bytes > MAX_WEB_SCRIPT_BYTES {
+    if budget.exceeded || (!doc.web_forms.is_empty() && budget.bytes > MAX_WEB_SCRIPT_BYTES) {
         if !missing_script && !external_script && doc.simple_search() {
             doc.web_forms[0].hidden = []
             doc.web_forms[0].query_only = true
             doc.fields[0].required = true
         } else { doc.web_forms = [] }
-    } else if (!scripts.is_empty() && (try run_scripts(mut doc, scripts)) is .Err(_)) || missing_script {
-        doc.web_forms = []
+        return false
     }
+    let executed = !scripts.is_empty() && (try run_scripts(mut doc, scripts)) is .Ok(_)
+    if missing_script || (!scripts.is_empty() && !executed) { doc.web_forms = [] }
+    executed
 }

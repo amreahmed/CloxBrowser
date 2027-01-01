@@ -95,6 +95,14 @@ fn Script.property_key(mut s: Script, doc: Document, optional: bool) -> Option<s
 
 fn Script.get_property(mut s: Script, value: ScriptValue, key: str) -> ScriptValue fails { RenderError } {
     if s.skipping() { return .Undefined }
+    if value is .Window {
+        check_key(key)?
+        if key == "document" { return .Element(0) }
+        let .Ok(property) = try s.binding(key, true) else { return .Undefined }
+        let result = property.value.clone()
+        s.charge(result)?
+        return result
+    }
     if value is .Text(text) && key == "length" {
         let size = 0i64
         let at = 0u64
@@ -118,6 +126,11 @@ fn Script.get_property(mut s: Script, value: ScriptValue, key: str) -> ScriptVal
 
 fn Script.set_property(mut s: Script, value: ScriptValue, move key: str, move item: ScriptValue) fails { RenderError } {
     if s.skipping() { return }
+    if value is .Window {
+        check_key(key)?
+        if key == "document" || key == "undefined" || key == "NaN" || key == "Infinity" { fail .UnsupportedScript }
+        return s.assign_binding(move key, move item, true)?
+    }
     let .Object(id) = value else { fail .UnsupportedScript }
     check_key(key)?
     if s.objects[id].length is .Some(length) {
@@ -211,7 +224,8 @@ priv fn Script.predicate(mut s: Script, doc: Document, value: ScriptValue, find:
     answer
 }
 
-fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> ScriptValue fails { RenderError } {
+fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue, move receiver: ScriptValue = .Undefined)
+        -> ScriptValue fails { RenderError } {
     let skip = s.skip_effects
     let chain = false
     loop {
@@ -222,10 +236,12 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> S
         let optional = s.take_optional(value)?
         if optional { chain = true }
         if s.take('(')? {
-            value = s.call(doc, move value)?
+            value = s.call(doc, move value, move receiver)?
+            receiver = .Undefined
             continue
         }
         let .Some(key) = s.property_key(doc, optional)? else { break }
+        receiver = .Undefined
         s.skip()?
         if s.assignment_operator() {
             if chain { fail .ScriptSyntax }
@@ -245,8 +261,12 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> S
                 continue
             }
         }
-        if value is .Object(id) && s.objects[id].props.contains(key) {
-            value = s.get_property(value, key)?
+        if value is .Window || (value is .Object(id) && s.objects[id].props.contains(key)) {
+            // Retain the base for both obj.method() and obj.method?.().
+            receiver = move value
+            value = s.get_property(receiver, key)?
+        } else if value.callable() && key == "call" && s.take('(')? {
+            value = s.call_method(doc, move value, key)?
         } else if s.promise_method(value, key) && s.take('(')? {
             value = s.react(doc, value, key)?
         } else if key == "push" && s.take('(')? {

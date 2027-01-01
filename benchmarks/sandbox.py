@@ -67,6 +67,20 @@ def renderer(binary):
                 raise
 
 
+def render_with_fallback(binary, body, script):
+    policy = {"scripts": False, "inline_scripts": False, "script_nonce": "Test1234",
+              "eval_strings": False, "data_workers": False}
+    fallback = "<noscript><a href='/help'>Help</a></noscript>"
+    with renderer(binary) as (channel, worker):
+        frame(channel, {"secure": True, "policy": policy})
+        frame(channel, f"<body>{fallback}{body}<script nonce='Test1234'>{script}</script></body>")
+        assert reply(channel) == []
+        frame(channel, {"storage": EMPTY, "bodies": []})
+        update = reply(channel)
+    assert worker.returncode == 0
+    return update
+
+
 def check(binary):
     # A plain stdin pipe cannot serve as an authenticated browser channel.
     result = subprocess.run([binary, "--clox-renderer"], input=b"", timeout=3)
@@ -112,6 +126,23 @@ def check(binary):
         assert update["reader"] and update["view_data"]["title"] == "Static"
         assert update["storage"] == EMPTY
         assert worker.wait(timeout=3) == 0
+
+    write = "localStorage.setItem('opened', 'yes');"
+    failed = write + " throw 'failed';"
+    for body in ("", "<main><div id='app'> </div></main>"):
+        update = render_with_fallback(binary, body, failed)
+        assert update["reader"] and update["storage"] == EMPTY
+        nodes = update["view_data"]["nodes"]
+        assert nodes[2]["href"] == "/help" and nodes[3]["text"] == "Help"
+    for body in ("<p>Static</p>", "<input>", f"<img src='{strip}'>", "<a href='/' aria-label='Home'></a>"):
+        update = render_with_fallback(binary, body, failed)
+        assert not update["reader"] and update["storage"] == EMPTY
+
+    update = render_with_fallback(binary, "", "setTimeout(() => { document.title = 'Finished'; }, 100);")
+    assert not update["reader"] and update["deadline"] == 100
+    assert len(update["view_data"]["nodes"]) == 2
+    update = render_with_fallback(binary, "", write)
+    assert not update["reader"] and update["storage"]["local"] == [{"key": "opened", "value": "yes"}]
 
     for invalid in (struct.pack(">I", LIMIT + 1), b"\0\0\0\x01\xff", b"\0\0\0\x06act"):
         with renderer(binary) as (channel, worker):

@@ -63,15 +63,42 @@ test "active web budgets cap discovery and require matching response slots" {
     assert bad.title == "OK"
 }
 
-test "web scripts run up to the shared 64 KiB boundary and roll back the whole set beyond it" {
+test "pages with forms retain the shared 64 KiB script budget even when the form appears last" {
     let first = "document.title = 'Loaded';"
-    let source = "<title>Before</title><script>$first</script><script src='main.js'></script>"
+    let source = "<title>Before</title><script>$first</script><script src='main.js'></script><form><button>Send</button></form>"
     let last = "document.title += ' twice';"
     let padding = " ".repeat(MAX_WEB_SCRIPT_BYTES - first.len() - last.len())
     let exact = finish_web(prepare_web(source)?, ["$padding$last"], WebStorage {})?
     assert exact.title == "Loaded twice"
+    assert (try submission(exact, 2, 3)) is .Ok(_)
     let overflow = finish_web(prepare_web(source)?, ["$padding $last"], WebStorage {})?
     assert overflow.title == "Before"
+    assert (try submission(overflow, 2, 3)) is .Err(.UnsupportedHtml)
+}
+
+test "pages without forms run two 64 KiB scripts and roll back both one byte over 128 KiB" {
+    let first = "document.title = 'Loaded';"
+    let last = "document.title += ' twice';"
+    let first_pad = " ".repeat(MAX_WEB_SCRIPT_BYTES - first.len())
+    let last_pad = " ".repeat(MAX_WEB_SCRIPT_BYTES - last.len())
+    let start = "<title>Before</title><script>$first$first_pad</script>"
+    let source = "$start<script src='main.js'></script>"
+    let exact = finish_web(prepare_web(source)?, ["$last$last_pad"], WebStorage {})?
+    assert exact.title == "Loaded twice"
+    let overflow = finish_web(prepare_web("$source<script> </script>")?, ["$last$last_pad"], WebStorage {})?
+    assert overflow.title == "Before"
+    let inline = active_document("$start<script>$last$last_pad</script>")?
+    assert inline.title == "Loaded twice"
+}
+
+test "one oversized script rolls back earlier scripts even below the 128 KiB total without forms" {
+    let start = "<title>Before</title><script>document.title = 'First';</script>"
+    let oversized = " ".repeat(MAX_WEB_SCRIPT_BYTES + 1)
+    let inline = active_document("$start<script>$oversized</script>")?
+    assert inline.title == "Before"
+    let page = prepare_web("$start<script src='main.js'></script>")?
+    let external = finish_web(move page, [move oversized], WebStorage {})?
+    assert external.title == "Before"
 }
 
 test "CSP filters resource discovery, inline styles and hidden attributes before scripts run" {
@@ -90,6 +117,35 @@ test "CSP filters resource discovery, inline styles and hidden attributes before
     assert !Resource { href: "/", script: true, media: true }.permitted(policy)
     assert !Resource { href: "/", script: false, media: true, image: true }.permitted(policy)
     assert !Resource { href: "/", script: false }.permitted(policy)
+}
+
+test "CSP accepts matching case-sensitive nonces on inline classic scripts" {
+    let policy = clox_core.WebPolicy { scripts: false, inline_scripts: false, script_nonce: "Ab9+/==" }
+    let page = prepare_web(r#"<title>Before</title><form><button>Send</button></form>
+        <script NONCE="Ab9+/==" type="text/javascript">document.title = 'First';</script>
+        <script nonce="&#65;b9+/==">document.title += ' second';</script>"#, policy)?
+    assert page.resources.is_empty()
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert doc.title == "First second"
+    assert (try submission(doc, 2, 3)) is .Ok(_)
+}
+
+test "CSP nonce overrides generic script permissions and rejects ambiguous attributes" {
+    let policy = clox_core.WebPolicy { script_nonce: "Ab9", inline_styles: false }
+    assert !Resource { href: "/other.js", script: true }.permitted(policy)
+    for attrs in [
+        "", "nonce", "nonce=ab9", "nonce=' Ab9'", "nonce=Ab9 src=/other.js", "src='' nonce=Ab9",
+        "nonce=Ab9 type=module", "nonce=Ab9 NONCE=other", "nonce=Ab9 id=x ID=y",
+        "data-x=<ScRiPt nonce=Ab9", "data-x='&lt;style' nonce=Ab9", "<LiNk nonce=Ab9",
+        "style='<script' nonce=Ab9", "style=x STYLE=y nonce=Ab9",
+    ] {
+        let form = "<title>Before</title><form><button>Send</button></form>"
+        let page = prepare_web("$form<script $attrs>document.title = 'Blocked';</script>", policy)?
+        assert page.resources.is_empty()
+        let doc = finish_web(move page, [], WebStorage {})?
+        assert doc.title == "Before"
+        assert (try submission(doc, 2, 3)) is .Err(.UnsupportedHtml)
+    }
 }
 
 test "CSP blocks dynamic evaluation, worker creation and script-written inline styles" {

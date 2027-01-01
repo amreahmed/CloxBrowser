@@ -118,7 +118,7 @@ test "failed worker startup retires just that worker's queued and future request
 test "worker isolates DOM storage timers and nested workers from its global scope" {
     for source in [
         "document.title='no'", "onmessage=e=>{localStorage.clear()}", "setTimeout(()=>{},0)",
-        "let nested=new Worker('data:text/javascript,')", "eval('document.title')",
+        "let nested=new Worker('data:text/javascript,')", "eval('document.title')", "window.example=1",
     ] {
         let doc = parse_local("<script>let w = new Worker(\"data:text/javascript,$source\");</script>")?
         assert (try run_task(mut doc, .Timer, 0)) is .Err(.UnsupportedScript)

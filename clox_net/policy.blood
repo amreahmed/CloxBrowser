@@ -63,6 +63,41 @@ priv fn source_list(raw: str, page: std.url.Url) -> Option<Sources> {
     .Some(sources)
 }
 
+// 'strict-dynamic' with one nonce authorizes matching inline scripts only.
+// Legacy scheme and inline fallbacks grant no permission to the parser.
+priv fn script_sources(raw: str, page: std.url.Url, mut nonce: str) -> Option<Sources> {
+    let folded = std.text.ascii_lower_str(raw)
+    if !folded.contains("'strict-dynamic'") { return source_list(folded, page) }
+    let sources = Sources {}
+    let strict = false
+    let at = 0u64
+    while at < folded.len() {
+        let (start, end) = std.text.next_word(folded, at)
+        if start == end { break }
+        let token = folded[start..end]
+        match token {
+            "'strict-dynamic'" if !strict => strict = true,
+            "'unsafe-eval'" => sources.eval_strings = true,
+            "'unsafe-inline'" | "'report-sample'" | "https:" | "http:" => {},
+            _ => {
+                if !nonce.is_empty() || !token.starts_with("'nonce-") || !token.ends_with("'") { return .None }
+                // CSP base64-value is compared literally, including case and padding.
+                let value = raw[start + 7..end - 1]
+                let stop = value.skip_bytes(0) { c =>
+                    std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '-' || c == '_'
+                }
+                if stop == 0 || (stop < value.len() && value[stop..] != "=" && value[stop..] != "==") {
+                    return .None
+                }
+                nonce = value.clone()
+            },
+        }
+        at = end
+    }
+    if !strict || nonce.is_empty() { return .None }
+    .Some(sources)
+}
+
 priv fn effective(rules: Map<str, Sources>, name: str, fallback: Sources) -> Sources {
     if rules.get_view(name) is .Some(sources) { return sources.to_owned() }
     fallback
@@ -79,17 +114,19 @@ fn document_policy(headers: http.ClientHeaders, page: std.url.Url) -> Option<clo
     let policy = single_header(headers, key) ?? return .None
     if policy.len() > 8192 || !std.bytes.is_ascii(policy) || policy.contains(",") { return .None }
     let rules: Map<str, Sources> = Map.new()
+    let script_nonce = ""
     for part in std.text.split_views(policy, ";") {
-        let directive = std.text.ascii_lower_str(part.trim())
+        let directive = part.trim()
         if directive.is_empty() { continue }
         let (_, stop) = std.text.next_word(directive, 0)
-        let name = directive[..stop].clone()
+        let name = std.text.ascii_lower_str(directive[..stop].clone())
         let raw = directive[stop..].trim()
         if rules.contains(name) { return .None }
         let sources = match name {
-            "default-src" | "script-src" | "style-src" | "img-src" | "media-src" |
-            "child-src" | "worker-src" => source_list(raw, page) ?? return .None,
-            "form-action" if raw == "'self'" => Sources {},
+            "script-src" => script_sources(raw, page, mut script_nonce) ?? return .None,
+            "default-src" | "style-src" | "img-src" | "media-src" |
+            "child-src" | "worker-src" => source_list(std.text.ascii_lower_str(raw), page) ?? return .None,
+            "form-action" if std.text.eq_ignore_ascii_case(raw, "'self'") => Sources {},
             "block-all-mixed-content" if page.scheme == "https" && raw.is_empty() => Sources {},
             // No base URL overrides, plug-ins, frames, remote fonts, app
             // manifests, script network APIs or reporting endpoints.
@@ -102,7 +139,7 @@ fn document_policy(headers: http.ClientHeaders, page: std.url.Url) -> Option<clo
     let unrestricted = Sources { same_origin: true, inline: true, data: true, eval_strings: true }
     let base = effective(rules, "default-src", unrestricted)
     let scripts = effective(rules, "script-src", base)
-    if !scripts.same_origin && !scripts.inline { return .None }
+    if !scripts.same_origin && !scripts.inline && script_nonce.is_empty() { return .None }
     let styles = effective(rules, "style-src", base)
     let images = effective(rules, "img-src", base)
     let media = effective(rules, "media-src", base)
@@ -110,6 +147,7 @@ fn document_policy(headers: http.ClientHeaders, page: std.url.Url) -> Option<clo
     let workers = effective(rules, "worker-src", children)
     .Some(clox_core.WebPolicy {
         scripts: scripts.same_origin, inline_scripts: scripts.inline, eval_strings: scripts.eval_strings,
+        script_nonce: move script_nonce,
         data_workers: workers.data, styles: styles.same_origin, inline_styles: styles.inline,
         images: images.same_origin, data_images: images.data, media: media.same_origin, data_media: media.data,
     })

@@ -13,7 +13,7 @@ struct WebView {
     title: str,
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 @std.Json(deny_unknown_fields)
 struct RenderMode {
     secure: bool,
@@ -23,6 +23,7 @@ struct RenderMode {
 @derive(std.Json)
 struct RenderInput {
     bodies: Vec<str>,
+    script_limit_exceeded: bool = false,
     storage: clox_engine.WebStorage,
 }
 
@@ -225,12 +226,16 @@ priv fn render_initial(mode: Option<RenderMode>) -> Option<clox_engine.Document>
     if !send_frame(0, resources) { return .None }
     let frame = read_frame(0) ?? return .None
     let input = std.json.decode<RenderInput>(frame) ?? return .None
-    let reader = prepared is .Err(_)
-    let doc = if move prepared is .Ok(page) {
-        clox_engine.finish_web(move page, input.bodies, move input.storage) ?? return .None
-    } else {
-        read_document(source) ?? return .None
+    let active: Option<clox_engine.Document> = .None
+    if move prepared is .Ok(page) {
+        let finished = try clox_engine.finish_web(move page, input.bodies, move input.storage, input.script_limit_exceeded)
+        if !(finished is .Err(.UnsupportedScript)) {
+            let .Ok(doc) = move finished else { return .None }
+            active = .Some(move doc)
+        }
     }
+    let reader = active is .None
+    let doc = active ?? (read_document(source) ?? return .None)
     let initial = snapshot(doc) ?? return .None
     for item in doc.media {
         initial.media.push(EncodedMedia {
