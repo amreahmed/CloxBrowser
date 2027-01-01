@@ -12,11 +12,11 @@ fn Script.take_keyword(mut s: Script, word: str) -> bool fails { RenderError } {
     true
 }
 
-fn Script.arguments(mut s: Script, doc: Document) -> Vec<ScriptValue> fails { RenderError } {
+fn Script.arguments(mut s: Script, doc: Document, consumed: u64 = 0) -> Vec<ScriptValue> fails { RenderError } {
     let args: Vec<ScriptValue> = []
     if !s.take(')')? {
         loop {
-            if args.len() >= 16 { fail .Limit }
+            if consumed + args.len() >= 16 { fail .Limit }
             args.push(s.expression(doc)?)
             if s.take(')')? { break }
             if !s.take(',')? { fail .UnsupportedScript }

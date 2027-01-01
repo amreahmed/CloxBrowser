@@ -174,7 +174,11 @@ fn Script.react(mut s: Script, doc: Document, value: ScriptValue, method: str) -
             success = s.job_handler(doc)?
             if s.take(',')? { failure = s.job_handler(doc)? }
         }
-        if !s.take(')')? { fail .UnsupportedScript }
+        // During body checks the receiver might have an ordinary method.
+        // Real promises also evaluate extra arguments for their side effects.
+        if s.take(',')? {
+            let _ = s.arguments(doc, if method == "catch" { 1u64 } else { 2u64 })?
+        } else if !s.take(')')? { fail .UnsupportedScript }
     }
     s.depth -= 1
     if s.skipping() { return .Undefined }

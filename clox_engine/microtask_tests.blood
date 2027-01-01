@@ -145,6 +145,20 @@ test "then accepts ordinary expressions and respects custom methods" {
     assert doc.title == "5ok"
 }
 
+test "body checks allow ordinary then and catch methods with extra arguments" {
+    let doc = parse_local(r#"<script>
+        function show(a, b, c) { document.title += c; }
+        const custom = {then: show, "catch": show};
+        queueMicrotask(() => {
+            custom.then(1, 2, 'A');
+            custom.catch(1, 2, 'B');
+        });
+        let mark = 'before';
+        Promise.resolve('ok').then(v => { document.title += mark; }, null, mark = 'C');
+    </script>"#)?
+    assert doc.title == "ABC"
+}
+
 test "a throwing subscriber rejects only its own branch" {
     let doc = parse_local(r#"<script>
         const source = Promise.resolve('ready');
