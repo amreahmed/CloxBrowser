@@ -58,6 +58,25 @@ def panel_action(ui, row):
             *(["-k", "Down"] * row), "-k", "Return")
 
 
+def wait_for_profile(ui, profile, *, saved):
+    # wtype can exit before Clox handles Return or finishes writing the JSON.
+    deadline = time.monotonic() + 5
+    while True:
+        if ui.proc.poll() is not None:
+            raise RuntimeError(f"Unexpected browser exit {ui.proc.returncode}")
+        if saved:
+            try:
+                return json.loads(profile.read_text())
+            except (FileNotFoundError, json.JSONDecodeError) as error:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Waiting for a complete session at {profile}") from error
+        elif not profile.exists():
+            return
+        elif time.monotonic() >= deadline:
+            raise TimeoutError(f"Waiting for removal of {profile}")
+        time.sleep(.02)
+
+
 def ctrl_shift(ui, key):
     ui.keys("-M", "ctrl", "-M", "shift", "-k", key, "-m", "shift", "-m", "ctrl")
 
@@ -76,7 +95,7 @@ def check(env, server):
         scrolled = page_pixels(ui)
         assert top != scrolled
         panel_action(ui, 4)
-        saved = json.loads(profile.read_text())
+        saved = wait_for_profile(ui, profile, saved=True)
         assert saved["active"] == 0 and [tab["path"] for tab in saved["tabs"]] == urls
         assert saved["tabs"][0]["scroll"] == 80 and saved["tabs"][49]["title"] == "Article /49"
         assert requests == ["/49", "/0"], requests
@@ -117,7 +136,7 @@ def check(env, server):
         assert page_pixels(ui) == scrolled
         assert requests == ["/49", "/0", "/0", "/1", "/1", "/2", "/3", "/0"], requests
         panel_action(ui, 5)
-        assert not profile.exists()
+        wait_for_profile(ui, profile, saved=False)
     print("Protected tab and draft survived. Only the eligible page reloaded. Saved list removed.")
 
 
