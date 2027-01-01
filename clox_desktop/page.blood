@@ -7,6 +7,7 @@ pub struct Page {
     styles: Vec<clox_engine.Style>,
     opened_ms: u64 = 0,
     placeholder: bool = false,
+    post_result: bool = false,
     active_web: bool = false,
     renderer: u64 = 0,
     events: Vec<clox_engine.DomEvent> = [],

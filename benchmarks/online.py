@@ -52,8 +52,11 @@ document.querySelector('button').addEventListener('click', () => {
     let message = 'before';
     const first = Promise.race([Promise.resolve('A'), 'B']);
     const outcomes = Promise.allSettled([Promise.reject('offline')]);
-    Promise.all([first, outcomes]).then(values => {
-        result.textContent = message + ' ' + values[0] + ' ' + values[1][0].reason;
+    const delayed = new Promise(resolve => {
+        setTimeout(() => { resolve('ready'); }, 20);
+    });
+    Promise.all([first, outcomes, delayed]).then(values => {
+        result.textContent = message + ' ' + values[0] + ' ' + values[1][0].reason + ' ' + values[2];
     });
     message = 'After click';
 });
@@ -157,6 +160,15 @@ class Site(BaseHTTPRequestHandler):
                 <input type="hidden" name="extra" value="omit"></form>""")
         elif self.path == "/search?q=two+words":
             self.respond("<p>Search received</p>" + STATE)
+        elif self.path == "/post-search":
+            self.respond("""<h1>Find articles</h1><form action="/results" method="post">
+                <input name="q" required><button>Search</button></form>""")
+        elif self.path == "/first-article":
+            self.respond("<h1>First article</h1>")
+        elif self.path == "/second-article":
+            self.respond("""<h1>Second article</h1><p id="status">Waiting</p><script>
+                document.getElementById('status').textContent = sessionStorage.getItem('resultClick');
+                </script>""")
         else:
             self.respond("Missing", status=404)
 
@@ -164,6 +176,16 @@ class Site(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.submissions.append((self.path, self.headers.get("Origin"),
                                         self.headers.get("Cookie"), body))
+        if self.path == "/results":
+            self.respond("""<h1>Results for two words</h1>
+                <p><a href="/first-article">Read one</a></p>
+                <p><a id="second" href="/second-article">Read two</a></p>
+                <script>
+                document.getElementById('second').addEventListener('click', () => {
+                    sessionStorage.setItem('resultClick', 'Second result clicked');
+                });
+                </script>""")
+            return
         self.respond("""<p>Confirmed</p><form action="/search?old=value">
             <input name="q"><button>Search</button></form>""" + STATE)
 
@@ -270,6 +292,28 @@ def check_search(ui, server):
     assert len(server.submissions) == posts
 
 
+def check_post_history(ui, server):
+    before = len(server.requests)
+    posts = len(server.submissions)
+    ui.visit(server.origin + "/post-search")
+    ui.expect("Find articles")
+    ui.keys("-k", "Tab", "two words", "-k", "Return")
+    ui.expect("Results for two words")
+    ui.keys("-k", "Tab", "-k", "Return")
+    ui.expect("First article")
+    ui.keys("-P", "Alt_L", "-k", "Left", "-p", "Alt_L")
+    ui.expect("Results for two words")
+    # The second link's click handler must still run on the restored page.
+    ui.keys("-k", "Tab", "-k", "Tab", "-k", "Return")
+    ui.expect("Second article")
+    ui.expect("Second result clicked")
+    paths = [path for path, _ in server.requests[before:]]
+    submissions = [(path, body) for path, _, _, body in server.submissions[posts:]]
+    assert paths == ["/post-search", "/first-article", "/second-article"], paths
+    assert submissions == [("/results", b"q=two+words")], submissions
+    print("Back restored interactive POST search results without replaying the request")
+
+
 def check_fragments(ui, server):
     def viewport():
         # Exclude the address bar and history buttons from the comparison.
@@ -300,8 +344,8 @@ def check_microtasks(ui, server):
     ui.visit(server.origin + "/microtasks")
     ui.expect("sync first queued first-chained timer")
     ui.keys("-k", "Tab", "-k", "Return")
-    ui.expect("After click A offline")
-    print("Promise chaining, array combinators, microtask order before timers and click capture passed")
+    ui.expect("After click A offline ready")
+    print("Promise chains, array combinators, microtask order and delayed click resolution passed")
 
 
 def check_policy(ui, server, cookie):
@@ -339,9 +383,10 @@ def check(env, first, second):
         ui.expect("Confirmed")
         ui.expect("Data Cairo 12")
         assert first.submissions == [("/confirm", url, "trip=7", b"name=Ada")], first.submissions
+        confirmation = ui.worker()
         ui.keys("-k", "Tab", "two words", "-k", "Return")
         ui.expect("Search received")
-        assert not children(ui.proc.pid)
+        assert ui.worker() == confirmation
         print("Redirect, cookie, concurrent CSS/JS, timer, crash recovery, input, POST and GET passed")
         ui.ctrl("t")
         ui.visit(url + "/state")
@@ -367,7 +412,7 @@ def check(env, first, second):
             ui.visit(url + path)
             ui.expect(text)
             assert first.requests[before:] == [(path, "trip=7")]
-            assert not children(ui.proc.pid)
+            assert ui.worker() == confirmation
         check_policy(ui, first, "trip=7")
         print("Tab and origin separation, blocked form, resource redirects and reader policies passed")
         ui.visit(url + "/slow")
@@ -387,6 +432,10 @@ def check(env, first, second):
         ui.expect("Data Cairo 12")
         assert first.requests[-1] == ("/state", None)
         check_search(ui, first)
+        check_post_history(ui, first)
+        ui.worker()
+        ui.keys("-M", "ctrl", "-M", "shift", "-k", "Delete", "-m", "shift", "-m", "ctrl")
+        assert not children(ui.proc.pid)
         check_fragments(ui, first)
         check_microtasks(ui, first)
     assert profile.read_bytes() == saved
@@ -432,6 +481,7 @@ def check_tls(env, certs):
             ], server.submissions
             check_policy(ui, server, "__Host-trip=8")
             check_search(ui, server)
+            check_post_history(ui, server)
             check_fragments(ui, server)
             check_microtasks(ui, server)
     print("Verified HTTPS form, protected clipboard, Secure cookie and same-origin POST passed")

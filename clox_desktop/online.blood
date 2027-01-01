@@ -85,6 +85,8 @@ fn Browser.request(mut b: Browser, input: str, destination: Destination)
         target = .History(0)
     } else if b.navigate_fragment(url, destination)? {
         return
+    } else if destination is .History(cursor) && b.restore_post(url, cursor)? {
+        return
     }
     b.unfocus()
     b.request_id += 1
@@ -115,7 +117,8 @@ fn Browser.receive(mut b: Browser, id: u64, move result: WebResult) needs { Sand
     let .Some(index) = b.owner(id) else { return }
     let .Some(p) = b.tabs[index].pending else { return }
     let destination = p.destination
-    let submitted = p.form || p.post is .Some(_)
+    let post = p.post is .Some(_)
+    let submitted = p.form || post
     b.tabs[index].pending = .None
     match move result {
         .Failed(message) => {
@@ -155,5 +158,6 @@ fn Browser.receive(mut b: Browser, id: u64, move result: WebResult) needs { Sand
     if submitted {
         let cursor = b.tabs[index].cursor
         b.tabs[index].history[cursor].submitted = true
+        b.tabs[index].page.post_result = post
     }
 }

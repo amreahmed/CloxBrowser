@@ -28,6 +28,19 @@ pub struct Tab {
     load_error: str = "",
 }
 
+// Retain one response and its sandbox for Back or Forward. The POST body
+// belongs to the pending request and never enters history or a saved session.
+struct CachedPost {
+    tab_id: u32,
+    document: u64,
+    page: Page,
+    focused_link: u64,
+    fragment_start: u64,
+    selection: clox_engine.Selection,
+    edited: bool,
+    changed: bool,
+}
+
 pub struct Browser {
     home: str,
     width: u64,
@@ -35,6 +48,7 @@ pub struct Browser {
     density: f32 = 1.0,
     fonts: clox_engine.Fonts,
     tabs: Vec<Tab> = [],
+    cached_post: Option<CachedPost> = .None,
     saver: MemorySaver = MemorySaver {},
     awake_sites: Vec<str> = [],
     playback: Playback = Playback {},
@@ -162,6 +176,7 @@ fn Browser.activate(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } fa
 fn Browser.close_tab(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     if index >= b.tabs.len() { return }
     let closing_active = index == b.active
+    if b.cached_post is .Some(saved) && saved.tab_id == b.tabs[index].memory.id { b.forget_post() }
     b.tabs[index].page.disconnect()
     let _ = b.tabs.try_remove(index)
     if b.tabs.is_empty() {
@@ -178,14 +193,45 @@ fn Browser.close_tab(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } f
 @derive(Copy)
 pub enum Destination { NewTab, Navigate, History(u64) }
 
-priv fn Tab.push_visit(mut tab: Tab, move visit: Visit) {
-    tab.cursor += 1
-    tab.history.truncate(tab.cursor)
-    tab.history.push(move visit)
+fn Browser.forget_post(mut b: Browser) needs { Sandbox } {
+    if b.cached_post.take() is .Some(saved) { saved.page.disconnect() }
+}
+
+priv fn Browser.push_visit(mut b: Browser, index: u64, move visit: Visit) needs { Sandbox } {
+    let next = b.tabs[index].cursor + 1
+    // A new branch can reuse the same history index and URL.
+    if b.cached_post is .Some(saved) && saved.tab_id == b.tabs[index].memory.id && saved.document >= next {
+        b.forget_post()
+    }
+    b.tabs[index].cursor = next
+    b.tabs[index].history.truncate(next)
+    b.tabs[index].history.push(move visit)
 }
 
 priv fn document_url(url: str) -> view str {
     url[..url.find("#") ?? url.len()]
+}
+
+fn Browser.restore_post(mut b: Browser, url: str, cursor: u64) -> bool
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let .Some(entry) = b.cached_post else { return false }
+    let tab = b.tabs[b.active]
+    if cursor == tab.cursor || entry.tab_id != tab.memory.id || entry.document != tab.history[cursor].document ||
+            document_url(entry.page.path) != document_url(url) { return false }
+    let saved = b.cached_post.take() ?? return false
+    saved.page.path = url.clone()
+    if saved.page.doc.title.is_empty() { saved.page.title = url.clone() }
+    b.address.editing = false
+    b.commit(b.active, move saved.page, .History(cursor))?
+    b.tabs[b.active].focused_link = saved.focused_link
+    b.tabs[b.active].fragment_start = saved.fragment_start
+    b.tabs[b.active].selection = saved.selection
+    b.tabs[b.active].edited = saved.edited
+    b.tabs[b.active].memory.changed = saved.changed
+    b.sync_focus(false)?
+    let field = b.tabs[b.active].field()
+    if field != 0 { b.refresh_field(field, saved.selection.focus & 0xffffffff) }
+    true
 }
 
 priv fn Browser.fragment_target(b: Browser, url: str) -> Option<(u64, u64)> {
@@ -239,7 +285,7 @@ fn Browser.navigate_fragment(mut b: Browser, url: str, destination: Destination)
     let after = std.num.min(position, b.last_scroll())
     if after != b.scroll() { b.scroll_to(after)? }
     if destination is .Navigate && next != b.tabs[index].cursor {
-        b.tabs[index].push_visit(Visit { path: url.clone(), document, submitted, scroll: after })
+        b.push_visit(index, Visit { path: url.clone(), document, submitted, scroll: after })
     } else {
         b.tabs[index].cursor = next
         b.tabs[index].history[next].scroll = after
@@ -284,27 +330,33 @@ fn Browser.open(mut b: Browser, path: str, destination: Destination) needs { San
 
 fn Browser.commit(mut b: Browser, index: u64, move page: Page, destination: Destination)
         needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
-    page.opened_ms = b.now_ms
-    match destination {
-        .NewTab => {
-            b.append_tab(move page, false)
-            b.activate(b.tabs.len() - 1)?
-            return
-        },
-        .Navigate => {
-            b.tabs[index].page.disconnect()
-            let next = b.tabs[index].cursor + 1
-            b.tabs[index].push_visit(Visit {
-                path: page.path.clone(), document: next, seek_fragment: is_web(page.path),
-            })
-            b.tabs[index].page = move page
-        },
-        .History(cursor) => {
-            b.tabs[index].page.disconnect()
-            b.tabs[index].cursor = cursor
-            b.tabs[index].history[cursor].path = page.path.clone()
-            b.tabs[index].page = move page
-        },
+    if !page.post_result { page.opened_ms = b.now_ms }
+    if destination is .NewTab {
+        b.append_tab(move page, false)
+        b.activate(b.tabs.len() - 1)?
+        return
+    }
+    let cursor = b.tabs[index].cursor
+    let previous = std.mem.replace(mut b.tabs[index].page, move page)
+    let reload = destination is .History(target) && target == cursor
+    if previous.post_result && !reload {
+        b.forget_post()
+        let tab = b.tabs[index]
+        b.cached_post = .Some(CachedPost {
+            tab_id: tab.memory.id, document: tab.history[cursor].document, page: move previous,
+            focused_link: tab.focused_link, fragment_start: tab.fragment_start, selection: tab.selection,
+            edited: tab.edited, changed: tab.memory.changed,
+        })
+    } else {
+        previous.disconnect()
+    }
+    let path = b.tabs[index].page.path.clone()
+    if destination is .History(target) {
+        b.tabs[index].cursor = target
+        b.tabs[index].history[target].path = move path
+    } else {
+        let seek_fragment = is_web(path)
+        b.push_visit(index, Visit { path: move path, document: cursor + 1, seek_fragment })
     }
     if b.playback.tab_id == b.tabs[index].memory.id { b.playback.node = 0 }
     b.tabs[index].focused_link = 0

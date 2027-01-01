@@ -1,5 +1,128 @@
 namespace clox_desktop
 
+priv fn receive_search(mut b: Browser, source: str, post: bool = true)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let url = if post { "https://example.org/search" } else { "https://example.org/search?q=tea" }
+    b.request_id += 1
+    b.tabs[b.active].pending = .Some(Pending {
+        id: b.request_id, url: url.clone(), destination: .Navigate, form: true,
+        post: if post { .Some("q=tea") } else { .None },
+    })
+    b.receive(b.request_id, reader_page(move url, source))?
+}
+
+test "Back restores the POST response, scroll, focus and section without requesting the search again" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(560, 240)
+        b.open("fixtures/index.html", .NewTab)?
+        let results = "<p>Intro</p>".repeat(30)
+        results.push("<h2 id='matches'>Matches</h2><a href='/entry'>First result</a><a href='/other'>Second</a>")
+        receive_search(mut b, results)?
+        let section = "https://example.org/search#matches"
+        b.open(section, .Navigate)?
+        b.move_focus(false)?
+        let scroll = b.scroll()
+        let first = b.tabs[0].focused_link
+        assert scroll > 0 && first == b.layout.links[0].node
+        let enter = Event.Key { key: 13, ctrl: false, shift: false, alt: false }
+        assert b.handle(enter)?
+        b.receive(b.request_id, .Failed("offline"))?
+        assert b.cached_post is .None && b.address.value == section
+        assert b.handle(enter)?
+        b.receive(b.request_id, reader_page("https://example.org/entry", "<p>Entry</p>"))?
+        b.open("https://example.org/slow", .Navigate)?
+        let stale = b.request_id
+        assert b.handle(.Key { key: 0x40000050, ctrl: false, shift: false, alt: true })?
+        b.receive(stale, reader_page("https://example.org/slow", "<p>Late</p>"))?
+        assert b.next_request() is .None && b.request_id == stale
+        assert b.scroll() == scroll && b.tabs[0].focused_link == first && b.address.value == section
+        assert b.tabs[0].cursor == 2 && b.tabs[0].history.len() == 4
+        assert b.reload_blocker(0) == "Form submission"
+        b.travel(1)?
+        let .Some(forward) = b.next_request() else { assert false; return }
+        assert forward.post is .None && forward.url == "https://example.org/entry"
+        b.receive(forward.id, reader_page(forward.url.clone(), "<p>Entry</p>"))?
+        b.travel(-1)?
+        b.move_focus(false)?
+        assert b.tabs[0].focused_link == b.layout.links[1].node
+        assert b.handle(.Key { key: 'r', ctrl: true, shift: false, alt: false })?
+        let .Some(reload) = b.next_request() else { assert false; return }
+        assert reload.post is .None && !reload.form && reload.url == section
+        b.receive(reload.id, reader_page(section.clone(), "<p>Search form</p>"))?
+        assert b.cached_post is .None && !b.tabs[0].page.post_result
+    }
+}
+
+test "Back to a cached POST section resumes Tab at the heading before any result has focus" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(560, 240)
+        b.open("fixtures/index.html", .NewTab)?
+        receive_search(mut b, "<a href='#matches'>Skip</a><h2 id='matches'>Matches</h2><a href='/entry'>Result</a>")?
+        let tab = Event.Key { key: 9, ctrl: false, shift: false, alt: false }
+        assert b.handle(tab)?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        let section = "https://example.org/search#matches"
+        assert b.address.value == section && b.tabs[0].focused_link == 0
+        b.open("fixtures/ferry.html", .Navigate)?
+        b.travel(-1)?
+        assert b.next_request() is .None && b.layout.links.len() == 2
+        assert b.handle(tab)? && b.tabs[0].focused_link == b.layout.links[1].node
+        b.open(section, .Navigate)?
+        b.travel(1)?
+        b.travel(-1)?
+        assert b.handle(.Key { key: 9, ctrl: false, shift: true, alt: false })?
+        assert b.tabs[0].focused_link == b.layout.links[0].node
+    }
+}
+
+test "one POST response follows its tab through reordering and expires with its history branch or tab" {
+    provide { Sandbox, std.sys.Host } {
+        let b = Browser.new(480, 260)
+        for name in ["First", "Second"] {
+            b.open("fixtures/index.html", .NewTab)?
+            receive_search(mut b, "<title>$name</title><p>Results</p>")?
+            b.open("fixtures/ferry.html", .Navigate)?
+        }
+        b.activate(0)?
+        assert b.sleep_blocker(1) == "Form submission"
+        b.travel(-1)?
+        let .Some(request) = b.next_request() else { assert false; return }
+        assert request.post is .None && request.url == "https://example.org/search"
+        b.close_tab(0)?
+        b.travel(-1)?
+        assert b.next_request() is .None && b.tabs[0].page.title == "Second"
+        b.travel(-1)?
+        b.travel(1)?
+        assert b.next_request() is .None && b.tabs[0].page.title == "Second"
+        b.travel(-1)?
+        b.open("fixtures/first-light.html", .Navigate)?
+        assert b.cached_post is .None && b.tabs[0].history.len() == 2
+        receive_search(mut b, "<p>Third</p>")?
+        b.open("fixtures/ferry.html", .Navigate)?
+        b.close_tab(0)?
+        assert b.closed && b.cached_post is .None
+    }
+}
+
+test "clearing site data releases POST history and GET forms keep their network history behavior" {
+    provide { Sandbox, std.sys.Host } {
+        let b = Browser.new(480, 260)
+        b.private_mode = true
+        b.open("fixtures/index.html", .NewTab)?
+        receive_search(mut b, "<p>First</p>")?
+        receive_search(mut b, "<p>Second</p>")?
+        assert b.cached_post is .Some(_)
+        b.clear_site_data()
+        assert b.cached_post is .None
+        receive_search(mut b, "<p>GET results</p>", false)?
+        b.open("fixtures/ferry.html", .Navigate)?
+        assert b.cached_post is .None
+        b.travel(-1)?
+        let .Some(request) = b.next_request() else { assert false; return }
+        assert request.post is .None && request.url == "https://example.org/search?q=tea"
+    }
+}
+
 test "Ctrl Enter opens a result in a separate tab and keeps the submitted page available" {
     provide { Sandbox, std.sys.Host, Sdl } {
         let b = Browser.new(560, 240)

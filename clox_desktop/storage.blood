@@ -135,10 +135,12 @@ fn Browser.publish_storage(mut b: Browser, index: u64, origin: str,
     }
 }
 
-fn Browser.clear_site_data(mut b: Browser) needs { std.sys.Fs } {
+fn Browser.clear_site_data(mut b: Browser) needs { Sandbox, std.sys.Fs } {
+    b.forget_post()
     b.cookies = clox_net.Session {}
     b.storage = Store {}
     for i in 0..b.tabs.len() {
+        b.tabs[i].page.post_result = false
         b.tabs[i].session = Store {}
         b.tabs[i].pending = .None
     }

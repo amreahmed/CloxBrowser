@@ -82,6 +82,7 @@ fn Browser.sleep_blocker(b: Browser, index: u64) -> str {
     if b.private_mode { return "Private window" }
     if index == b.active { return "Selected tab" }
     if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None { return "Sleeping" }
+    if b.cached_post is .Some(saved) && saved.tab_id == b.tabs[index].memory.id { return "Form submission" }
     b.reload_blocker(index)
 }
 
