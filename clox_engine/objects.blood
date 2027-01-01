@@ -63,13 +63,32 @@ fn Script.allocate_object(mut s: Script, move object: ScriptObject) -> ScriptVal
     .Object(allocate_slot(mut s.objects, move object)?)
 }
 
+fn Script.construct_array(mut s: Script, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    if args.len() == 1 && (args[0] is .Number(_) || args[0] is .Decimal(_) || args[0] is .NaN) {
+        let length = args[0].numeric()?
+        if !length.is_finite() || length < 0.0 || length > 4294967295.0 || length.trunc() != length {
+            return s.raise("RangeError", "RangeError")?
+        }
+        if length > 16384.0 { fail .Limit }
+        return s.allocate_object(ScriptObject { props: Map.new(), length: .Some(length.to_u64()) })?
+    }
+    let object = ScriptObject { props: Map.new(), length: .Some(args.len()) }
+    for item in move args {
+        let i = object.props.len()
+        object.props.insert("$i", move item)
+    }
+    s.allocate_object(move object)?
+}
+
 fn Script.primitive(s: Script, move value: ScriptValue) -> ScriptValue {
     if value is .Object(id) && s.objects[id].boxed is .Some(primitive) { return primitive.clone() }
     value
 }
 
-priv fn check_key(key: str) fails { RenderError } {
-    if key.len() > 256 { fail .Limit }
+const MAX_PROPERTY_KEY_BYTES: u64 = 256
+
+fn check_key(key: str) fails { RenderError } {
+    if key.len() > MAX_PROPERTY_KEY_BYTES { fail .Limit }
     if key == "__proto__" { fail .UnsupportedScript }
 }
 
@@ -88,7 +107,7 @@ fn Script.property_key(mut s: Script, doc: Document, optional: bool) -> Option<s
     if optional && !s.source.matches_at(s.at, "[") { return .Some(s.name()?) }
     if !optional && s.take('.')? { return .Some(s.name()?) }
     if !s.take('[')? { return .None }
-    let key = s.expression(doc)?.as_text()
+    let key = s.sequence(doc)?.as_text()
     if !s.take(']')? { fail .UnsupportedScript }
     .Some(move key)
 }
@@ -135,7 +154,7 @@ fn Script.set_property(mut s: Script, value: ScriptValue, move key: str, move it
     check_key(key)?
     if s.objects[id].length is .Some(length) {
         let i = std.num.parse_u64(key) ?? fail .UnsupportedScript
-        if i >= 256 { fail .Limit }
+        if i >= 256 && i >= length { fail .Limit }
         if key != "$i" { fail .UnsupportedScript }
         if i >= length { s.objects[id].length = .Some(i + 1) }
     }
@@ -162,6 +181,58 @@ fn Script.push_items(mut s: Script, doc: Document, value: ScriptValue) -> Script
         i += 1
     }
     .Number(i.to_i64())
+}
+
+// Nested arrays use commas and share the output buffer. A back edge renders
+// as an empty field, but repeated references in separate fields still render.
+priv fn Script.append_join(mut s: Script, id: u64, separator: str, mut active: Set<u64>, mut output: str)
+        fails { RenderError } {
+    let length = s.objects[id].length ?? fail .UnsupportedScript
+    if length == 0 || !active.insert(id) { return }
+    s.enter()?
+    // Account for every slot even when joining with an empty separator.
+    let cost = length + (length - 1) * separator.len()
+    if cost > s.bytes_left { fail .Limit }
+    s.bytes_left -= cost
+    if s.objects[id].props.is_empty() {
+        output.push(separator.repeat(length - 1))
+    } else {
+        for i in 0..length {
+            if i > 0 { output.push(separator) }
+            let available = s.bytes_left
+            let item = s.get_property(.Object(id), "$i")?
+            if item.nullish() { continue }
+            if item is .Object(child) && s.objects[child].length is .Some(_) {
+                s.append_join(child, ",", mut active, mut output)?
+            } else {
+                let part = s.primitive(move item).as_text()
+                // Charge whichever costs more, the property read or its text.
+                if part.len() > available { fail .Limit }
+                s.bytes_left = std.num.min(s.bytes_left, available - part.len())
+                output.push(part)
+            }
+        }
+    }
+    let _ = active.remove(id)
+    s.nesting -= 1
+}
+
+fn Script.join_items(mut s: Script, doc: Document, value: ScriptValue) -> ScriptValue fails { RenderError } {
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    let .Object(id) = value else { fail .UnsupportedScript }
+    let active: Set<u64> = Set.with_capacity(0)
+    let delimiter = args.try_remove(0) ?? ScriptValue.Undefined
+    let separator = if delimiter is .Undefined {
+        ","
+    } else if delimiter is .Object(child) && s.objects[child].length is .Some(_) {
+        let text = ""
+        s.append_join(child, ",", mut active, mut text)?
+        text
+    } else { s.primitive(move delimiter).as_text() }
+    let output = ""
+    s.append_join(id, separator, mut active, mut output)?
+    .Text(move output)
 }
 
 priv fn Script.split_text(mut s: Script, doc: Document, value: ScriptValue) -> ScriptValue fails { RenderError } {
@@ -201,23 +272,33 @@ priv fn Script.predicate(mut s: Script, doc: Document, value: ScriptValue, find:
     }
     let answer = if find { ScriptValue.Undefined } else { ScriptValue.Boolean(false) }
     let skip = s.skip_effects
-    s.skip_effects = skip || length == 0
-    for i in 0..std.num.max(length, 1) {
+    let parsed = false
+    for i in 0..length {
+        // some skips absent properties. find visits them as undefined.
+        if !find && value is .Object(id) && !s.objects[id].props.contains("$i") {
+            if s.bytes_left == 0 { fail .Limit }
+            s.bytes_left -= 1
+            continue
+        }
         s.step()?
         let item = s.get_property(value, "$i")?
         let block: Map<str, Binding> = Map.new()
         block.insert(name.clone(), Binding { constant: false, value: item.clone() })
-        let capture = s.timers.capture_start()
-        s.blocks.push(move block)
+        let frame = s.open_scope(move block)?
         s.at = start
         let result = s.expression(doc)?
-        let bindings = s.blocks.pop() ?? fail .UnsupportedScript
-        s.close_scope(capture, move bindings, -1)?
+        parsed = true
+        s.leave_scope(frame)?
         if s.skipping() { break }
         if result.truthy() {
             answer = if find { move item } else { ScriptValue.Boolean(true) }
             break
         }
+    }
+    if !parsed {
+        s.at = start
+        s.skip_effects = true
+        let _ = s.expression(doc)?
     }
     s.skip_effects = skip
     if !s.take(')')? { fail .UnsupportedScript }
@@ -271,6 +352,8 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue, move
             value = s.react(doc, value, key)?
         } else if key == "push" && s.take('(')? {
             value = s.push_items(doc, value)?
+        } else if key == "join" && s.take('(')? {
+            value = s.join_items(doc, value)?
         } else if key == "split" && s.take('(')? {
             value = s.split_text(doc, value)?
         } else if (key == "find" || key == "some") && s.take('(')? {
@@ -295,84 +378,140 @@ priv struct Retained {
     locals: u64 = 0,
     scopes: Set<i64> = Set.with_capacity(0),
     marked: Set<u64> = Set.with_capacity(0),
-    queue: Vec<u64> = [],
+    pending_scopes: Vec<i64> = [],
+    pending_objects: Vec<u64> = [],
+}
+
+priv fn Retained.mark_scope(mut usage: Retained, id: i64) {
+    if id != 0 && usage.scopes.insert(id) { usage.pending_scopes.push(id) }
 }
 
 priv fn Retained.visit(mut usage: Retained, value: ScriptValue) {
     match value {
         .Text(text) => { usage.bytes += text.len() },
         .Elements(nodes) => { usage.bytes += nodes.len() * 8 },
-        .Function { params, body, self_name, .. } => {
-            usage.bytes += body.len() + self_name.len()
+        .Function { params, body, scope, .. } => {
+            usage.mark_scope(scope)
+            usage.bytes += body.len()
             for param in params { usage.bytes += param.len() }
         },
         .Object(id) | .Event(id) | .Resolver { target: id, .. } => {
-            if usage.marked.insert(id) { usage.queue.push(id) }
+            if usage.marked.insert(id) { usage.pending_objects.push(id) }
         },
         _ => {},
     }
 }
 
-priv fn Retained.visit_scope(mut usage: Retained, scopes: [TimerScope], start: i64) {
-    let id = start
-    let i = scopes.len
-    while id != 0 && i > 0 {
-        i -= 1
-        if scopes[i].id != id { continue }
-        if !usage.scopes.insert(id) { return }
-        usage.locals += scopes[i].bindings.len()
-        for binding in scopes[i].bindings.values_view() { usage.visit(binding.value) }
-        id = scopes[i].parent
+priv fn Retained.visit_scope(mut usage: Retained, scope: TimerScope) {
+    usage.mark_scope(scope.parent)
+    usage.locals += scope.bindings.len()
+    if scope.bindings.contains("this") { usage.locals -= 1 }
+    for binding in scope.bindings.values_view() { usage.visit(binding.value) }
+}
+
+priv fn Retained.visit_handler(mut usage: Retained, handler: JobHandler) {
+    match handler {
+        .Callback { scope, .. } => usage.mark_scope(scope),
+        .Resolver { target, .. } => usage.visit(.Object(target)),
     }
 }
 
 priv fn Retained.visit_timer(mut usage: Retained, timer: Timer, edits: TimerEdits) {
     if edits.cleared.contains(timer.id) { return }
-    usage.visit_scope(edits.scopes, timer.scope)
     if timer.action is .Run { handler, value } {
         usage.visit(value)
-        if handler is .Resolver { target, .. } { usage.visit(.Object(target)) }
+        usage.visit_handler(handler)
     }
 }
 
-fn Script.validate_bindings(mut s: Script, current: [Timer]) fails { RenderError } {
+priv fn Retained.visit_roots(mut usage: Retained, bindings: Map<str, Binding>, workers: [Worker],
+                             current: [Timer], edits: TimerEdits) {
+    for binding in bindings.values_view() { usage.visit(binding.value) }
+    // The worker's own handler belongs to its private scope arena.
+    for worker in workers {
+        if worker.page_handler is .Some(handler) { usage.mark_scope(handler.scope) }
+    }
+    for timer in current { usage.visit_timer(timer, edits) }
+    for timer in edits.added { usage.visit_timer(timer, edits) }
+}
+
+priv fn Retained.collect(mut usage: Retained, mut scopes: Vec<TimerScope>, mut jobs: Vec<Microtask>,
+                         mut objects: Vec<ScriptObject>) fails { RenderError } {
+    let frames: Map<i64, u64> = Map.new()
+    for i in 0..scopes.len() { frames.insert(scopes[i].id, i) }
+    // A captured object can hold another closure into the same scope.
+    // Mark each node before queueing it and drain both kinds without recursion.
+    loop {
+        if (try usage.pending_scopes.pop()) is .Ok(scope) {
+            let frame = frames.get_view(scope) ?? fail .UnsupportedScript
+            usage.visit_scope(scopes[frame])
+            continue
+        }
+        let .Ok(id) = try usage.pending_objects.pop() else { break }
+        if objects[id].boxed is .Some(value) { usage.visit(value) }
+        if objects[id].promise is .Some(.Settled { value, .. }) { usage.visit(value) }
+        // A reachable source owns its subscribers. An unreachable source
+        // cannot be settled, even if a subscriber captured its resolver.
+        for job in jobs {
+            let .React { source, target, reaction } = job.kind else { continue }
+            if source != id { continue }
+            usage.visit(.Object(target))
+            if reaction is .Collect { output, .. } { usage.visit(.Object(output)) }
+            if reaction is .Chain { success, failure } {
+                if success is .Some(handler) { usage.visit_handler(handler) }
+                if failure is .Some(handler) { usage.visit_handler(handler) }
+            }
+        }
+        let props = objects[id].props
+        for key in props.keys_view() { usage.bytes += key.len() + 16 }
+        for value in props.values_view() { usage.visit(value) }
+    }
+    if usage.bytes > OPERAND_BYTES || usage.locals > 256 || usage.scopes.len() > 256 { fail .Limit }
+    scopes.retain { scope => usage.scopes.contains(scope.id) }
+    jobs.retain { job => job.kind is .React { source, .. } && usage.marked.contains(source) }
+    for id in 0..objects.len() {
+        if !objects[id].free && !usage.marked.contains(id) {
+            objects[id] = ScriptObject { props: Map.new(), free: true }
+        }
+    }
+}
+
+priv fn Retained.visit_listeners(mut usage: Retained, doc: Document, dom: DomEdits, listeners: [Listener]) {
+    for listener in listeners {
+        if listener.scope == 0 { continue }
+        // A staged removal can detach a whole subtree. commit_tree accepts
+        // at most 128 element ancestors plus a final text or br node.
+        if !dom.order.is_empty() {
+            let node = listener.node
+            for depth in 0..129 {
+                if node == 0 || node == DETACHED { break }
+                node = dom.node(doc, node).parent
+            }
+            if node != 0 { continue }
+        }
+        usage.mark_scope(listener.scope)
+    }
+}
+
+fn Script.validate_bindings(mut s: Script, doc: Document, current: [Timer], listeners: [Listener] = [])
+        fails { RenderError } {
     let usage = Retained {}
     for name in s.globals.keys_view() {
         if s.bindings.contains(name) { continue }
         if s.globals.get_view(name) is .Some(binding) { usage.visit(binding.value) }
     }
-    for binding in s.bindings.values_view() { usage.visit(binding.value) }
-    for timer in current { usage.visit_timer(timer, s.timers) }
-    for timer in s.timers.added { usage.visit_timer(timer, s.timers) }
-    let i = 0u64
-    while i < usage.queue.len() {
-        let id = usage.queue[i]
-        if s.objects[id].boxed is .Some(value) { usage.visit(value) }
-        if s.objects[id].promise is .Some(.Settled { value, .. }) { usage.visit(value) }
-        // A reachable source owns its subscribers. An unreachable source
-        // cannot be settled, even if a subscriber captured its resolver.
-        for job in s.timers.jobs {
-            let .React { source, target, reaction } = job.kind else { continue }
-            if source != id { continue }
-            usage.visit(.Object(target))
-            usage.visit_scope(s.timers.scopes, job.scope)
-            if reaction is .Collect { output, .. } { usage.visit(.Object(output)) }
-            if reaction is .Chain { success, failure } {
-                if success is .Some(.Resolver { target: other, .. }) { usage.visit(.Object(other)) }
-                if failure is .Some(.Resolver { target: other, .. }) { usage.visit(.Object(other)) }
-            }
-        }
-        let props = s.objects[id].props
-        for key in props.keys_view() { usage.bytes += key.len() + 16 }
-        for value in props.values_view() { usage.visit(value) }
-        i += 1
-    }
-    if usage.bytes > OPERAND_BYTES || usage.locals > 256 { fail .Limit }
-    s.timers.scopes.retain { scope => usage.scopes.contains(scope.id) }
-    s.timers.jobs.retain { job => job.kind is .React { source, .. } && usage.marked.contains(source) }
-    for id in 0..s.objects.len() {
-        if !s.objects[id].free && !usage.marked.contains(id) {
-            s.objects[id] = ScriptObject { props: Map.new(), free: true }
-        }
-    }
+    usage.visit_roots(s.bindings, s.workers, current, s.timers)
+    usage.visit_listeners(doc, s.dom, listeners)
+    usage.visit_listeners(doc, s.dom, s.listeners)
+    if s.worker_handler is .Some(handler) { usage.mark_scope(handler.scope) }
+    usage.collect(mut s.timers.scopes, mut s.timers.jobs, mut s.objects)?
+}
+
+// Failed tasks discard all staged edits, but retiring the failed timer
+// can remove the last reference to a captured graph in committed state.
+fn EventState.reclaim(mut state: EventState) fails { RenderError } {
+    let usage = Retained {}
+    usage.visit_roots(state.bindings, state.workers, state.timers, TimerEdits {})
+    for listener in state.listeners { usage.mark_scope(listener.scope) }
+    usage.collect(mut state.scopes, mut state.jobs, mut state.objects)?
 }

@@ -9,12 +9,15 @@ pub enum DomEvent { Click, Input, Change, Submit, Focus, Blur, Keydown, Mousedow
 priv struct Listener {
     node: u64,
     event: DomEvent,
+    scope: i64,
     param: str,
     body: str,
 }
 
 pub struct EventState {
     priv bindings: Map<str, Binding>,
+    priv random_seed: u64,
+    priv random: std.rand.Rng,
     priv objects: Vec<ScriptObject> = [],
     priv workers: Vec<Worker> = [],
     priv listeners: Vec<Listener>,
@@ -24,6 +27,7 @@ pub struct EventState {
     priv jobs: Vec<Microtask> = [],
     priv next_id: i64 = 1,
     priv next_scope: i64 = 1,
+    priv functions: u64 = 0,
 }
 
 @derive(Copy)
@@ -70,9 +74,9 @@ enum ScriptValue {
     Number(i64), Decimal(f64), NaN, Text(str), Boolean(bool), Null, Undefined,
     ErrorType(str),
     Element(u64), Elements(Vec<u64>), Event(u64),
-    Function { id: u64, self_name: str, params: Vec<str>, body: str },
+    Function { id: u64, scope: i64, params: Vec<str>, body: str },
     Resolver { target: u64, reject: bool },
-    Object(u64), Window,
+    Object(u64), Window, Eval,
 }
 
 struct ScriptObject {
@@ -86,7 +90,11 @@ struct ScriptObject {
 }
 
 @derive(Copy, Eq)
-enum ScriptMode { Load, CheckBody, Dispatch }
+enum ScriptMode { Load, CheckFunction, CheckCallback, Dispatch }
+
+fn ScriptMode.checking(mode: ScriptMode) -> bool {
+    mode == .CheckFunction || mode == .CheckCallback
+}
 
 struct EventContext {
     id: Option<u64> = .None,
@@ -106,14 +114,16 @@ struct Binding {
 
 struct Script {
     source: str,
+    random_seed: u64 = 0,
+    random: std.rand.Rng = std.rand.seeded(0),
     at: u64 = 0,
     mode: ScriptMode = .Load,
     globals: view Map<str, Binding>,
     window: Binding = Binding { constant: true, value: .Window },
+    evaluator: Binding = Binding { constant: false, value: .Eval },
     scope: i64 = 0,
     bindings: Map<str, Binding>,
     locals: Map<str, Binding>,
-    blocks: Vec<Map<str, Binding>> = [],
     var_block: Option<u64> = .None,
     objects: Vec<ScriptObject> = [],
     workers: Vec<Worker> = [],
@@ -125,6 +135,8 @@ struct Script {
     functions: u64 = 0,
     returned: Option<ScriptValue> = .None,
     thrown: Option<ScriptValue> = .None,
+    targets: Vec<BreakTarget> = [],
+    break_at: Option<u64> = .None,
     terms: u64 = 0,
     writes: Map<u64, str>,
     storage: Option<WebStorage> = .None,
@@ -136,12 +148,14 @@ struct Script {
     depth: u64 = 0,
     statements: u64 = 0,
     bytes_left: u64 = OPERAND_BYTES,
+    web_eval_left: Option<u64> = .None,
+    web_checks_left: Option<u64> = .None,
     node_budget: u64 = 1048576,
     class_bytes_left: u64 = MAX_INPUT_BYTES,
 }
 
 fn Script.skipping(s: Script) -> bool {
-    s.skip_effects || s.mode == .CheckBody || s.returned is .Some(_) || s.thrown is .Some(_)
+    s.skip_effects || s.mode.checking() || s.returned is .Some(_) || s.thrown is .Some(_) || s.break_at is .Some(_)
 }
 
 fn Script.skip(mut s: Script) fails { RenderError } {
@@ -155,7 +169,11 @@ fn Script.skip(mut s: Script) fails { RenderError } {
             }
         }
         if s.source.matches_at(s.at, "//") {
-            s.at = s.source.skip_bytes(s.at) { c => c != '\n' && c != '\r' }
+            while s.at < s.source.len() {
+                let ch = std.text.decode_char(s.source, s.at)
+                s.at += ch.len
+                if script_line_terminator(ch.c) { break }
+            }
         } else if s.source.matches_at(s.at, "/*") {
             let end = s.source.find_from("*/", s.at + 2) ?? fail .UnsupportedScript
             s.at = end + 2
@@ -172,12 +190,14 @@ fn Script.take(mut s: Script, byte: u8) -> bool fails { RenderError } {
     true
 }
 
-// Enter on the 'u', leave at the byte following the escape.
+// Enter on the 'u' or 'x', leave at the byte following the escape.
 priv fn Script.unicode_escape(mut s: Script) -> u32 fails { RenderError } {
+    let hex = s.source.byte(s.at) == 'x'
     s.at += 1
-    let braces = s.source.matches_at(s.at, "{")
+    let braces = !hex && s.source.matches_at(s.at, "{")
     if braces { s.at += 1 }
-    let end = if braces { s.source.find_from("}", s.at) ?? fail .ScriptSyntax } else { s.at + 4 }
+    let end = if braces { s.source.find_from("}", s.at) ?? fail .ScriptSyntax }
+        else if hex { s.at + 2 } else { s.at + 4 }
     if end > s.source.len() || end == s.at || end - s.at > 6 { fail .ScriptSyntax }
     for i in s.at..end {
         if std.enc.hex_nibble(s.source.byte(i)) is .None { fail .ScriptSyntax }
@@ -226,33 +246,41 @@ fn Script.quoted(mut s: Script) -> str fails { RenderError } {
 // A template can pause at an interpolation. Resume after the expression
 // parser consumes its closing brace, without skipping literal whitespace.
 fn Script.string_part(mut s: Script, quote: u8, mut value: str) -> bool fails { RenderError } {
+    // Body checks need string keys for computed methods. Once a literal
+    // exceeds the key limit, validate its escapes and defer copying the text.
+    let checking = s.mode.checking()
+    let keep = true
     while s.at < s.source.len() {
         let c = s.source.byte(s.at)
+        if checking && value.len() > MAX_PROPERTY_KEY_BYTES { keep = false }
         if c == quote {
             s.at += 1
+            if !keep { value = "" }
             return true
         }
         if quote == '`' && c == '$' && s.source.matches_at(s.at + 1, "{") {
             s.at += 2
+            if !keep { value = "" }
             return false
         }
         if c == '\r' || c == '\n' {
             if quote != '`' { fail .UnsupportedScript }
             s.at += 1
             if c == '\r' && s.source.matches_at(s.at, "\n") { s.at += 1 }
-            value.push("\n")
+            if keep { value.push("\n") }
             continue
         }
         if c == '\\' {
             s.at += 1
             if s.at == s.source.len() { fail .UnsupportedScript }
             let escaped = s.source.byte(s.at)
-            if escaped == '\r' || escaped == '\n' {
-                s.at += 1
+            let next = std.text.decode_char(s.source, s.at)
+            if script_line_terminator(next.c) {
+                s.at += next.len
                 if escaped == '\r' && s.source.matches_at(s.at, "\n") { s.at += 1 }
                 continue
             }
-            if escaped == 'u' {
+            if escaped == 'u' || escaped == 'x' {
                 let code = s.unicode_escape()?
                 if code >= 0xd800 && code <= 0xdbff && s.source.matches_at(s.at, "\\u") {
                     s.at += 1
@@ -261,7 +289,7 @@ fn Script.string_part(mut s: Script, quote: u8, mut value: str) -> bool fails { 
                     code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00)
                 }
                 if code >= 0xd800 && code <= 0xdfff { fail .UnsupportedScript }
-                value.push_scalar(code)
+                if keep { value.push_scalar(code) }
                 continue
             }
             let scalar = match escaped {
@@ -273,12 +301,15 @@ fn Script.string_part(mut s: Script, quote: u8, mut value: str) -> bool fails { 
                 'f' => 12u32,
                 _ => fail .UnsupportedScript,
             }
-            value.push_scalar(scalar)
+            if keep { value.push_scalar(scalar) }
             s.at += 1
         } else {
-            let ch = std.text.decode_char(s.source, s.at)
-            value.push_scalar(ch.c)
-            s.at += ch.len
+            let start = s.at
+            s.at = s.source.skip_bytes(start + 1) { b =>
+                b != quote && b != '\\' && b != '\n' && b != '\r' && (quote != '`' || b != '$')
+            }
+            if checking && value.len() + (s.at - start) > MAX_PROPERTY_KEY_BYTES { keep = false }
+            if keep { value.push(s.source[start..s.at]) }
         }
     }
     fail .UnsupportedScript
@@ -292,8 +323,6 @@ priv fn has_child(doc: Document, node: u64) -> bool {
 // lexical declarations in the same staged map without conflating their names.
 fn Script.binding(s: Script, name: str, property: bool = false) -> view Binding fails { RenderError } {
     if !property {
-        if s.block_index(name) is .Some(i) { return s.blocks[i].get_view(name) ?? fail .UnsupportedScript }
-        if s.locals.get_view(name) is .Some(local) { return local }
         if s.capture(name) is .Some(i) { return s.timers.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript }
         if name == "this" {
             if s.worker_id is .Some(_) { fail .UnsupportedScript }
@@ -305,6 +334,7 @@ fn Script.binding(s: Script, name: str, property: bool = false) -> view Binding 
     let key = ".$name"
     if s.bindings.get_view(key) is .Some(pending) { return pending }
     if s.globals.get_view(key) is .Some(global) { return global }
+    if name == "eval" { return s.evaluator }
     if s.worker_id is .None && (name == "window" || name == "globalThis") { return s.window }
     fail .UnsupportedScript
 }
@@ -351,7 +381,10 @@ fn Script.listen(mut s: Script, doc: Document, node: u64) fails { RenderError } 
     }
     let body = s.callback(doc, param)?
     if !s.take(')')? { fail .UnsupportedScript }
-    if !s.skipping() { s.listeners.push(Listener { node, event, param: move param, body: move body }) }
+    if !s.skipping() {
+        let scope = s.capture_scope()?
+        s.listeners.push(Listener { node, event, scope, param: move param, body: move body })
+    }
 }
 
 fn Script.callback(mut s: Script, doc: Document, param: str) -> str fails { RenderError } {
@@ -366,10 +399,11 @@ fn Script.callback_body(mut s: Script, doc: Document, param: str, concise: bool 
     if !param.is_empty() {
         bindings.insert(param.clone(), Binding { constant: false, variable: true, value: .Undefined })
     }
-    s.checked_body(doc, move bindings, concise)?
+    s.checked_body(doc, move bindings, .CheckCallback, concise)?
 }
 
-fn Script.checked_body(mut s: Script, doc: Document, move bindings: Map<str, Binding>, concise: bool)
+fn Script.checked_body(mut s: Script, doc: Document, move bindings: Map<str, Binding>,
+                       checking: ScriptMode, concise: bool = false)
         -> str fails { RenderError } {
     if !concise && !s.take('{')? { fail .UnsupportedScript }
     // Parse with the same grammar and limits, deferring reads until dispatch.
@@ -378,18 +412,20 @@ fn Script.checked_body(mut s: Script, doc: Document, move bindings: Map<str, Bin
     // Keep enclosing bindings visible when checking calls through parameters.
     // Declarations inside the callback belong to its own function scope.
     let var_block = s.var_block
-    s.var_block = .Some(s.blocks.len())
-    s.blocks.push(move bindings)
-    s.mode = .CheckBody
+    s.enter()?
+    let frame = s.open_scope(move bindings)?
+    s.var_block = .Some(frame)
+    s.mode = checking
     if concise { let _ = s.expression(doc)? }
     else { s.statements_until(doc, true)? }
-    let _ = s.blocks.pop() ?? fail .UnsupportedScript
+    s.leave_scope(frame)?
+    s.nesting -= 1
     s.var_block = var_block
     s.mode = mode
     let end = s.at
     if concise { return "return ${s.source[start..end]}" }
     if !s.take('}')? { fail .UnsupportedScript }
-    if mode == .CheckBody { "" } else { s.source[start..end].clone() }
+    if mode.checking() { "" } else { s.source[start..end].clone() }
 }
 
 fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue fails { RenderError } {
@@ -404,7 +440,6 @@ fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue
     s.depth -= 1
     if s.skipping() { return .Number(0) }
     let .Some(handler) = move callback else { fail .UnsupportedScript }
-    let scope = if handler is .Callback { global: false, .. } { -1i64 } else { 0i64 }
     let .Number(ms) = delay else { fail .UnsupportedScript }
     let id = s.timers.next_id
     if id > 2147483647 || ms > 2147483647 { fail .Limit }
@@ -412,24 +447,26 @@ fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue
     let minimum = if repeating { 16i64 } else { 0i64 }
     let duration = std.num.max(ms, minimum).to_u64()
     s.timers.added.push(Timer {
-        id, scope, due_ms: std.u64.saturating_add(s.now_ms, duration),
+        id, due_ms: std.u64.saturating_add(s.now_ms, duration),
         period_ms: if repeating { duration } else { 0 },
         action: .Run { handler: move handler, value: move value },
     })
     .Number(id)
 }
 
-fn Script.statement(mut s: Script, doc: Document) fails { RenderError } {
+fn Script.statement(mut s: Script, doc: Document, after_comma: bool = false) fails { RenderError } {
     s.skip()?
     let start = s.at
     if start < s.source.len() {
         let b = s.source.byte(start)
-        if b == '(' || b == '"' || b == '\'' || b == '`' || std.text.is_ascii_digit(b) {
+        if b == '(' || b == '"' || b == '\'' || b == '`' || b == '~' || b == '!' || b == '+' || b == '-'
+                || std.text.is_ascii_digit(b) {
             let _ = s.expression(doc)?
             return
         }
     }
     let first = s.name()?
+    if after_comma && (first == "var" || first == "let" || first == "const") { fail .ScriptSyntax }
     if s.worker_id is .Some(id) && (first == "onmessage" || first == "self") {
         if first == "self" && !s.take('.')? { fail .UnsupportedScript }
         let method = if first == "self" { s.name()? } else { first }
@@ -460,8 +497,10 @@ fn Script.statement(mut s: Script, doc: Document) fails { RenderError } {
         return
     }
     s.skip()?
-    if first == "new" || first == "this" || first == "navigator" || (first == "Promise" && (try s.binding(first)) is .Err(_))
-            || s.source.matches_at(s.at, "&&") || s.source.matches_at(s.at, "||")
+    if first == "new" || first == "this" || first == "navigator" || first == "typeof" || first == "void"
+            || ((first == "Promise" || first == "Math") && (try s.binding(first)) is .Err(_))
+            || s.source.matches_at(s.at, ",") || s.infix() == "in" || s.at_update()
+            || s.source.matches_at(s.at, "&&") || s.source.matches_at(s.at, "||") || bitwise_operator(s.infix())
             || s.source.matches_at(s.at, "(") || s.source.matches_at(s.at, "==")
             || s.source.matches_at(s.at, "?")
             || s.source.matches_at(s.at, "!=") || s.source.matches_at(s.at, ";")
@@ -475,16 +514,16 @@ fn Script.statement(mut s: Script, doc: Document) fails { RenderError } {
 }
 
 fn Script.execute(mut s: Script, doc: Document) fails { RenderError } {
-    if s.mode != .CheckBody { s.returned = .None }
-    let start = s.timers.capture_start()
-    let outer = std.mem.take(mut s.blocks)
-    let var_block = s.var_block.take()
-    s.statements_until(doc, s.mode == .CheckBody)?
-    if s.mode != .CheckBody && s.calls == 0 && s.thrown is .Some(_) { fail .UnsupportedScript }
-    s.blocks = move outer
-    s.var_block = var_block
-    let locals = std.mem.take(mut s.locals)
-    s.close_scope(start, move locals, s.scope)?
+    s.returned = .None
+    let outer = s.var_block
+    if s.mode == .Dispatch {
+        let locals = std.mem.take(mut s.locals)
+        s.var_block = .Some(s.open_scope(move locals)?)
+    }
+    s.statements_until(doc, false)?
+    if s.calls == 0 && s.thrown is .Some(_) { fail .UnsupportedScript }
+    if s.var_block is .Some(frame) { s.leave_scope(frame)? }
+    s.var_block = outer
 }
 
 /// Parse without evaluating a program. Only a diagnosed syntax error is
@@ -703,11 +742,19 @@ fn Document.remap_languages(mut doc: Document, changes: Changes) {
 
 // Independent source ranges keep comments and tokens inside their script
 // element. Bindings, pending writes and all budgets span the whole document.
-priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError } {
+priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0, web_limit: u64 = 0)
+        fails { RenderError } {
     let empty: Map<str, Binding> = Map.new()
     let s = Script {
         source: "", globals: empty, bindings: Map.new(), locals: Map.new(),
-        writes: Map.new(), listeners: [],
+        writes: Map.new(), listeners: [], random_seed, random: std.rand.seeded(random_seed),
+    }
+    // A web load can copy source into a closure, assemble strings and read
+    // them back. All tags share the same operand and dynamic source budgets.
+    if web_limit != 0 {
+        s.bytes_left = 4 * web_limit
+        s.web_eval_left = .Some(web_limit)
+        s.web_checks_left = .Some(4096)
     }
     for source in sources {
         s.source = source.to_owned()
@@ -716,9 +763,10 @@ priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError 
         s.drain_microtasks(doc)?
     }
     let state = EventState {
-        bindings: Map.new(), listeners: [], text_bytes: doc.title.len(),
+        bindings: Map.new(), listeners: [], text_bytes: doc.title.len(), functions: s.functions,
+        random_seed, random: s.random.clone(),
     }
-    s.validate_bindings(state.timers)?
+    s.validate_bindings(doc, state.timers)?
     state.listeners = move s.listeners
     state.bindings = move s.bindings
     state.objects = move s.objects
@@ -740,7 +788,8 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
     let s = Script {
         source: "", mode: .Dispatch, globals: state.bindings, bindings: Map.new(),
         locals: Map.new(), writes: Map.new(), listeners: [],
-        now_ms, timers: TimerEdits {
+        random_seed: state.random_seed, random: state.random.clone(),
+        now_ms, functions: state.functions, timers: TimerEdits {
             next_id: state.next_id, next_scope: state.next_scope, scopes: state.scopes.clone(),
             jobs: state.jobs.clone(), job_bytes: pending_job_bytes(state.jobs),
         },
@@ -753,7 +802,6 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
         .Timer => {
             let timer = state.timers[0]
             if timer.period_ms == 0 { s.timers.cleared.push(timer.id) }
-            s.scope = timer.scope
             match timer.action {
                 .Message(message) => s.deliver_message(doc, message)?,
                 .Run { handler, value } => {
@@ -765,7 +813,7 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
         },
     }
     validate_timers(s.timers, state.timers)?
-    s.validate_bindings(state.timers)?
+    s.validate_bindings(doc, state.timers, state.listeners)?
     let prevented = s.event.prevented
     let dom = move s.dom
     let writes = move s.writes
@@ -776,6 +824,8 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
     if !changes.inserted.is_empty() { doc.remap_languages(changes) }
     if move s.storage is .Some(data) { doc.storage = move data }
     changes.prevented = prevented
+    state.functions = s.functions
+    state.random = move s.random
     state.objects = move objects
     state.workers = move s.workers
     for (name, binding) in move pending.into_entries() {
@@ -803,6 +853,7 @@ fn Script.dispatch_event(mut s: Script, doc: Document, listeners: [Listener], ta
         s.event.current = node
         for listener in listeners {
             if listener.node != node || listener.event != event { continue }
+            s.scope = listener.scope
             s.source = listener.body.clone()
             s.at = 0
             if !listener.param.is_empty() {
@@ -875,7 +926,7 @@ pub fn run_task(mut doc: Document, task: ScriptTask, now_ms: u64) -> Changes fai
             state.workers[message.id] = Worker { active: false }
             state.prune_worker_messages()
         }
-        state.prune_scopes()
+        if (try state.reclaim()) is .Err(error) { result = .Err(error) }
     }
     if !state.listeners.is_empty() || !state.timers.is_empty() {
         boxed.set(move state)

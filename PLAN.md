@@ -210,7 +210,7 @@ Linux has passed stages 1 through 5 for the documented workloads. Windows Server
 
 ## Phase 6. Everyday browsing
 
-**Progress on 1 January 2027.** A DuckDuckGo Lite search opened Cambridge Dictionary in the same tab. Back restored all 3,188 characters of the English results. Clox keeps one POST result per window in memory. Controlled HTTP and HTTPS tests confirmed one submission and a working click handler after Back. Two GitHub source files copied with their indentation and blank lines intact. The Blood interpreter runs `new Promise` and preserves pending reactions across scripts, events, timers and worker messages. [Implementation and live checks](REPORT.md#verification)
+**Progress on 1 January 2027.** A DuckDuckGo Lite search opened Cambridge Dictionary in the same tab. Back restored all 3,188 characters of the English results. Clox keeps one POST result per window in memory. Controlled HTTP and HTTPS tests confirmed one submission and a working click handler after Back. Two GitHub source files copied with their indentation and blank lines intact. The Blood interpreter now shares live closure variables across calls, events, timers, promises and worker messages. It handles constructors, labelled blocks, `switch`, bitwise operators and policy-controlled indirect `eval`. [Implementation and live checks](REPORT.md#verification)
 
 Use a fresh profile and a matching viewport, language, fonts and network for each comparison. Record the date, platform, build, final URL, time to first useful content, screenshots and actions that succeeded. Count a flow as passing when the user can finish it on the live site. Record Reader text, metadata, JavaScript prompts and failed loads separately. Use small reproducible test pages for each fix and rerun the live flow.
 
@@ -225,7 +225,11 @@ Use a fresh profile and a matching viewport, language, fonts and network for eac
 
 ### Live browsing checks
 
-The 1 January Linux build accepts Google Search’s single nonce and `strict-dynamic` policy. In a replay of the five inline scripts, the first two ran together. The third, 65,020 bytes long, uses nested function expressions, statement blocks and bitwise operators. Implement those language features next and repeat the replay before testing both live queries. Keep the 64 KiB per-script limit and the 128 KiB total on pages without forms while measuring CPU and memory. Then add `async`/`await` using the Promise queue and load modules with origin and policy checks. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts. [Response samples](REPORT.md#live-site-requirements)
+Google Search’s first two inline scripts ran together in the 1 January Linux replay. The 65,020-byte third script parsed and reached a comparison in dynamically generated code. The fourth stopped at a logical expression using a computed property. The packaged browser showed a fallback link for both English and Arabic queries. [Replay and limits](REPORT.md#live-site-requirements)
+
+1. Use the expression parser for statements that start with comparisons, property chains or assignments. Check evaluation order and side effects with small test pages. Repeat the five-script replay and both live searches.
+2. Add declaration hoisting, symbols and iterator support. Track execution steps, parsing work and memory on each replay.
+3. Build `async`/`await` on the Promise queue and load modules with origin and policy checks. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts.
 
 - **DuckDuckGo Lite** — repeat the same-tab Back check with an Arabic query when the service returns listings. The latest packaged run received a human-verification prompt for both languages.
 - **Google** — submit a query with Enter and the button, see actual results, open one and return. Repeat with Arabic and English.

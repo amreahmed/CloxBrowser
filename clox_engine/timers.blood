@@ -10,7 +10,6 @@ priv struct Timer {
     due_ms: u64,
     period_ms: u64,
     action: TimerAction,
-    scope: i64 = 0,
 }
 
 priv fn Timer.bytes(timer: Timer) -> u64 {
@@ -25,6 +24,7 @@ priv fn Timer.bytes(timer: Timer) -> u64 {
 priv struct TimerScope {
     id: i64,
     parent: i64,
+    captured: bool = false,
     bindings: Map<str, Binding>,
 }
 
@@ -54,70 +54,47 @@ struct TimerEdits {
     job_bytes: u64 = 0,
 }
 
-@derive(Copy)
-struct CaptureStart {
-    timer: u64,
-    scope: u64,
-    job: u64,
+// Open a frame before running its body so synchronous calls and deferred
+// callbacks see the same bindings. IDs survive compaction between tasks.
+fn Script.open_scope(mut s: Script, move bindings: Map<str, Binding>) -> u64 fails { RenderError } {
+    let frame = s.timers.scopes.len()
+    // Up to 256 live scopes from the previous task plus temporary frames.
+    if frame >= 512 || s.timers.next_scope == std.i64.MAX { fail .Limit }
+    let id = s.timers.next_scope
+    s.timers.next_scope += 1
+    s.timers.scopes.push(TimerScope { id, parent: s.scope, bindings: move bindings })
+    s.scope = id
+    frame
 }
 
-fn TimerEdits.capture_start(edits: TimerEdits) -> CaptureStart {
-    CaptureStart { timer: edits.added.len(), scope: edits.scopes.len(), job: edits.jobs.len() }
-}
-
-fn TimerEdits.needs_capture(edits: TimerEdits, start: CaptureStart) -> bool {
-    for i in start.timer..edits.added.len() {
-        if edits.added[i].scope == -1 { return true }
-    }
-    for i in start.job..edits.jobs.len() {
-        if edits.jobs[i].scope == -1 { return true }
-    }
-    for i in start.scope..edits.scopes.len() {
-        if edits.scopes[i].parent == -1 { return true }
-    }
-    false
-}
-
-// A callback's scope is -1 until its innermost nonempty block closes.
-// Functions finish their own chain so a caller cannot capture their callbacks.
-fn Script.close_scope(mut s: Script, start: CaptureStart, move bindings: Map<str, Binding>,
-                      parent: i64) fails { RenderError } {
-    if bindings.is_empty() && parent == -1 { return }
-    if !s.timers.needs_capture(start) { return }
-    let id = parent
-    if !bindings.is_empty() {
-        // Microtasks capture locals without allocating a public timer ID.
-        if s.timers.scopes.len() >= 256 || s.timers.next_scope == std.i64.MAX { fail .Limit }
-        id = s.timers.next_scope
-        s.timers.next_scope += 1
-    }
-    for i in start.timer..s.timers.added.len() {
-        if s.timers.added[i].scope == -1 { s.timers.added[i].scope = id }
-    }
-    for i in start.job..s.timers.jobs.len() {
-        if s.timers.jobs[i].scope == -1 { s.timers.jobs[i].scope = id }
-    }
-    for i in start.scope..s.timers.scopes.len() {
-        if s.timers.scopes[i].parent == -1 { s.timers.scopes[i].parent = id }
-    }
-    if !bindings.is_empty() {
-        let scope = TimerScope { id, parent, bindings: move bindings }
-        s.timers.scopes.insert(start.scope, move scope) ?? fail .UnsupportedScript
-    }
-}
-
-fn EventState.prune_scopes(mut state: EventState) {
-    let live = Set.with_capacity<i64>(state.scopes.len())
-    for timer in state.timers { let _ = live.insert(timer.scope) }
-    for job in state.jobs { let _ = live.insert(job.scope) }
-    // Parents precede children, so one reverse pass marks the whole chain.
-    let i = state.scopes.len()
+fn Script.frame_index(s: Script) -> u64 fails { RenderError } {
+    let i = s.timers.scopes.len()
     while i > 0 {
         i -= 1
-        let scope = state.scopes[i]
-        if scope.parent != 0 && live.contains(scope.id) { let _ = live.insert(scope.parent) }
+        if s.timers.scopes[i].id == s.scope { return i }
     }
-    state.scopes.retain { scope => live.contains(scope.id) }
+    fail .UnsupportedScript
+}
+
+fn Script.capture_scope(mut s: Script) -> i64 fails { RenderError } {
+    if s.scope != 0 && !s.skipping() {
+        let frame = s.frame_index()?
+        s.timers.scopes[frame].captured = true
+    }
+    s.scope
+}
+
+fn Script.leave_scope(mut s: Script, frame: u64) fails { RenderError } {
+    s.scope = s.timers.scopes[frame].parent
+    // Propagate capture along lexical parents. Unrelated callbacks can leave
+    // newer frames in the arena without capturing the caller's loop bindings.
+    let captured = s.timers.scopes[frame].captured
+    if captured && s.scope != 0 {
+        let parent = s.frame_index()?
+        s.timers.scopes[parent].captured = true
+    } else if !captured && frame + 1 == s.timers.scopes.len() {
+        let _ = s.timers.scopes.pop() ?? fail .UnsupportedScript
+    }
 }
 
 priv fn validate_timers(edits: TimerEdits, current: [Timer]) fails { RenderError } {

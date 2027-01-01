@@ -12,6 +12,38 @@ ${{}}`;
     assert doc.title == "Hello guest: n=6\n[object Object] $${n} ` 🌐 false"
 }
 
+test "language escaped line terminators continue quoted strings and templates" {
+    for newline in ["\r", "\n", "\r\n", "\u{2028}", "\u{2029}"] {
+        let doc = parse_local("<script>document.title = 'a\\${newline}b' + `c\\${newline}d`;</script>")?
+        assert doc.title == "abcd"
+    }
+}
+
+test "language hexadecimal string escapes consume two digits and yield Unicode characters" {
+    let doc = parse_local(r#"<script>
+        const text = '\x41F\x27' + "\x22\xE9\xff";
+        document.title = text + '/' + '\x00'.length + '/' + '\\x41';
+    </script>"#)?
+    assert doc.title == r#"AF'"éÿ/1/\x41"#
+}
+
+test "language hexadecimal escapes in templates preserve literal delimiters" {
+    let doc = parse_local(r#"<script>
+        const value = 7;
+        document.title = `\x60\x24{value} \x3d ${value}\x60`;
+    </script>"#)?
+    assert doc.title == r#"`${value} = 7`"#
+}
+
+test "language malformed hexadecimal escapes raise syntax errors even in skipped strings" {
+    for literal in [
+        r#"'\x"#, r#"'\xF"#, r#"'\x'"#, r#"'\x0'"#, r#""\xG0""#,
+        r#"'\x1z'"#, r#"`\x{41}`"#, r#"`\xA🌐`"#,
+    ] {
+        assert (try check_script_syntax("false && $literal")) is .Err(.ScriptSyntax)
+    }
+}
+
 test "language nullish coalescing observes grouping and preserves falsy values" {
     let doc = parse_local(r#"<script>
         let n = 0;
@@ -92,6 +124,43 @@ test "language templates share expression budgets and abort a failed timer atomi
     assert doc.title == "1"
 }
 
+test "language indirect eval resolves names and declares vars in global scope" {
+    let doc = parse_local(r#"<script>
+        const label = 'document';
+        function read(label) {
+            const indirect = eval;
+            const local = eval('var saved = label; saved');
+            const global = (0, eval)('var saved = label; saved');
+            return local + '/' + global + '/' + indirect('label') + '/' + saved
+                + '/' + ((/* name */ eval))('label') + '/' + eval?.('label');
+        }
+        const answer = read('inside');
+        document.title = answer + '/' + window.saved + '/' + window.eval('label');
+    </script>"#)?
+    assert doc.title == "inside/document/document/inside/inside/document/document/document"
+}
+
+test "language eval aliases preserve identity, arguments, shadowing and exceptions" {
+    let doc = parse_local(r#"<script>
+        const box = {};
+        let seen = 0;
+        function local(eval) { return eval('ok'); }
+        if (typeof eval === 'function' && eval === window.eval && (0, eval)(box, seen = 1) === box) {
+            try { (0, eval)('missingName'); }
+            catch (error) { document.title = error.name + '/' + seen; }
+            document.title += '/' + local(function (x) { return x; });
+        }
+    </script>"#)?
+    assert doc.title == "ReferenceError/1/ok"
+}
+
+test "language indirect eval shares the task step and source limits" {
+    let padding = " ".repeat(9000)
+    for code in ["const pad = '$padding'; (0, eval)(pad + pad);", "let n = 0; while (n < 90) (0, eval)('n += 1');"] {
+        assert (try parse_local("<script>$code</script>")) is .Err(.Limit)
+    }
+}
+
 test "language numbers, escaped names and direct eval share scope" {
     let doc = parse_local(r#"<script>
         var \u0061 = 1.25;
@@ -110,13 +179,55 @@ test "language exceptions cross calls, suppress writes and preserve the catch va
     let doc = parse_local(r#"<script>
         function read() { return unknown; }
         try { document.title = read(); document.title = 'bad'; }
-        catch (e) { if (e instanceof ReferenceError) document.title = e.name; }
+        catch (e) { if (e instanceof ReferenceError && e instanceof Error) document.title = e.name; }
         try { throw 'caught'; } catch (e) { document.title += ' ' + e; }
         try { document.querySelector('#-1'); } catch (e) {
             if (e instanceof DOMException) document.title += ' ' + e.name;
         }
     </script>"#)?
     assert doc.title == "ReferenceError caught SyntaxError"
+}
+
+test "language error constructors return distinct throwable objects with the correct type" {
+    for kind in ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"] {
+        let doc = parse_local("<script>
+            const first = new $kind(42);
+            try { throw $kind('a'); }
+            catch (e) {
+                if (first !== e && first.message === '42' && first instanceof $kind
+                        && e instanceof $kind && e instanceof Error && !(e instanceof DOMException)
+                        && (e instanceof TypeError) === ('$kind' === 'TypeError')) {
+                    document.title = e.name + '/' + e.message;
+                }
+            }
+        </script>")?
+        assert doc.title == "$kind/a"
+    }
+}
+
+test "language error constructors honor aliases, shadowing, skipped calls and argument effects" {
+    let doc = parse_local(r#"<script>
+        const Alias = TypeError;
+        function local(Error) { return Error('local'); }
+        function construct(TypeError) { return new TypeError().name; }
+        let count = 0;
+        if (false) throw Error(count += 1);
+        const unused = true || new Error(count += 1);
+        const first = new Alias(undefined, count += 1);
+        if (typeof Alias === 'function' && first instanceof Error && first.message === ''
+                && (new Error).message === '' && !(first instanceof RangeError)) {
+            document.title = local(function (x) { return x; }) + '/' + Alias(null).message + '/' + count;
+        }
+        document.title += '/' + construct(function () { this.name = 'local'; });
+    </script>"#)?
+    assert doc.title == "local/null/1/local"
+}
+
+test "language error constructors share the object limit and leave DOMException unsupported" {
+    let calls = "Error();".repeat(128)
+    let _ = parse_local("<script>if (false) new Error(); $calls</script>")?
+    assert (try parse_local("<script>$calls new Error();</script>")) is .Err(.Limit)
+    assert (try parse_local("<script>new DOMException('bad');</script>")) is .Err(.UnsupportedScript)
 }
 
 test "language nested array callbacks select and move inserted translations" {
@@ -224,6 +335,85 @@ test "language function calls, early return, recursion and timer captures" {
     assert next_deadline(doc) == .Some(36)
     let _ = run_task(mut doc, .Timer, 36)?
     assert next_deadline(doc) == .Some(40)
+}
+
+test "language prefix updates coerce numerically and return the assigned value" {
+    let doc = parse_local(r#"<script>
+        let n = '2', b = new Number(3.5);
+        ++n;
+        const result = ++n + --n * 2;
+        function next() { return ++b; }
+        document.title = result + '/' + n + '/' + next() + '/' + --b;
+    </script>"#)?
+    assert doc.title == "10/3/4.5/3.5"
+}
+
+test "language prefix updates run once per for update and respect skipped branches" {
+    let doc = parse_local(r#"<script>
+        let n = 3;
+        const fixed = 0;
+        for (let i = 0; i < 3; ++i, --n) { document.title += i + '/' + n + ' '; }
+        false && ++missing;
+        true || --fixed;
+        if (false) ++n;
+        try { ++missing; } catch (e) { document.title += e.name + '/' + n; }
+    </script>"#)?
+    assert doc.title == "0/3 1/2 2/1 ReferenceError/0"
+}
+
+test "language prefix updates reject unsupported targets and retain integer and term limits" {
+    for source in [
+        "const n = 1; ++n;", "++1;", "--true;", "++(n);", "++n.x;", "--n[0];",
+        "++n();", "++n?.x;", "++n++2;", "false && ++n.x;",
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.UnsupportedScript)
+    }
+    let updates = "++n,".repeat(128)
+    for source in ["let n = 9007199254740991; ++n;", "let n = 0; const x = ($updates n);"] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
+    }
+}
+
+test "language postfix updates return the old numeric value and advance indices once" {
+    let doc = parse_local(r#"<script>
+        const a = ['A', 'B'];
+        let b = '0', n = '2', box = new Number(3.5);
+        const pair = a[b++] + a[b /* gap */ ++];
+        const old = n++;
+        const sum = n+++2 * n--;
+        document.title = pair + b + '/' + (old === 2) + '/' + sum + '/' + n + '/' + box-- + '/' + box;
+    </script>"#)?
+    assert doc.title == "AB2/true/11/3/3.5/2.5"
+}
+
+test "language postfix updates respect skipped branches and binding errors" {
+    let doc = parse_local(r#"<script>
+        let n = 2;
+        const fixed = 0;
+        false && missing++;
+        true || fixed--;
+        if (false) n++;
+        try { missing--; } catch (e) { document.title = e.name; }
+        while (n-- > 0) { document.title += '/' + n; }
+        document.title += '/' + n;
+    </script>"#)?
+    assert doc.title == "ReferenceError/1/0/-1"
+}
+
+test "language postfix updates reject line terminators and invalid targets" {
+    for gap in ["\n", "\r", "/*\r\n*/", "// line\u{2028}", "/*\u{2029}*/"] {
+        assert (try parse_local("<script>let n = 1; const old = n$gap++;</script>")) is .Err(.UnsupportedScript)
+    }
+    for source in [
+        "1++2;", "true--3;", "let n = 0; (n)++2;", "function f() {} f()++2;",
+        "let n = 0; n++[0];", "false && n++();", "false && n++?.x;", "false && n++++2;",
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.UnsupportedScript)
+    }
+    let updates = "n++,".repeat(128)
+    for source in ["let n = 9007199254740991; n++;", "let n = 0; const x = ($updates n);"] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
+    }
 }
 
 test "language failed task rolls back an aliased object and guards malformed updates" {
@@ -376,4 +566,209 @@ test "language method receiver preserves all 64 local slots" {
     let source = "<script>const box = {run: function () { $declarations this.answer = local63; }};"
     let doc = parse_local("$source box.run?.(); document.title = box.answer;</script>")?
     assert doc.title == "63"
+}
+
+test "language in checks own keys with relational precedence and grouped operands" {
+    let doc = parse_local(r#"<script>
+        const box = {name: undefined, 4: null, true: false};
+        const key = 'name';
+        let calls = 0;
+        key in (++calls, box);
+        if (true === 1 << 2 in box && 1 < 2 in box && !('absent' in box)
+                && (new String('name')) in (box) && ('na' + 'me') in box) {
+            document.title = 'ok/' + calls;
+        }
+    </script>"#)?
+    assert doc.title == "ok/1"
+}
+
+test "language in distinguishes array holes from undefined and recognizes length" {
+    let doc = parse_local(r#"<script>
+        const list = Array(300);
+        list[299] = undefined;
+        if ('length' in [] && !('length' in {}) && !(0 in list) && 299 in list &&
+                !('0299' in list) && !(300 in list) && 0 in [undefined]) {
+            document.title = 'present';
+        }
+    </script>"#)?
+    assert doc.title == "present"
+}
+
+test "language in sees window properties separately from lexical declarations" {
+    let doc = parse_local(r#"<script>
+        var exposed;
+        let hidden = true;
+        window.assigned = undefined;
+        function check(local) {
+            return 'exposed' in this && 'assigned' in globalThis && 'document' in window &&
+                'eval' in window && 'check' in window && !('hidden' in window) && !('local' in window);
+        }
+        if (check(1)) document.title = 'visible';
+    </script>"#)?
+    assert doc.title == "visible"
+}
+
+test "language in throws on primitive targets and skips inactive operands" {
+    for target in ["null", "undefined", "'text'", "true", "0", ".5", "NaN"] {
+        let doc = parse_local("<script>
+            let n = 0;
+            false && ++n in null;
+            true || 'a' in missing;
+            try { 'a' in (++n, $target); } catch (e) {
+                if (e instanceof TypeError) document.title = e.name + '/' + n;
+            }
+        </script>")?
+        assert doc.title == "TypeError/1"
+    }
+}
+
+test "language in enforces property limits and keyword boundaries" {
+    let key = "x".repeat(257)
+    assert (try parse_local("<script>'$key' in {};</script>")) is .Err(.Limit)
+    for expression in ["'x' inside", "'x' in_side", "'x' in\\u0073ide", "'__proto__' in {}"] {
+        assert (try parse_local("<script>const side = {}, _side = {}; $expression;</script>")) is .Err(.UnsupportedScript)
+    }
+}
+
+test "language bitwise operators follow JavaScript precedence and short circuit boundaries" {
+    let doc = parse_local(r#"<script>
+        const a = ~2 * 3;
+        const b = 1 + 2 << 2 + 1;
+        const c = 3 < 1 << 2;
+        const d = 2 & 2 === 2;
+        const e = 1 | 1 ^ 1;
+        const f = 3 ^ 2 & 0;
+        const g = 0 && missing | 4;
+        const h = null ?? 2 | 4;
+        const i = 1 << 3 >> 1;
+        document.title = `${a}/${b}/${c}/${d}/${e}/${f}/${g}/${h}/${i}`;
+    </script>"#)?
+    assert doc.title == "-9/24/true/0/1/3/0/6/4"
+}
+
+test "language bitwise shifts truncate fractions, wrap 32 bits and mask the count" {
+    let doc = parse_local(r#"<script>
+        document.title = `${1 << -1}/${-5 >> 1}/${-5 >>> 1}/${-1 >>> 0}`;
+        document.title += `/${4294967297 << 32}/${-1.9 >>> 33.9}/${-4294967297.9 | 0}/${1e24 | 0}`;
+    </script>"#)?
+    assert doc.title == "-2147483648/-3/2147483645/4294967295/1/2147483647/-1/-1610612736"
+}
+
+test "language bitwise conversion handles nonfinite numbers, strings and boxed values" {
+    let doc = parse_local(r#"<script>
+        const n = new Number(15);
+        document.title = `${~NaN}/${~Infinity}/${-Infinity & 4}/${'5.9' ^ true}`;
+        document.title += `/${null | 4}/${undefined | 7}/${Number.MAX_VALUE >>> 0}/${~n}`;
+    </script>"#)?
+    assert doc.title == "-1/-1/0/4/4/7/0/-16"
+}
+
+test "language bitwise compound assignments update variables and properties and return the result" {
+    let doc = parse_local(r#"<script>
+        let n = 1;
+        n <<= 31;
+        const signed = (n >>= 1);
+        const box = {mask: -1};
+        box.mask >>>= 1;
+        const unsigned = box.mask;
+        box.mask &= 15;
+        const result = (box.mask ^= 3);
+        n |= box.mask;
+        document.title = `${n}/${signed}/${unsigned}/${result}/${box.mask}`;
+    </script>"#)?
+    assert doc.title == "-1073741812/-1073741824/2147483647/12/12"
+}
+
+test "language bitwise masks accept prefixed integers and evaluate both operands" {
+    let doc = parse_local(r#"<script>
+        let bits = 0;
+        ~(bits |= 0b1000);
+        bits | (bits ^= 0o3);
+        const mask = (0xFF000000 | bits) >>> 0;
+        document.title = `${bits}/${mask}/${' 0Xff ' & 0B0101}`;
+    </script>"#)?
+    assert doc.title == "11/4278190091/5"
+    for source in ["0x", "0b2", "0o9", "0xz"] {
+        assert (try check_script_syntax("let n = $source;")) is .Err(.ScriptSyntax)
+    }
+}
+
+test "language comma expressions preserve argument, declaration and literal separators" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        function pair(a, b) { return a * 10 + b; }
+        const list = [(n = 2, n + 1), 4], box = {left: (n += 1, n), right: 7};
+        const value = pair((n += 1, n), (n += 1, n));
+        const choice = (true ? n = 6 : n = 7, n * 10);
+        document.title = `${list[0]}/${list[1]}/${box.left}/${box.right}/${value}/${choice}/${n += 1, n * 2}`;
+    </script>"#)?
+    assert doc.title == "3/4/3/7/45/60/14"
+}
+
+test "language comma expressions skip inactive operands and preserve exceptions" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        const a = false && (n = 1, missing);
+        const b = true ? (n += 2, n) : (n = 3, missing);
+        try { const result = (n += 2, missing, n = 5, setTimeout(() => {}, 1)); }
+        catch (error) { document.title = `${a}/${b}/${n}/${error.name}`; }
+    </script>"#)?
+    assert doc.title == "false/2/4/ReferenceError"
+    assert next_deadline(doc) is .None
+}
+
+test "language comma expressions yield a value detached from the method receiver" {
+    let doc = parse_local(r#"<script>
+        const holder = {who: function () { return this; }};
+        const detached = (0, holder.who)();
+        const bound = (0, holder).who();
+        document.title = (detached === window) + '/' + (bound === holder);
+    </script>"#)?
+    assert doc.title == "true/true"
+}
+
+test "language comma expressions share term limits and reject missing operands" {
+    let terms = "0,".repeat(127)
+    let updates = "n += 1,".repeat(128)
+    let doc = parse_local("<script>const n = ($terms 42); document.title = n;</script>")?
+    assert doc.title == "42"
+    let template = r#"const x = `${"#
+    for source in [
+        "const x = (0, ($terms 1));",
+        "$template$terms 1}`;",
+        "let n = 0; const x = ($updates 1);",
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
+    }
+    for source in ["(,1)", "(1,,2)", "(1,)", r#"`${1,}`"#] {
+        assert (try check_script_syntax("const x = false && $source;")) is .Err(.ScriptSyntax)
+    }
+}
+
+test "language comma sequences in conditions, keys, return, throw and direct eval use the last value" {
+    let doc = parse_local(r#"<script>
+        let trace = '';
+        function pick() { return trace += 'r', 1; }
+        const labels = ['wrong', 'right'];
+        if (trace += 'i', true) {
+            const label = labels[trace += 'k', pick()];
+            try { throw trace += 't', label; }
+            catch (error) { document.title = eval("trace += 'e', trace") + '/' + error; }
+        }
+    </script>"#)?
+    assert doc.title == "ikrte/right"
+}
+
+test "language comma statements and loop clauses execute updates in order" {
+    let doc = parse_local(r#"<script>
+        let x = 0, y = 0;
+        x = 1, y = x + 1;
+        let total = x * 10 + y;
+        for (x = 0, y = 3; total += 1, x < 3; x++, y--) {
+            total += x, total += y;
+        }
+        while (x -= 1, x > 0) { y++, total += x; }
+        document.title = `${x}/${y}/${total}`;
+    </script>"#)?
+    assert doc.title == "0/2/28"
 }

@@ -16,13 +16,39 @@ fn numeric_result(n: f64) -> ScriptValue {
     .Decimal(n)
 }
 
+priv fn integer_radix(text: str) -> u8 {
+    if text.len() < 2 || text.byte(0) != '0' { return 0 }
+    match text.byte(1) {
+        'x' | 'X' => 16,
+        'b' | 'B' => 2,
+        'o' | 'O' => 8,
+        _ => 0,
+    }
+}
+
 fn ScriptValue.numeric(value: ScriptValue) -> f64 fails { RenderError } {
     match value {
         .Decimal(n) => n,
         .NaN | .Undefined => std.f64.NAN,
-        .Text(text) if !text.trim_view().is_empty() => std.num.parse_f64(text.trim_view()) ?? std.f64.NAN,
+        .Text(text) => {
+            let trimmed = text.trim_view()
+            if trimmed.is_empty() { return 0.0 }
+            let radix = integer_radix(trimmed)
+            if radix == 0 { return std.num.parse_f64(trimmed) ?? std.f64.NAN }
+            let n = std.num.parse_u64_radix(trimmed[2..], radix) ?? return std.f64.NAN
+            n.to_f64()
+        },
         _ => value.integer()?.to_f64(),
     }
+}
+
+// Truncate before narrowing. Blood wraps integer conversions but saturates
+// direct float-to-integer conversions, so first reduce large doubles mod 2^32.
+priv fn ScriptValue.int32(value: ScriptValue) -> i32 fails { RenderError } {
+    if value is .Number(n) { return n.to_i32() }
+    let n = value.numeric()?
+    if !n.is_finite() { return 0 }
+    (n.trunc() % 4294967296.0).to_i64().to_i32()
 }
 
 fn ScriptValue.as_text(move value: ScriptValue) -> str {
@@ -43,6 +69,7 @@ fn ScriptValue.as_text(move value: ScriptValue) -> str {
         .Elements(_) => "[object NodeList]",
         .Event(_) => "[object Event]",
         .Function { body, .. } => body,
+        .Eval => "function eval() { [native code] }",
         .Resolver { .. } => "function () { [native code] }",
         .Object(_) => "[object Object]",
         .Window => "[object Window]",
@@ -54,7 +81,8 @@ fn ScriptValue.nullish(value: ScriptValue) -> bool {
 }
 
 fn ScriptValue.callable(value: ScriptValue) -> bool {
-    value is .Function { .. } || value is .Resolver { .. }
+    if value is .ErrorType(kind) { return is_js_error(kind) }
+    value is .Function { .. } || value is .Resolver { .. } || value is .Eval
 }
 
 fn ScriptValue.truthy(value: ScriptValue) -> bool {
@@ -73,7 +101,7 @@ priv fn ScriptValue.type_name(value: ScriptValue) -> str {
         .Number(_) | .Decimal(_) | .NaN => "number",
         .Boolean(_) => "boolean",
         .Undefined => "undefined",
-        .Function { .. } | .Resolver { .. } => "function",
+        _ if value.callable() => "function",
         _ => "object",
     }
 }
@@ -94,7 +122,7 @@ fn ScriptValue.integer(value: ScriptValue) -> i64 fails { RenderError } {
     }
 }
 
-priv fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
+fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     if a.nullish() {
         if !strict { return b.nullish() }
         return (a is .Null && b is .Null) || (a is .Undefined && b is .Undefined)
@@ -108,6 +136,7 @@ priv fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     if a is .Element(x) && b is .Element(y) { return x == y }
     if a is .Object(x) && b is .Object(y) { return x == y }
     if a is .Window && b is .Window { return true }
+    if a is .Eval && b is .Eval { return true }
     if a is .Function { id: x, .. } && b is .Function { id: y, .. } { return x == y }
     if a is .Resolver { target: x, reject: p } && b is .Resolver { target: y, reject: q } {
         return x == y && p == q
@@ -119,10 +148,38 @@ priv fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     x == y
 }
 
-fn Script.operate(s: Script, op: str, move left: ScriptValue, move right: ScriptValue) -> ScriptValue fails { RenderError } {
+fn bitwise_operator(op: str) -> bool {
+    match op {
+        "&" | "^" | "|" | "<<" | ">>" | ">>>" => true,
+        _ => false,
+    }
+}
+
+priv fn Script.has_property(mut s: Script, move left: ScriptValue, target: ScriptValue) -> ScriptValue fails { RenderError } {
+    if target.nullish() || target is .Boolean(_) || target is .Text(_) || target is .Number(_)
+            || target is .Decimal(_) || target is .NaN {
+        return s.raise("TypeError", "TypeError")?
+    }
+    let key = s.primitive(move left).as_text()
+    check_key(key)?
+    if target is .Window {
+        if key == "document" || key == "undefined" || key == "NaN" || key == "Infinity" { return .Boolean(true) }
+        return .Boolean((try s.binding(key, true)) is .Ok(_))
+    }
+    let .Object(id) = target else { fail .UnsupportedScript }
+    let object = s.objects[id]
+    // An explicitly stored undefined still occupies an array slot.
+    .Boolean((key == "length" && object.length is .Some(_)) || object.props.contains(key))
+}
+
+fn Script.operate(mut s: Script, op: str, move left: ScriptValue, move right: ScriptValue) -> ScriptValue fails { RenderError } {
+    if op == "in" { return s.has_property(move left, right)? }
     if op == "instanceof" {
         let .ErrorType(name) = right else { fail .UnsupportedScript }
-        if left is .Object(id) { return .Boolean(s.objects[id].exception == name) }
+        if left is .Object(id) {
+            let kind = s.objects[id].exception
+            return .Boolean(kind == name || (name == "Error" && is_js_error(kind)))
+        }
         return .Boolean(false)
     }
     let both_objects = left is .Object(_) && right is .Object(_)
@@ -155,6 +212,19 @@ fn Script.operate(s: Script, op: str, move left: ScriptValue, move right: Script
             ">" => order is .Greater,
             "<=" => !(order is .Greater),
             _ => !(order is .Less),
+        })
+    }
+    if bitwise_operator(op) {
+        let a = left.int32()?
+        let b = right.int32()?
+        let shift = b & 31
+        return .Number(match op {
+            "&" => (a & b).to_i64(),
+            "^" => (a ^ b).to_i64(),
+            "|" => (a | b).to_i64(),
+            "<<" => (a << shift).to_i64(),
+            ">>" => (a >> shift).to_i64(),
+            _ => (a.to_u32() >> shift.to_u32()).to_i64(),
         })
     }
     if left is .NaN || right is .NaN { return .NaN }
@@ -190,8 +260,8 @@ fn Script.charge(mut s: Script, value: ScriptValue) fails { RenderError } {
     let bytes = match value {
         .Text(text) => text.len(),
         .Elements(nodes) => nodes.len() * 8,
-        .Function { params, body, self_name, .. } => {
-            let size = body.len() + self_name.len()
+        .Function { params, body, .. } => {
+            let size = body.len()
             for param in params { size += param.len() }
             size
         },
@@ -209,7 +279,7 @@ priv fn Script.template_literal(mut s: Script, doc: Document) -> ScriptValue fai
     let text = ""
     while !s.string_part('`', mut text)? {
         if s.take('}')? { fail .ScriptSyntax }
-        let item = s.binary(doc, 0)?
+        let item = s.comma_expression(doc)?
         if !s.take('}')? { fail .ScriptSyntax }
         if !s.skipping() {
             let part = s.primitive(move item).as_text()
@@ -227,6 +297,15 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     let c = s.source.byte(start)
     if c == '"' || c == '\'' { return .Text(s.quoted()?) }
     if c == '`' { return s.template_literal(doc)? }
+    if c == '0' {
+        let radix = integer_radix(s.source[start..])
+        if radix != 0 {
+            s.at = s.source.skip_bytes(start + 2, std.text.is_ascii_alnum)
+            let n = std.num.parse_u64_radix(s.source[start + 2..s.at], radix) ?? fail .ScriptSyntax
+            if n > 9007199254740991 { fail .Limit }
+            return .Number(n.to_i64())
+        }
+    }
     if std.text.is_ascii_digit(c) || c == '.' {
         s.at = s.source.skip_bytes(start, std.text.is_ascii_digit)
         if s.at > start + 1 && c == '0' { fail .UnsupportedScript }
@@ -246,6 +325,14 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     }
     if c == '[' || c == '{' { return s.literal(doc, c == '[')? }
     let name = s.name()?
+    let end = s.at
+    s.skip()?
+    if s.at_update() {
+        if has_line_terminator(s.source[end..s.at]) { fail .UnsupportedScript }
+        let op = s.infix()
+        s.at += 2
+        return s.update_name(move name, op, true)?
+    }
     if name == "true" || name == "false" { return .Boolean(name == "true") }
     if name == "null" { return .Null }
     if name == "undefined" { return .Undefined }
@@ -255,7 +342,7 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
         if s.skipping() { return .Undefined }
         return s.binding(name)?.value.clone()
     }
-    if name == "ReferenceError" || name == "SyntaxError" || name == "TypeError" || name == "DOMException" {
+    if (is_js_error(name) || name == "DOMException") && (try s.binding(name)) is .Err(_) {
         return .ErrorType(move name)
     }
     if name == "function" {
@@ -265,10 +352,19 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     }
     if name == "new" {
         let constructor = s.name()?
-        if !s.take('(')? { fail .UnsupportedScript }
-        return s.construct(doc, constructor, true)?
+        if s.take('(')? { return s.construct(doc, constructor, .NewWithParens)? }
+        // In new C.x(), the member selects the constructor, not a result property.
+        if s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[")
+                || s.take_optional(.Window)? { fail .UnsupportedScript }
+        return s.construct(doc, constructor, .NewWithoutParens)?
     }
     if name == "Promise" && (try s.binding(name)) is .Err(_) { return s.promise_static(doc)? }
+    if name == "Math" && !s.skipping() && (try s.binding(name)) is .Err(_) && s.take('.')? {
+        if s.name()? != "random" || !s.take('(')? { fail .UnsupportedScript }
+        let _ = s.arguments(doc)?
+        if s.skipping() { return .Undefined }
+        return numeric_result(s.random.unit())
+    }
     if name == "Number" && s.take('.')? {
         return match s.name()? {
             "NaN" => .NaN,
@@ -303,54 +399,119 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     binding.value.clone()
 }
 
+priv const PREFIX_PRECEDENCE: u64 = 12
+
+priv fn Script.count_term(mut s: Script) fails { RenderError } {
+    if s.terms >= 128 { fail .Limit }
+    s.terms += 1
+}
+
+fn Script.at_update(s: Script) -> bool {
+    s.source.matches_at(s.at, "++") || s.source.matches_at(s.at, "--")
+}
+
+priv fn Script.update_name(mut s: Script, move name: str, op: str, postfix: bool) -> ScriptValue fails { RenderError } {
+    s.skip()?
+    if reserved_name(name) || s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[")
+            || s.source.matches_at(s.at, "(") || s.at_update() || s.assignment_operator() || s.take_optional(.Window)? {
+        fail .UnsupportedScript
+    }
+    if s.skipping() { return .Undefined }
+    let .Ok(binding) = try s.binding(name) else { return s.raise("ReferenceError", "ReferenceError")? }
+    let old = binding.value.clone()
+    s.charge(old)?
+    let previous = numeric_result(s.primitive(move old).numeric()?)
+    let result = s.operate(op, previous.clone(), .Number(1))?
+    s.assign_binding(move name, result.clone())?
+    if postfix { previous } else { result }
+}
+
+// Parentheses alone preserve the identifier reference in (eval)(code).
+// A comma, another name or a property access makes the call indirect.
+priv fn Script.grouped_eval(mut s: Script, start: u64) -> bool fails { RenderError } {
+    let end = s.at
+    s.at = start
+    while s.take('(')? {}
+    let direct = (try s.name()) is .Ok("eval")
+    while s.at < end && s.take(')')? {}
+    let reference = direct && s.at == end
+    s.at = end
+    reference
+}
+
 priv fn Script.prefix(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
     s.skip()?
     if s.take('(')? {
-        if s.mode != .Load && s.take_keyword("function")? {
-            let result = s.nested_call(doc)?
-            return s.properties(doc, move result)?
-        }
-        let value = s.binary(doc, 0)?
+        let start = s.at
+        let value = s.comma_expression(doc)?
         if !s.take(')')? { fail .UnsupportedScript }
+        if value is .Eval && s.grouped_eval(start)? && s.take('(')? {
+            let args = s.arguments(doc)?
+            value = s.eval_code(doc, move args, true)?
+        }
         return s.properties(doc, move value)?
     }
-    if s.take('!')? { return .Boolean(!s.binary(doc, 8)?.truthy()) }
+    if s.take('!')? { return .Boolean(!s.binary(doc, PREFIX_PRECEDENCE)?.truthy()) }
+    if s.take('~')? {
+        let value = s.binary(doc, PREFIX_PRECEDENCE)?
+        if s.skipping() { return .Undefined }
+        let bits = s.primitive(move value).int32()?
+        return .Number((~bits).to_i64())
+    }
     if s.take_keyword("void")? {
-        let _ = s.binary(doc, 8)?
+        let _ = s.binary(doc, PREFIX_PRECEDENCE)?
         return .Undefined
     }
-    if s.take_keyword("typeof")? { return .Text(s.binary(doc, 8)?.type_name()) }
-    if s.source.matches_at(s.at, "++") || s.source.matches_at(s.at, "--") { fail .UnsupportedScript }
+    if s.take_keyword("typeof")? { return .Text(s.binary(doc, PREFIX_PRECEDENCE)?.type_name()) }
+    if s.at_update() {
+        s.count_term()?
+        let op = s.infix()
+        s.at += 2
+        let name = s.name()?
+        return s.update_name(move name, op, false)?
+    }
     let negative = s.take('-')?
     if negative || s.take('+')? {
-        let value = s.binary(doc, 8)?
+        let value = s.binary(doc, PREFIX_PRECEDENCE)?
         if s.skipping() { return .Undefined }
         let n = s.primitive(move value).numeric()?
         return numeric_result(if negative { -n } else { n })
     }
-    if s.terms >= 128 { fail .Limit }
-    s.terms += 1
+    s.count_term()?
     let value = s.atom(doc)?
     s.charge(value)?
     s.properties(doc, move value)?
 }
 
-priv fn Script.infix(s: Script) -> str {
+fn Script.infix(s: Script) -> str {
     if s.at == s.source.len() { return "" }
     match s.source.byte(s.at) {
+        'i' => {
+            let end = s.source.skip_bytes(s.at) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '$' }
+            if s.source.matches_at(end, "\\u") { return "" }
+            match s.source[s.at..end] {
+                "in" => "in",
+                "instanceof" => "instanceof",
+                _ => "",
+            }
+        },
         '+' => "+",
         '-' => "-",
         '*' => "*",
         '/' => "/",
         '%' => "%",
+        '<' if s.source.matches_at(s.at, "<<") => "<<",
+        '>' if s.source.matches_at(s.at, ">>>") => ">>>",
+        '>' if s.source.matches_at(s.at, ">>") => ">>",
         '<' => if s.source.matches_at(s.at, "<=") { "<=" } else { "<" },
         '>' => if s.source.matches_at(s.at, ">=") { ">=" } else { ">" },
         '=' if s.source.matches_at(s.at, "===") => "===",
         '!' if s.source.matches_at(s.at, "!==") => "!==",
         '=' if s.source.matches_at(s.at, "==") => "==",
         '!' if s.source.matches_at(s.at, "!=") => "!=",
-        '&' if s.source.matches_at(s.at, "&&") => "&&",
-        '|' if s.source.matches_at(s.at, "||") => "||",
+        '&' => if s.source.matches_at(s.at, "&&") { "&&" } else { "&" },
+        '|' => if s.source.matches_at(s.at, "||") { "||" } else { "|" },
+        '^' => "^",
         '?' if s.source.matches_at(s.at, "??") => "??",
         _ => "",
     }
@@ -360,21 +521,32 @@ priv fn precedence(op: str) -> u64 {
     match op {
         "||" | "??" => 2,
         "&&" => 3,
-        "==" | "!=" | "===" | "!==" => 4,
-        "<" | ">" | "<=" | ">=" | "instanceof" => 5,
-        "+" | "-" => 6,
-        "*" | "/" | "%" => 7,
+        "|" => 4,
+        "^" => 5,
+        "&" => 6,
+        "==" | "!=" | "===" | "!==" => 7,
+        "<" | ">" | "<=" | ">=" | "instanceof" | "in" => 8,
+        "<<" | ">>" | ">>>" => 9,
+        "+" | "-" => 10,
+        "*" | "/" | "%" => 11,
         _ => 0,
     }
 }
 
-fn Script.assignment_operator(s: Script) -> bool {
-    if s.at >= s.source.len() { return false }
-    match s.source.byte(s.at) {
-        '=' => !s.source.matches_at(s.at, "==") && !s.source.matches_at(s.at, "=>"),
-        '+' | '-' | '*' | '/' | '%' => s.source.matches_at(s.at + 1, "="),
-        _ => false,
+fn Script.update_operator(s: Script) -> str {
+    let op = s.infix()
+    match op {
+        "+" | "-" | "*" | "/" | "%" => op,
+        _ => if bitwise_operator(op) { op } else { "" },
     }
+}
+
+fn Script.assignment_operator(s: Script) -> bool {
+    if s.source.matches_at(s.at, "=") {
+        return !s.source.matches_at(s.at, "==") && !s.source.matches_at(s.at, "=>")
+    }
+    let op = s.update_operator()
+    !op.is_empty() && s.source.matches_at(s.at + op.len(), "=")
 }
 
 // Parse both branches, evaluating only the selected one. Recursion follows
@@ -394,6 +566,8 @@ priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue
                 let value = if s.take('=')? {
                     s.binary(doc, 0)?
                 } else {
+                    // A compound update reads its target here, outside prefix.
+                    s.count_term()?
                     let old = if s.skipping() { ScriptValue.Undefined } else { s.binding(name)?.value.clone() }
                     s.update_value(doc, move old)?
                 }
@@ -410,10 +584,12 @@ priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue
     let coalescing = false
     loop {
         s.skip()?
-        let op = if minimum <= 5 && s.take_keyword("instanceof")? { "instanceof" } else { s.infix() }
+        // An unconsumed update cannot be split into binary and unary signs.
+        if s.at_update() { fail .UnsupportedScript }
+        let op = s.infix()
         let level = precedence(op)
         if level == 0 || level < minimum { break }
-        if op != "instanceof" { s.at += op.len() }
+        s.at += op.len()
         // Parentheses start a fresh expression where either family is legal.
         if op == "&&" || op == "||" { logical = true }
         if op == "??" { coalescing = true }
@@ -442,6 +618,33 @@ priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue
     }
     s.nesting -= 1
     value
+}
+
+// Comma binds below assignment and the conditional operator. Parse each
+// operand even after a throw, when skipping() suppresses subsequent effects.
+priv fn Script.comma_expression(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    if s.take(',')? { fail .ScriptSyntax }
+    let value = s.binary(doc, 0)?
+    while s.take(',')? {
+        s.skip()?
+        if s.at == s.source.len() { fail .ScriptSyntax }
+        match s.source.byte(s.at) {
+            ',' | ')' | ']' | '}' | ';' => fail .ScriptSyntax,
+            _ => {},
+        }
+        value = s.binary(doc, 0)?
+    }
+    value
+}
+
+// Only an outer sequence starts a new term budget. Grouping and template
+// substitutions use comma_expression directly to share the enclosing budget.
+fn Script.sequence(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    let terms = s.terms
+    s.terms = 0
+    let result = s.comma_expression(doc)?
+    s.terms = terms
+    result
 }
 
 fn Script.expression(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {

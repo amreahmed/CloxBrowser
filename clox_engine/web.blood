@@ -284,7 +284,8 @@ pub fn prepare_web(source: str, policy: clox_core.WebPolicy = clox_core.WebPolic
 
 /// Empty response slots stand for blocked or unavailable resources. Execute
 /// separate script sources, in order, only after all responses have arrived.
-pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebStorage, script_limit_exceeded: bool = false)
+pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebStorage,
+                  script_limit_exceeded: bool = false, random_seed: u64 = 0)
         -> Document fails { RenderError } {
     if bodies.len() != prepared.resources.len() { fail .InvalidHtml }
     let doc = move prepared.doc
@@ -295,7 +296,8 @@ pub fn finish_web(move prepared: WebSource, bodies: Vec<str>, move storage: WebS
     }
     doc.storage = move storage
     if script_limit_exceeded { prepared.inline_budget.exceeded = true }
-    let executed = apply_sources(mut doc, prepared.parts, bodies, prepared.missing_script, prepared.inline_budget)
+    let executed = apply_sources(mut doc, prepared.parts, bodies, prepared.missing_script,
+                                 prepared.inline_budget, random_seed)
     // An otherwise empty body can still offer links inside noscript. Only
     // switch to Reader when no script committed, including timers or storage.
     if !executed && prepared.has_noscript && !doc.has_body_content() { fail .UnsupportedScript }
@@ -316,7 +318,7 @@ priv fn source_text(part: SourcePart, bodies: [str]) -> view str from { part, bo
 }
 
 priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], skipped_script: bool,
-                      inline_budget: ScriptBudget) -> bool {
+                      inline_budget: ScriptBudget, random_seed: u64) -> bool {
     let missing_script = skipped_script
     let scripts: Vec<view str> = []
     let external_script = false
@@ -340,7 +342,8 @@ priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], ski
     }
     // A script expected to cancel submit may have failed to install. In that
     // case retain the static document but prevent accidental form navigation.
-    if budget.exceeded || (!doc.web_forms.is_empty() && budget.bytes > MAX_WEB_SCRIPT_BYTES) {
+    let limit = if doc.web_forms.is_empty() { MAX_WEB_SCRIPT_TOTAL } else { MAX_WEB_SCRIPT_BYTES }
+    if budget.exceeded || budget.bytes > limit {
         if !missing_script && !external_script && doc.simple_search() {
             doc.web_forms[0].hidden = []
             doc.web_forms[0].query_only = true
@@ -348,7 +351,7 @@ priv fn apply_sources(mut doc: Document, parts: [SourcePart], bodies: [str], ski
         } else { doc.web_forms = [] }
         return false
     }
-    let executed = !scripts.is_empty() && (try run_scripts(mut doc, scripts)) is .Ok(_)
+    let executed = !scripts.is_empty() && (try run_scripts(mut doc, scripts, random_seed, limit)) is .Ok(_)
     if missing_script || (!scripts.is_empty() && !executed) { doc.web_forms = [] }
     executed
 }

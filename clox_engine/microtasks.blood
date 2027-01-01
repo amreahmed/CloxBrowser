@@ -9,7 +9,7 @@ enum PromiseState {
 }
 
 enum JobHandler {
-    Callback { param: str, body: str, global: bool },
+    Callback { param: str, body: str, scope: i64, arrow: bool },
     Resolver { target: u64, reject: bool },
 }
 
@@ -33,7 +33,6 @@ priv enum Job {
 
 struct Microtask {
     kind: Job,
-    scope: i64 = -1,
 }
 
 priv fn Job.bytes(job: Job) -> u64 {
@@ -54,20 +53,20 @@ fn pending_job_bytes(jobs: [Microtask]) -> u64 {
 
 // Registration order and run order differ for a chain. Only the reactions
 // of an already settled promise join the ready queue at registration time.
-priv fn Script.enqueue_job(mut s: Script, move kind: Job, scope: i64 = -1) fails { RenderError } {
+priv fn Script.enqueue_job(mut s: Script, move kind: Job) fails { RenderError } {
     let index = s.timers.jobs.len()
     s.timers.job_bytes += kind.bytes()
     if index >= 64 || s.timers.job_bytes > 65536 { fail .Limit }
     let waiting = kind is .React { source, .. } && !(s.objects[source].promise is .Some(.Settled { .. }))
     if !waiting { s.timers.ready.push(index) }
-    s.timers.jobs.push(Microtask { kind: move kind, scope })
+    s.timers.jobs.push(Microtask { kind: move kind })
 }
 
 // A different argument is an ordinary expression, including when checking
 // a user-defined .then(). The caller rewinds on a failed lookahead.
 priv fn Script.inline_params(mut s: Script, function: bool, limit: u64) -> Option<Vec<str>> fails { RenderError } {
     let parens = s.take('(')?
-    if function && !parens { fail .UnsupportedScript }
+    if function && !parens { return .None }
     let params: Vec<str> = []
     if !parens || !s.take(')')? {
         loop {
@@ -109,16 +108,18 @@ fn Script.new_promise(mut s: Script, doc: Document) -> ScriptValue fails { Rende
         allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
     } else { 0u64 }
     let bindings: Map<str, Binding> = Map.new()
+    if function && s.worker_id is .None {
+        bindings.insert("this", Binding { constant: true, value: .Window })
+    }
     for i in 0..params.len() {
         let value = ScriptValue.Resolver { target, reject: i == 1 }
         bindings.insert(params[i].clone(), Binding { constant: false, variable: true, value: move value })
     }
-    let start = s.timers.capture_start()
     let mode = s.mode
     let var_block = s.var_block
-    s.var_block = .Some(s.blocks.len())
-    s.blocks.push(move bindings)
-    s.mode = if active { .Dispatch } else { .CheckBody }
+    let frame = s.open_scope(move bindings)?
+    s.var_block = .Some(frame)
+    s.mode = if active { .Dispatch } else { .CheckCallback }
     s.depth += 1
     s.calls += 1
     if s.take('{')? {
@@ -131,9 +132,8 @@ fn Script.new_promise(mut s: Script, doc: Document) -> ScriptValue fails { Rende
     s.depth -= 1
     s.mode = mode
     s.var_block = var_block
-    let locals = s.blocks.pop() ?? fail .UnsupportedScript
+    s.leave_scope(frame)?
     if !active { return .Undefined }
-    s.close_scope(start, move locals, -1)?
     s.returned = .None
     s.finish_executor(target)?
 }
@@ -154,17 +154,17 @@ fn Script.job_handler(mut s: Script, doc: Document) -> Option<JobHandler> fails 
         let param = params.pop() ?? ""
         let concise = !function && !s.source.matches_at(s.at, "{")
         let body = s.callback_body(doc, param, concise)?
-        JobHandler.Callback { param: move param, body: move body, global: false }
+        JobHandler.Callback { param: move param, body: move body, scope: s.capture_scope()?, arrow: !function }
     } else {
         s.at = argument
         let value = s.expression(doc)?
         if s.skipping() { return .None }
-        // Non-callable arguments pass the outcome through. A named function
-        // uses its defining globals, never the caller's locals.
+        // Each reaction handler retains its own defining scope, even when
+        // success and failure callbacks are registered in a single call.
         if value is .Resolver { target, reject } { return .Some(.Resolver { target, reject }) }
-        let .Function { params, body, self_name, .. } = move value else { return .None }
-        if params.len() > 1 || !self_name.is_empty() { fail .UnsupportedScript }
-        JobHandler.Callback { param: params.pop() ?? "", body: move body, global: true }
+        let .Function { params, body, scope, .. } = move value else { return .None }
+        if params.len() > 1 { fail .UnsupportedScript }
+        JobHandler.Callback { param: params.pop() ?? "", body: move body, scope, arrow: false }
     }
     if s.skipping() { return .None }
     .Some(move handler)
@@ -215,7 +215,7 @@ priv fn Script.collect_promises(mut s: Script, input: ScriptValue, method: str) 
         let reaction = if output is .Some(id) {
             Reaction.Collect { output: id, index, all_settled: method == "allSettled" }
         } else { Reaction.Race }
-        s.enqueue_job(.React { source, target, reaction: move reaction }, 0)?
+        s.enqueue_job(.React { source, target, reaction: move reaction })?
     }
     .Object(target)
 }
@@ -273,7 +273,7 @@ priv fn Script.settle(mut s: Script, target: u64, failed: bool, move value: Scri
         if source != target {
             // Adopting a returned promise is itself asynchronous.
             s.objects[target].promise = .Some(.Adopting)
-            return s.enqueue_job(.Adopt { source, target }, 0)?
+            return s.enqueue_job(.Adopt { source, target })?
         }
         let _ = s.raise("TypeError", "TypeError")?
         value = s.thrown.take() ?? fail .UnsupportedScript
@@ -290,14 +290,19 @@ priv fn Script.settle(mut s: Script, target: u64, failed: bool, move value: Scri
 fn Script.run_handler(mut s: Script, doc: Document, move handler: JobHandler, move value: ScriptValue)
         fails { RenderError } {
     if handler is .Resolver { target, reject } { return s.resolve_once(target, reject, move value)? }
-    let .Callback { param, body, global } = move handler else { fail .UnsupportedScript }
-    if global { s.scope = 0 }
+    let .Callback { param, body, scope, arrow } = move handler else { fail .UnsupportedScript }
+    let previous = s.scope
+    s.scope = scope
+    if !arrow && s.worker_id is .None {
+        s.locals.insert("this", Binding { constant: true, value: .Window })
+    }
     if !param.is_empty() {
         s.locals.insert(move param, Binding { constant: false, variable: true, value: move value })
     }
     s.source = move body
     s.at = 0
     s.execute(doc)?
+    s.scope = previous
 }
 
 priv fn Script.collect_result(mut s: Script, target: u64, output: u64, index: u64,
@@ -321,7 +326,7 @@ priv fn Script.run_job(mut s: Script, doc: Document, move job: Job) fails { Rend
         .Call(handler) => s.run_handler(doc, move handler, .Undefined)?,
         .Adopt { source, target } => {
             let reaction = Reaction.Chain { success: .None, failure: .None }
-            s.enqueue_job(.React { source, target, reaction: move reaction }, 0)?
+            s.enqueue_job(.React { source, target, reaction: move reaction })?
         },
         .React { source, target, reaction } => {
             // A race or a rejected Promise.all may already have a winner.
@@ -358,12 +363,10 @@ fn Script.drain_microtasks(mut s: Script, doc: Document) fails { RenderError } {
     s.returned = .None
     if s.timers.jobs.is_empty() { return }
     let mode = s.mode
-    let scope = s.scope
     s.mode = .Dispatch
     let next = 0u64
     while next < s.timers.ready.len() {
         let i = s.timers.ready[next]
-        s.scope = s.timers.jobs[i].scope
         let job = std.mem.replace(mut s.timers.jobs[i].kind, Job.Done)
         s.run_job(doc, move job)?
         s.returned = .None
@@ -378,6 +381,5 @@ fn Script.drain_microtasks(mut s: Script, doc: Document) fails { RenderError } {
         }
     }
     s.timers.jobs.retain { job => !(job.kind is .Done) }
-    s.scope = scope
     s.mode = mode
 }

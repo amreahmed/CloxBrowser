@@ -341,6 +341,22 @@ test "concise arrows return assignments and named callbacks read their defining 
     assert doc.nodes[2].text == "count 6" && doc.title == "count 6/1"
 }
 
+test "promise executors and reactions inherit the method receiver only for arrows" {
+    let doc = parse_local(r#"<script>
+        window.tag = 'window';
+        const box = {tag: 'box', schedule: function () {
+            new Promise(resolve => resolve(this.tag)).then(tag => {
+                document.title = tag + '/' + this.tag;
+            });
+            new Promise(function (resolve) { resolve(this.tag); }).then(function (tag) {
+                document.title += '/' + tag + '/' + this.tag;
+            });
+        }};
+        box.schedule();
+    </script>"#)?
+    assert doc.title == "box/box/window/window"
+}
+
 test "promise rejection propagates through missing handlers and recovers from thrown values" {
     let doc = parse_local(r#"<script>
         Promise.reject('bad').then(v => 'wrong').catch(reason => {

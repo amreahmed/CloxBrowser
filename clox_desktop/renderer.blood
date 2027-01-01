@@ -24,6 +24,7 @@ struct RenderMode {
 struct RenderInput {
     bodies: Vec<str>,
     script_limit_exceeded: bool = false,
+    random_seed: u64 = 0,
     storage: clox_engine.WebStorage,
 }
 
@@ -228,7 +229,8 @@ priv fn render_initial(mode: Option<RenderMode>) -> Option<clox_engine.Document>
     let input = std.json.decode<RenderInput>(frame) ?? return .None
     let active: Option<clox_engine.Document> = .None
     if move prepared is .Ok(page) {
-        let finished = try clox_engine.finish_web(move page, input.bodies, move input.storage, input.script_limit_exceeded)
+        let finished = try clox_engine.finish_web(move page, input.bodies, move input.storage,
+                                                  input.script_limit_exceeded, input.random_seed)
         if !(finished is .Err(.UnsupportedScript)) {
             let .Ok(doc) = move finished else { return .None }
             active = .Some(move doc)

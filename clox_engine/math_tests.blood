@@ -1,0 +1,76 @@
+namespace clox_engine
+
+test "math random advances only for evaluated calls and respects shadowing" {
+    let doc = parse_local(r#"<script>
+        let called = 0;
+        function read(Math) { return Math.random(); }
+        const mock = {random: function() { return 42; }};
+        if (false) Math.random();
+        const skipped = true || Math.random();
+        try { Math.random(missing); } catch (e) { called = 1; }
+        Math.random(called = called + 1);
+        const value = Math.random();
+        if (called === 2 && read(mock) === 42 && typeof value === 'number' && value >= 0 && value < 1) {
+            document.title = '' + value;
+        }
+    </script>"#)?
+    let rng = std.rand.seeded(0)
+    let _ = rng.unit()
+    let second = rng.unit()
+    assert doc.title == "$second"
+}
+
+test "math random follows the web seed across scripts and microtasks" {
+    let source = r#"<script>
+        document.title = '' + Math.random();
+        queueMicrotask(() => { document.title += '/' + Math.random(); });
+    </script><script src="/last.js"></script>"#
+    for seed in [1u64, std.u64.MAX] {
+        let doc = finish_web(prepare_web(source)?, ["document.title += '/' + Math.random();"],
+                             WebStorage {}, false, seed)?
+        let rng = std.rand.seeded(seed)
+        let first = rng.unit()
+        let second = rng.unit()
+        let third = rng.unit()
+        assert doc.title == "$first/$second/$third"
+    }
+}
+
+test "math random rolls back a failed timer and commits a successful one" {
+    let doc = parse_local(r#"<script>
+        setTimeout(() => { Math.random(); throw 'failed'; }, 1);
+        setTimeout(() => { document.title = '' + Math.random(); }, 2);
+        setTimeout(() => { document.title += '/' + Math.random(); }, 3);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    let _ = run_task(mut doc, .Timer, 2)?
+    let _ = run_task(mut doc, .Timer, 3)?
+    let rng = std.rand.seeded(0)
+    let first = rng.unit()
+    let second = rng.unit()
+    assert doc.title == "$first/$second"
+}
+
+test "math random workers retain independent streams and discard failed draws" {
+    let page = prepare_web(r#"<script>
+        const a = new Worker("data:text/javascript,Math.random(); onmessage=e=>{let x=Math.random(); if(e.data) throw 1; postMessage(x);}");
+        const b = new Worker("data:text/javascript,postMessage(Math.random());");
+        a.onmessage = e => { document.title += '/a' + e.data; };
+        b.onmessage = e => { document.title += '/b' + e.data; };
+        a.postMessage(true);
+        a.postMessage(false);
+        document.title = '' + Math.random();
+    </script>"#)?
+    let doc = finish_web(move page, [], WebStorage {}, false, 123)?
+    for i in 0..2 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert (try run_task(mut doc, .Timer, 0)) is .Err(.UnsupportedScript)
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    let page_rng = std.rand.seeded(123)
+    let first_rng = std.rand.seeded(std.rand.splitmix_word(123, 0))
+    let second_rng = std.rand.seeded(std.rand.splitmix_word(123, 1))
+    let _ = first_rng.unit()
+    let value = page_rng.unit()
+    let a = first_rng.unit()
+    let b = second_rng.unit()
+    assert doc.title == "$value/b$b/a$a"
+}

@@ -1,11 +1,31 @@
 namespace clox_engine
 
+fn is_js_error(name: str) -> bool {
+    match name {
+        "Error" | "ReferenceError" | "SyntaxError" | "TypeError" | "RangeError" => true,
+        _ => false,
+    }
+}
+
+priv fn Script.exception_object(mut s: Script, kind: str, name: str, move message: str)
+        -> ScriptValue fails { RenderError } {
+    let object = ScriptObject { props: Map.new(), exception: kind.clone() }
+    object.props.insert("name", .Text(name.clone()))
+    if is_js_error(kind) { object.props.insert("message", .Text(move message)) }
+    s.allocate_object(move object)?
+}
+
+fn Script.construct_error(mut s: Script, kind: str, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    if !is_js_error(kind) { fail .UnsupportedScript }
+    let value = args.try_remove(0) ?? ScriptValue.Undefined
+    let message = if value is .Undefined { "" } else { s.primitive(move value).as_text() }
+    s.exception_object(kind, kind, move message)?
+}
+
 // A JS exception suppresses subsequent effects until the nearest catch.
 // Engine errors, work limits and unsupported grammar always abort the task.
 fn Script.raise(mut s: Script, kind: str, name: str) -> ScriptValue fails { RenderError } {
-    let object = ScriptObject { props: Map.new(), exception: kind.clone() }
-    object.props.insert("name", .Text(name.clone()))
-    let error = s.allocate_object(move object)?
+    let error = s.exception_object(kind, name, "")?
     s.thrown = .Some(move error)
     .Undefined
 }
@@ -29,23 +49,32 @@ fn Script.try_catch(mut s: Script, doc: Document) fails { RenderError } {
         let value = s.thrown.take() ?? fail .UnsupportedScript
         if !name.is_empty() { bindings.insert(move name, Binding { constant: false, value: move value }) }
     }
-    let start = s.timers.capture_start()
-    s.blocks.push(move bindings)
+    let frame = s.open_scope(move bindings)?
     s.branch(doc, caught)?
-    let locals = s.blocks.pop() ?? fail .UnsupportedScript
-    s.close_scope(start, move locals, -1)?
+    s.leave_scope(frame)?
 }
 
-// Direct evaluation stays inside the same interpreter and consumes its
-// existing expression, statement, scope and operand budgets.
-fn Script.direct_eval(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
-    let args = s.arguments(doc)?
-    if s.skipping() || args.is_empty() { return .Undefined }
-    let .Text(code) = args[0] else { return args[0].clone() }
+// Only direct calls inherit the caller's lexical scope. Both forms share
+// the page policy and the current task's work and memory budgets.
+fn Script.eval_code(mut s: Script, doc: Document, move args: Vec<ScriptValue>, direct: bool)
+        -> ScriptValue fails { RenderError } {
+    if s.skipping() { return .Undefined }
+    let input = args.try_remove(0) ?? return .Undefined
+    if !(input is .Text(_)) { return input }
     if !doc.policy.eval_strings { fail .UnsupportedScript }
-    if code.len() > MAX_SCRIPT_BYTES { fail .Limit }
-    let outer = std.mem.replace(mut s.source, code.clone())
+    let .Text(code) = move input else { fail .UnsupportedScript }
+    if s.web_eval_left is .Some(remaining) {
+        if code.len() > remaining { fail .Limit }
+        s.web_eval_left = .Some(remaining - code.len())
+    } else if code.len() > MAX_SCRIPT_BYTES { fail .Limit }
+    let outer = std.mem.replace(mut s.source, move code)
     let at = s.at
+    let scope = s.scope
+    let var_block = s.var_block
+    if !direct {
+        s.scope = 0
+        s.var_block = .None
+    }
     s.at = 0
     let value = ScriptValue.Undefined
     s.enter()?
@@ -54,10 +83,12 @@ fn Script.direct_eval(mut s: Script, doc: Document) -> ScriptValue fails { Rende
         if s.at == s.source.len() { break }
         s.step()?
         if s.take_keyword("var")? { s.declare(doc, "var")? }
-        else { value = s.expression(doc)? }
+        else { value = s.sequence(doc)? }
         if !s.take(';')? && s.at < s.source.len() { fail .UnsupportedScript }
     }
     s.nesting -= 1
+    s.scope = scope
+    s.var_block = var_block
     s.source = move outer
     s.at = at
     value

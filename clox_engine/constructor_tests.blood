@@ -1,0 +1,71 @@
+namespace clox_engine
+
+test "constructors accept omitted parentheses on builtins" {
+    let doc = parse_local(r#"<script>
+        const list = new Array;
+        const box = new Object;
+        box.count = new Number;
+        if (box !== new Object && list.length === 0 && box.count.valueOf() === 0 &&
+            (new Boolean).valueOf() === false && (new String).valueOf() === '') {
+            document.title = 'ok';
+        }
+    </script>"#)?
+    assert doc.title == "ok"
+}
+
+test "constructors bind a fresh receiver and retain the function's enclosing scope" {
+    let doc = parse_local(r#"<script>
+        function Pair(a, b) { this.sum = a + b; }
+        function counter(n) {
+            return function () { n++; this.value = n; };
+        }
+        const Next = counter(7);
+        const first = new Next;
+        const second = new Next();
+        if (first !== second && window.value === undefined) {
+            document.title = new Pair(2, 3).sum + '/' + first.value + '/' + second.value + '/' + (new Next).value;
+        }
+    </script>"#)?
+    assert doc.title == "5/8/9/10"
+}
+
+test "constructors retain the receiver for primitive returns and honor object returns" {
+    let doc = parse_local(r#"<script>
+        function Box(value) { this.tag = 'box'; return value; }
+        const obj = {};
+        if (new Box(obj) === obj && new Box(Box) === Box && new Box(window) === window) {
+            document.title = new Box(null).tag + '/' + new Box(42).tag;
+        }
+    </script>"#)?
+    assert doc.title == "box/box"
+}
+
+test "constructors resolve shadowed names before evaluating arguments" {
+    let doc = parse_local(r#"<script>
+        let Array = function () { this.name = 'first'; };
+        function Other() { this.name = 'second'; }
+        const first = new Array(Array = Other);
+        document.title = first.name + '/' + (new Array).name;
+    </script>"#)?
+    assert doc.title == "first/second"
+}
+
+test "constructors propagate throws and skip inactive arguments and bodies" {
+    let doc = parse_local(r#"<script>
+        let count = 0;
+        function Bad() { count++; throw 'caught'; }
+        function unused() { new Bad(count += 1); new Promise; }
+        const skipped = false && new Bad(count += 1);
+        try { new Bad; } catch (e) { document.title = e + '/' + count; }
+        try { new Promise; } catch (e) { document.title += '/' + e.name; }
+        const C = null;
+        try { new C(count += 1); } catch (e) { document.title += '/' + e.name + '/' + count; }
+    </script>"#)?
+    assert doc.title == "caught/1/TypeError/TypeError/2"
+}
+
+test "constructors share the call limit and reject unsupported member targets" {
+    assert (try parse_local("<script>function C() { new C; } new C;</script>")) is .Err(.Limit)
+    assert (try parse_local("<script>new Object.x();</script>")) is .Err(.UnsupportedScript)
+    assert (try parse_local("<script>new Object['x'];</script>")) is .Err(.UnsupportedScript)
+}

@@ -72,6 +72,9 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
     let origin = clox_net.origin(reply.url) ?? return .Failed(fetch_message(.InvalidUrl))
     let before = if reply.passive { clox_engine.WebStorage {} } else { storage_for(local, tab, origin) }
     let input = RenderInput { bodies: [], storage: before.clone() }
+    if !reply.passive {
+        input.random_seed = std.rand.below(std.u64.MAX) ?? return .Failed(RENDERER_ERROR)
+    }
     input.fetch_assets(cookies, reply.url, resources)
     if !send_frame(renderer, std.json.encode(input)) { return .Failed(RENDERER_ERROR) }
     let .Some(update) = receive_update(renderer) else { return .Failed(RENDERER_ERROR) }

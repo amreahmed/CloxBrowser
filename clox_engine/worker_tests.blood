@@ -34,6 +34,27 @@ test "worker retains private bindings and delivers replies asynchronously in ord
     assert next_deadline(doc) is .None
 }
 
+test "worker and page message handlers retain independent block bindings across replies" {
+    let doc = parse_local(r#"<script>
+        const worker = new Worker("data:text/javascript,{let total=10; onmessage=function(e){total+=e.data; postMessage(total);};}");
+        {
+            let total = 100;
+            worker.onmessage = event => {
+                total += event.data;
+                document.title = event.data + '/' + total;
+            };
+        }
+        worker.postMessage(2);
+        worker.postMessage(3);
+    </script>"#)?
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    for expected in ["12/112", "15/127"] {
+        let _ = run_task(mut doc, .Timer, 0)?
+        assert doc.title == expected
+    }
+    assert next_deadline(doc) is .None
+}
+
 test "worker termination drops queued replies and never evaluates message text" {
     let doc = parse_local(r#"<script>
         const w = new Worker("data:text/javascript,onmessage%3De%3D%3Eself.postMessage(e.data)");

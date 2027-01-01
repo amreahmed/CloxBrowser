@@ -26,7 +26,7 @@ python3 packaging/build-linux.py
 
 ## What works on the web
 
-Clox runs a subset of JavaScript, including `new Promise`, microtasks, timers and worker messages. Pages can submit forms and load same-origin resources. Back and Forward can restore one recent POST result per window from memory. Reader mode shows text and links when a site requires unsupported features or security policies. These checks used a signed-out Linux session.
+Clox runs a subset of JavaScript, including closures, constructors, `switch`, bitwise operators, promises, timers and worker messages. Pages can submit forms and load same-origin resources. Back and Forward can restore one recent POST result per window from memory. Reader mode shows text and links when a site requires unsupported features or security policies. These checks used a signed-out Linux session.
 
 | Site | Observed behavior |
 | --- | --- |
@@ -34,7 +34,7 @@ Clox runs a subset of JavaScript, including `new Promise`, microtasks, timers an
 | DuckDuckGo Lite | English and Arabic searches returned results. Back restored the English list after opening Cambridge Dictionary. Later searches showed a human-verification prompt. |
 | GitHub | Reader displays public repositories, issue threads and source listings. Copied Blood and Python files matched the original indentation and blank lines. Interactive search and diff controls still need testing. |
 | Wikipedia | Reader displays the Web browser article. **Jump to content** and direct section links work. Back and Forward restore the earlier views. |
-| Google | The homepage accepts a query. Search stops at Google’s JavaScript prompt. |
+| Google | The homepage accepts a query. English and Arabic searches show a fallback link to Google’s JavaScript prompt. |
 | YouTube | Reader shows the title and description from page metadata. Streaming playback is pending. |
 | Reddit | Reader found no visible text on the programming community page. |
 

@@ -14,6 +14,271 @@ test "local script elements share bindings and apply in order after parsing" {
     assert !layout(doc, compute_page_styles(doc)?, 320, 200)?.items.is_empty()
 }
 
+test "standalone blocks scope lexical names and propagate function returns" {
+    let doc = parse_local(r#"<script>
+        let label = 'outer';
+        { const label = 'first'; var shared = label; }
+        { let label = 'second'; shared += '/' + label; }
+        function read() {
+            { var local = shared; }
+            { { return local + '/' + label; } }
+            return 'unreachable';
+        }
+        document.title = read() + '/' + window.local;
+    </script>"#)?
+    assert doc.title == "first/second/outer/undefined"
+}
+
+test "nested standalone blocks share captured bindings across microtasks and timers" {
+    let doc = parse_local(r#"<script>
+        let label = 'outer';
+        {
+            let label = 'inner';
+            {
+                const suffix = '!';
+                queueMicrotask(() => { label += suffix; });
+            }
+            setTimeout(() => { document.title += '/' + label; }, 1);
+        }
+        document.title = label;
+    </script>"#)?
+    assert doc.title == "outer"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "outer/inner!"
+}
+
+test "standalone blocks enforce lexical, nesting and statement limits" {
+    let doc = parse("<title>Safe</title>")?
+    for invalid in [
+        "{", "{ return 0; }", "{ let n; const n = 1; }",
+        "{ const n = 1; n++; }", "{ let n = 1; } document.title = n;",
+    ] {
+        assert (try run_script(mut doc, invalid)) is .Err(.UnsupportedScript)
+    }
+    let nested = "{".repeat(48)
+    nested.push("}".repeat(48))
+    run_script(mut doc, nested)?
+    assert (try run_script(mut doc, "{$nested}")) is .Err(.Limit)
+    assert (try run_script(mut doc, "{}".repeat(257))) is .Err(.Limit)
+}
+
+test "labelled lexical declarations require a block" {
+    for source in ["x: let n = 1;", "x: const n = 1;", "if (false) x: y: /* gap */ let n;"] {
+        assert (try check_script_syntax(source)) is .Err(.ScriptSyntax)
+        assert (try parse_local("<script>$source</script>")) is .Err(.ScriptSyntax)
+    }
+    let doc = parse_local(r#"<script>
+        outer: var letter = 1;
+        inner: { let n = 2; const value = n + 1; letter += value; }
+        update: letter++;
+        document.title = letter;
+    </script>"#)?
+    assert doc.title == "5"
+}
+
+test "labelled break skips remaining block effects and a skipped break leaves the block active" {
+    let doc = parse_local(r#"<script>
+        let found = false;
+        lookup: {
+            if (found) { break lookup; }
+            document.title = 'found';
+            break lookup;
+            document.title = 'missing';
+        }
+        lookup: { document.title += '/done'; }
+    </script>"#)?
+    assert doc.title == "found/done"
+}
+
+test "labelled break exits nested loops while a closure retains the matching iteration" {
+    let doc = parse_local(r#"<script>
+        let completed = 0;
+        search: for (let row = 0; row < 3; row++) {
+            let column = 0;
+            while (column < 3) {
+                if (row === 1 && column === 2) {
+                    setTimeout(() => { document.title += '/' + row + '/' + column; }, 1);
+                    break search;
+                }
+                column++;
+            }
+            completed++;
+        }
+        document.title = completed;
+    </script>"#)?
+    assert doc.title == "1"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "1/1/2"
+}
+
+test "plain break exits only the nearest while or for loop" {
+    let doc = parse_local(r#"<script>
+        let total = 0;
+        let completed = 0;
+        for (let i = 0; i < 4; i++) {
+            let j = 0;
+            while (j < 4) {
+                if (j === 2) { break; }
+                total += i;
+                j++;
+            }
+            if (i === 2) { break; }
+            completed++;
+        }
+        document.title = total + '/' + completed;
+    </script>"#)?
+    assert doc.title == "6/2"
+}
+
+test "break ends at line terminators before or after a label" {
+    for gap in ["\n", "\r", "\u{2028}", "\u{2029}", "/*\r\n*/", "// line\u{2028}", "/*\u{2029}*/"] {
+        let doc = parse_local("<script>
+            outer: {
+                while (true) { break$gap outer; }
+                document.title = 'ok';
+                break outer$gap document.title = 'bad';
+            }
+        </script>")?
+        assert doc.title == "ok"
+    }
+    assert (try check_script_syntax("outer: { break\nouter; }")) is .Err(.ScriptSyntax)
+    assert (try check_script_syntax("outer: { break outer x++; }")) is .Err(.ScriptSyntax)
+}
+
+test "line terminators after return skip the value and after throw cause syntax errors" {
+    for gap in ["\n", "\r", "\u{2028}", "\u{2029}", "/*\r\n*/", "// line\u{2028}", "/*\u{2029}*/"] {
+        let doc = parse_local("<script>
+            let called = 0;
+            function stop() { return$gap called++; }
+            document.title = stop() + '/' + called;
+        </script>")?
+        assert doc.title == "undefined/0"
+        let source = "try { throw$gap 42; } catch (e) {}"
+        assert (try check_script_syntax(source)) is .Err(.ScriptSyntax)
+        assert (try parse_local("<script>$source</script>")) is .Err(.ScriptSyntax)
+    }
+    let doc = parse_local(r#"<script>
+        function read() { return /* inline */ 42; }
+        try { throw /* inline */ read(); } catch (e) { document.title = e; }
+    </script>"#)?
+    assert doc.title == "42"
+}
+
+test "break recognizes escaped labels and preserves escaped identifier suffixes" {
+    let doc = parse_local(r#"<script>
+        let breaka = 0;
+        break\u0061++;
+        \u006futer: { break /* label */ ou\u0074er; breaka = 9; }
+        document.title = breaka;
+    </script>"#)?
+    assert doc.title == "1"
+    assert (try check_script_syntax(r#"a: { \u0061: {} }"#)) is .Err(.ScriptSyntax)
+}
+
+test "break targets must be active in the same function and labels must be unique" {
+    let doc = parse("<title>Safe</title>")?
+    for invalid in [
+        "{ break; }", "outer: { break missing; }", "outer: { outer: {} }",
+        "outer: { function stop() { break outer; } }",
+        "while (false) { const stop = function () { break; }; }",
+        "outer: { setTimeout(() => { break outer; }, 1); }",
+    ] {
+        assert (try check_script_syntax(invalid)) is .Err(.ScriptSyntax)
+        assert (try run_script(mut doc, invalid)) is .Err(.ScriptSyntax)
+    }
+}
+
+test "switch matches strictly and stops evaluating case expressions on fallthrough" {
+    let doc = parse_local(r#"<script>
+        let key = 1;
+        let trace = '';
+        function probe(value) { trace += value; return value; }
+        switch (key++) {
+            case '1': trace += 'wrong'; break;
+            case probe(0): trace += 'wrong'; break;
+            case probe(1): trace += 'a';
+            case probe(2): trace += 'b'; break;
+            default: trace += 'wrong';
+        }
+        document.title = trace + '/' + key;
+    </script>"#)?
+    assert doc.title == "01ab/2"
+}
+
+test "switch checks cases after a middle default before falling back to it" {
+    let doc = parse_local(r#"<script>
+        function run(key) {
+            let checks = 0;
+            let path = '';
+            switch (key) {
+                case checks++: path += 'a';
+                default: path += 'd' + checks;
+                case checks++: path += 'b';
+                case checks++: path += 'c';
+            }
+            return path + checks;
+        }
+        document.title = run(0) + '/' + run(1) + '/' + run(2) + '/' + run(3);
+    </script>"#)?
+    assert doc.title == "ad1bc1/bc2/c3/d3bc3"
+}
+
+test "switch and nested loops respect plain and labelled break targets" {
+    let doc = parse_local(r#"<script>
+        let path = '';
+        outer: for (let i = 0; i < 4; i++) {
+            choice: switch (i) {
+                case 0:
+                    while (true) { path += 'w'; break; }
+                    path += 'a';
+                    break;
+                case 1:
+                    switch (i) { case 1: path += 'b'; break; }
+                    path += 'c';
+                    break choice;
+                case 2: path += 'd'; break outer;
+                default: path += 'wrong';
+            }
+            path += '/';
+        }
+        document.title = path;
+    </script>"#)?
+    assert doc.title == "wa/bc/d"
+}
+
+test "switch propagates returns and skips effects in inactive and unmatched branches" {
+    let doc = parse_local(r#"<script>
+        let calls = 0;
+        if (false) switch (calls++) { case calls++: calls++; break; default: calls++; }
+        switch (calls++) {}
+        switch (7) { case 0: case 1: calls++; }
+        function read(key) {
+            while (true) {
+                switch (key) {
+                    case 1: case 2: return 'hit';
+                    default: return 'miss';
+                }
+                return 'wrong';
+            }
+        }
+        document.title = read(2) + '/' + read(3) + '/' + calls;
+    </script>"#)?
+    assert doc.title == "hit/miss/1"
+}
+
+test "switch rejects duplicate defaults, misplaced clauses and unlabelled bodies" {
+    for source in [
+        "switch (1) { default: break; default: }",
+        "if (false) switch (1) { default: case 1: default: }",
+        "case 1: {}", "default: {}", "switch (1) { let n = 1; case 1: break; }",
+        "switch () {}", "switch (1) { case : break; }",
+        "switch (1) { case 1 break; }", "switch (1) { default break; }",
+    ] {
+        assert (try check_script_syntax(source)) is .Err(.ScriptSyntax)
+        assert (try parse_local("<script>$source</script>")) is .Err(.ScriptSyntax)
+    }
+}
+
 test "window and globalThis share nested objects with bare names across scripts and timers" {
     let doc = parse_local(r#"<script>
         window.example = window.example || {};

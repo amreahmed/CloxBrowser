@@ -3,16 +3,19 @@ namespace clox_engine
 // Dedicated workers get private globals and object arenas. Boot, requests
 // and replies are separate turns on the renderer's bounded task queue.
 struct MessageHandler {
+    scope: i64,
     param: str,
     body: str,
 }
 
 struct Worker {
     active: bool = true,
+    random: std.rand.Rng = std.rand.seeded(0),
     bindings: Map<str, Binding> = Map.new(),
     objects: Vec<ScriptObject> = [],
     scopes: Vec<TimerScope> = [],
     next_scope: i64 = 1,
+    functions: u64 = 0,
     jobs: Vec<Microtask> = [],
     handler: Option<MessageHandler> = .None,
     page_handler: Option<MessageHandler> = .None,
@@ -111,7 +114,9 @@ fn Script.new_worker(mut s: Script, url: str) -> ScriptValue fails { RenderError
     let bytes = std.enc.percent_decode_bytes(url[comma + 1..]) ?? fail .UnsupportedScript
     if encoded { bytes = std.enc.base64_decode_vec(bytes, .Standard) ?? fail .UnsupportedScript }
     let source = bytes.into_str() ?? fail .UnsupportedScript
-    s.workers.push(Worker {})
+    // Derive distinct streams without advancing the page's Math.random().
+    let seed = std.rand.splitmix_word(s.random_seed, id)
+    s.workers.push(Worker { random: std.rand.seeded(seed) })
     s.queue_message(id, .Start, .Text(move source))?
     s.allocate_object(ScriptObject { props: Map.new(), worker_id: .Some(id) })?
 }
@@ -120,9 +125,9 @@ fn Script.message_handler(mut s: Script, doc: Document) -> MessageHandler fails 
     if s.mode != .Load || !s.take('=')? { fail .UnsupportedScript }
     if s.take_keyword("function")? {
         let callback = s.function_literal(doc, "", .Expression)?
-        let .Function { params, body, .. } = move callback else { fail .UnsupportedScript }
+        let .Function { params, body, scope, .. } = move callback else { fail .UnsupportedScript }
         if params.len() > 1 { fail .UnsupportedScript }
-        return MessageHandler { param: params.pop() ?? "", body: move body }
+        return MessageHandler { scope, param: params.pop() ?? "", body: move body }
     }
     let parens = s.take('(')?
     let param = ""
@@ -140,12 +145,12 @@ fn Script.message_handler(mut s: Script, doc: Document) -> MessageHandler fails 
         s.callback(doc, param)?
     } else {
         let start = s.at
-        s.mode = .CheckBody
+        s.mode = .CheckCallback
         s.statement(doc)?
         s.mode = .Load
         s.source[start..s.at].clone()
     }
-    MessageHandler { param: move param, body: move body }
+    MessageHandler { scope: s.capture_scope()?, param: move param, body: move body }
 }
 
 fn Script.worker_member(mut s: Script, doc: Document, id: u64, name: str) fails { RenderError } {
@@ -180,6 +185,7 @@ priv fn Script.run_message(mut s: Script, doc: Document, move handler: MessageHa
         let value = s.allocate_object(move event)?
         s.locals.insert(move handler.param, Binding { constant: false, variable: true, value: move value })
     }
+    s.scope = handler.scope
     s.source = move handler.body
     s.execute(doc)?
 }
@@ -196,6 +202,8 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
     let jobs = std.mem.take(mut s.workers[id].jobs)
     let worker = Script {
         source: "", worker_id: .Some(id), globals: empty, locals: Map.new(),
+        random: s.workers[id].random.clone(),
+        functions: s.workers[id].functions, worker_handler: s.workers[id].handler.take(),
         bindings: std.mem.take(mut s.workers[id].bindings), objects: std.mem.take(mut s.workers[id].objects),
         writes: Map.new(), listeners: [], now_ms: s.now_ms,
         timers: TimerEdits {
@@ -207,13 +215,16 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
         let .Text(source) = message.data else { fail .UnsupportedScript }
         worker.source = source.clone()
         worker.execute(blank)?
-        s.workers[id].handler = worker.worker_handler.take()
-    } else if s.workers[id].handler is .Some(callback) {
+    } else if worker.worker_handler is .Some(callback) {
         worker.mode = .Dispatch
-        worker.run_message(blank, callback.clone(), message)?
+        let handler = callback.clone()
+        worker.run_message(blank, move handler, message)?
     }
     worker.drain_microtasks(blank)?
-    worker.validate_bindings([])?
+    worker.validate_bindings(blank, [])?
+    s.workers[id].handler = worker.worker_handler.take()
+    s.workers[id].functions = worker.functions
+    s.workers[id].random = move worker.random
     s.workers[id].jobs = move worker.timers.jobs
     s.workers[id].next_scope = worker.timers.next_scope
     s.workers[id].scopes = move worker.timers.scopes

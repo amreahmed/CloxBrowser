@@ -91,6 +91,56 @@ test "pages without forms run two 64 KiB scripts and roll back both one byte ove
     assert inline.title == "Loaded twice"
 }
 
+test "checking a function body defers large literals while execution charges each read" {
+    let text = "🌐".repeat(16000)
+    for literal in ["'$text'", "`\\x41$text\\n`"] {
+        let source = "<title>Before</title><form></form><script>function size() { return $literal.length; }"
+        let doc = active_document("$source document.title = size() + size() + size();</script>")?
+        assert doc.title == if literal.len() == text.len() + 2 { "96000" } else { "96006" }
+        let over = active_document("$source document.title = size() + size() + size() + size();</script>")?
+        assert over.title == "Before"
+    }
+    let bad = active_document("<title>Before</title><script>function bad() { return '$text\\xzz'; } document.title = 'wrong';</script>")?
+    assert bad.title == "Before"
+}
+
+test "web loads bound function checks separately from executed steps" {
+    let body = "{}".repeat(4096)
+    let start = "<title>Static</title><script>function later() { $body }</script><script>"
+    let finish = "document.title = 'Loaded';</script>"
+    assert active_document("$start$finish")?.title == "Loaded"
+    assert active_document("${start}function extra() { {} } $finish")?.title == "Static"
+    assert active_document("${start}later(); $finish")?.title == "Static"
+    let steps = "{}".repeat(255)
+    assert active_document("<title>Static</title><script>$steps$finish")?.title == "Loaded"
+    assert active_document("<title>Static</title><script>$steps {} $finish")?.title == "Static"
+}
+
+test "web loads share a bounded dynamic source budget across direct and indirect eval" {
+    for form in ["", "<form></form>"] {
+        let spaces = if form.is_empty() { "        " } else { "    " }
+        let suffix = if form.is_empty() { "      42" } else { "  42" }
+        let start = "<title>Static</title>$form<script>const pad = Array(16384).join('$spaces');"
+        let first = "$start document.title = (0, eval)(pad + '$suffix');</script>"
+        assert active_document(first)?.title == "42"
+        assert active_document("$first<script>eval('1');</script>")?.title == "Static"
+        assert active_document("$start document.title = eval(pad + ' $suffix');</script>")?.title == "Static"
+        let policy = clox_core.WebPolicy { eval_strings: false }
+        assert finish_web(prepare_web(first, policy)?, [], WebStorage {})?.title == "Static"
+    }
+}
+
+test "web loads can evaluate assembled code while retaining a bounded operand budget" {
+    let padding = " ".repeat(64000)
+    let start = "<title>Static</title><script>(function () {
+        function run(code) { return (0, eval)(code); }
+        document.title = run(['$padding', '41 + 1'].join(''));"
+    let end = "})();</script>"
+    assert active_document("$start$end")?.title == "42"
+    let reads = "const more = Array(16384).join('      '); more; more;"
+    assert active_document("$start$reads$end")?.title == "Static"
+}
+
 test "one oversized script rolls back earlier scripts even below the 128 KiB total without forms" {
     let start = "<title>Before</title><script>document.title = 'First';</script>"
     let oversized = " ".repeat(MAX_WEB_SCRIPT_BYTES + 1)
@@ -130,6 +180,30 @@ test "CSP accepts matching case-sensitive nonces on inline classic scripts" {
     assert (try submission(doc, 2, 3)) is .Ok(_)
 }
 
+test "nonce-authorized web scripts share a closure captured before a labelled break" {
+    let policy = clox_core.WebPolicy { scripts: false, inline_scripts: false, script_nonce: "TWF0Y2g=" }
+    let page = prepare_web(r#"<title>Pending</title>
+        <script nonce="TWF0Y2g=">
+            function swatch(pixel) {
+                let format;
+                choose: {
+                    {
+                        let red, green, blue;
+                        red = pixel >>> 16 & 255, green = pixel >>> 8 & 255, blue = pixel & 255;
+                        format = function () { return [red, green, blue].join(', '); };
+                        if (pixel >>> 24) break choose;
+                    }
+                    format = function () { return 'transparent'; };
+                }
+                return format;
+            }
+            const describe = swatch(0xff123456);
+        </script>
+        <script nonce="TWF0Y2g=">document.title = describe();</script>"#, policy)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert doc.title == "18, 52, 86"
+}
+
 test "CSP nonce overrides generic script permissions and rejects ambiguous attributes" {
     let policy = clox_core.WebPolicy { script_nonce: "Ab9", inline_styles: false }
     assert !Resource { href: "/other.js", script: true }.permitted(policy)
@@ -152,6 +226,7 @@ test "CSP blocks dynamic evaluation, worker creation and script-written inline s
     let policy = clox_core.WebPolicy { eval_strings: false, data_workers: false, inline_styles: false }
     for script in [
         "let value = eval('42');", "let worker = new Worker('data:text/javascript,');",
+        "(0, eval)('42');", "window.eval('42');", "let run = eval; run('42');",
         "document.getElementById('p').setAttribute('style', 'color:red');",
     ] {
         let source = "<title>Before</title><p id='p'>OK</p><script>$script document.title = 'Ran';</script>"

@@ -136,6 +136,50 @@ test "sibling closures see rolled back local writes and separate invocations kee
     assert doc.title == "Trip 1Trip 2" && next_deadline(doc) is .None
 }
 
+test "indirect eval in timers preserves existing global vars and properties" {
+    let doc = parse_local(r#"<script>
+        var n = 7;
+        window.count = 8;
+        setTimeout(() => { (0, eval)('var n, count;'); document.title = n + '/' + count; }, 1);
+        setTimeout(() => { (0, eval)('var n = 9; var count;'); document.title += '/' + n + '/' + count; }, 2);
+    </script>"#)?
+    for time in [1u64, 2u64] { let _ = run_task(mut doc, .Timer, time)? }
+    assert doc.title == "7/8/9/8"
+}
+
+test "indirect eval in timers rejects conflicts with global lexical and function declarations" {
+    for declaration in ["let saved = 4;", "function saved() {}"] {
+        let doc = parse_local("<script>$declaration setTimeout(() => { (0, eval)('var saved = 1;'); }, 1);</script>")?
+        assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    }
+}
+
+test "indirect eval shares the global slot limit across timers" {
+    let declarations = ""
+    for i in 0..62 { declarations.push("var item$i = 0;") }
+    let doc = parse_local("<script>$declarations
+        var n = 1;
+        setTimeout(() => { n += 1; (0, eval)('var n; var last = 4;'); document.title = n + '/' + last; }, 1);
+        setTimeout(() => { (0, eval)('var overflow = 5;'); }, 2);
+        setTimeout(() => { window.eval = 5; }, 3);
+    </script>")?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "2/4"
+    for time in [2u64, 3u64] { assert (try run_task(mut doc, .Timer, time)) is .Err(.Limit) }
+}
+
+test "timers in a global function leave unrelated loop bindings uncopied" {
+    let padding = "x".repeat(14000)
+    let doc = parse_local("<script>
+      function schedule(n) { setTimeout(() => { document.title = n; }, 1); }
+      for (let i = 0, pad = '$padding'; i < 20; i++) { schedule(i); }
+    </script>")?
+    for i in 0..20 {
+        let _ = run_task(mut doc, .Timer, 1)?
+        assert doc.title == "$i"
+    }
+}
+
 test "repeated captures are bounded and cancellation releases their storage" {
     let value = "x".repeat(140000)
     let doc = parse_local("<p>$value</p><button>Run</button><button id=clear>Clear</button>
