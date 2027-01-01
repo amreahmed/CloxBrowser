@@ -56,11 +56,13 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
         error => return .Failed(fetch_message(error)),
     }
     if renderer == 0 {
+        if reply.image { return .Failed("Opening an image requires the page sandbox.") }
         if std.path.host_flavor() is .Windows { return reader_page(move reply.url, reply.source) }
         return .Failed(RENDERER_ERROR)
     }
     let secure = reply.url.starts_with("https://")
-    let mode = if reply.passive { "reader" } else { std.json.encode(RenderMode { secure, policy: reply.policy.clone() }) }
+    let mode = if reply.image { "image" } else if reply.passive { "reader" }
+        else { std.json.encode(RenderMode { secure, policy: reply.policy.clone() }) }
     if !send_frame(renderer, mode) || !send_frame(renderer, reply.source) { return .Failed(RENDERER_ERROR) }
     let raw = read_frame(renderer) ?? return .Failed(RENDERER_ERROR)
     if raw.len() > 524288 { return .Failed(RENDERER_ERROR) }
@@ -82,7 +84,13 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
     if update.failed || (reply.passive && !update.reader) || (!secure && view_data.has_password()) {
         return .Failed(RENDERER_ERROR)
     }
-    if update.reader && !has_text(view_data.nodes) { return .Failed(EMPTY_READER) }
+    if reply.image {
+        if view_data.media.is_empty() {
+            return .Failed("Could not decode this image within the ${clox_engine.MAX_MEDIA_BYTES / 1_048_576} MiB pixel limit.")
+        }
+        if view_data.media.len() != 1 || view_data.media[0].node != 2 || view_data.nodes.len() != 3
+                || view_data.nodes[2].tag != "img" { return .Failed(RENDERER_ERROR) }
+    } else if update.reader && !has_text(view_data.nodes) { return .Failed(EMPTY_READER) }
     .Rendered { url: move reply.url, renderer, before, update }
 }
 

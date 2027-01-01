@@ -3,6 +3,7 @@ namespace clox_net
 pub struct Response {
     pub url: str,
     pub source: str,
+    pub image: bool = false,
     pub passive: bool = false,
     pub policy: clox_core.WebPolicy = clox_core.WebPolicy {},
 }
@@ -147,22 +148,35 @@ priv fn decode_windows_1252(body: [u8], limit: u64) -> str fails { FetchError } 
     source
 }
 
-fn decode(move reply: http.ClientResponse, kind: Kind = .Document) -> str fails { FetchError } {
+struct Payload {
+    source: str,
+    image: bool = false,
+}
+
+fn decode_payload(move reply: http.ClientResponse, kind: Kind) -> Payload fails { FetchError } {
     if !reply.is_ok() { fail .Status(reply.status) }
     let header = single_header(reply.headers, "Content-Type") ?? fail .UnsupportedType
     let end = header.find(";") ?? header.len()
     let media = std.text.ascii_lower_str(header[..end].trim())
+    let raster = match media {
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" => true,
+        _ => false,
+    }
     let valid = match kind {
-        .Document => media == "text/html" || media == "application/xhtml+xml",
+        .Document => raster || media == "text/html" || media == "application/xhtml+xml",
         .Style => media == "text/css",
         .Script => media == "text/javascript" || media == "application/javascript",
         .Media => match media {
-            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" |
             "audio/wav" | "audio/x-wav" | "audio/wave" | "video/x-msvideo" => true,
-            _ => false,
+            _ => raster,
         },
     }
     if !valid { fail .UnsupportedType }
+    if kind == .Document && raster && reply.headers.contains("Content-Disposition") {
+        let value = single_header(reply.headers, "Content-Disposition") ?? fail .UnsupportedType
+        let stop = value.find(";") ?? value.len()
+        if !std.text.eq_ignore_ascii_case(value[..stop].trim_view(), "inline") { fail .UnsupportedType }
+    }
     let limit = kind.limit()
     if reply.body.len() > limit { fail .TooLarge }
     if reply.headers.contains("Content-Encoding") {
@@ -174,15 +188,26 @@ fn decode(move reply: http.ClientResponse, kind: Kind = .Document) -> str fails 
             }
         }
     }
-    if kind == .Media { return "data:${media};base64,${std.enc.base64_str(reply.body, .Standard)}" }
+    if raster || kind == .Media {
+        return Payload { source: "data:${media};base64,${std.enc.base64_str(reply.body, .Standard)}", image: raster }
+    }
+    Payload { source: decode_text(header, move reply.body, limit)? }
+}
+
+fn decode(move reply: http.ClientResponse, kind: Kind = .Document) -> str fails { FetchError } {
+    let payload = decode_payload(move reply, kind)?
+    move payload.source
+}
+
+priv fn decode_text(header: str, move body: Vec<u8>, limit: u64) -> str fails { FetchError } {
     // A UTF-8 byte order mark takes precedence over the HTTP charset.
-    if std.bytes.starts_with(reply.body, [0xef, 0xbb, 0xbf]) {
-        return std.bytes.to_str(reply.body[3..]) ?? fail .InvalidUtf8
+    if std.bytes.starts_with(body, [0xef, 0xbb, 0xbf]) {
+        return std.bytes.to_str(body[3..]) ?? fail .InvalidUtf8
     }
-    if response_charset(header)? == .Windows1252 && !std.bytes.is_ascii(reply.body) {
-        return decode_windows_1252(reply.body, limit)?
+    if response_charset(header)? == .Windows1252 && !std.bytes.is_ascii(body) {
+        return decode_windows_1252(body, limit)?
     }
-    std.bytes.Bytes.from_vec(move reply.body).into_str() ?? fail .InvalidUtf8
+    std.bytes.Bytes.from_vec(move body).into_str() ?? fail .InvalidUtf8
 }
 
 priv fn transport_error(error: http.ClientError) -> FetchError {
@@ -210,7 +235,7 @@ fn request(url: std.url.Url, kind: Kind, post: Option<str>, cookies: Option<str>
         http.ClientRequest.get(url.text)
     }
     let accept = match kind {
-        .Document => "text/html, application/xhtml+xml",
+        .Document => "text/html, application/xhtml+xml, image/png, image/jpeg, image/webp, image/gif, image/bmp",
         .Style => "text/css",
         .Script => "text/javascript, application/javascript",
         .Media => "image/png, image/jpeg, image/webp, image/gif, image/bmp, audio/wav, video/x-msvideo",
@@ -250,9 +275,10 @@ pub fn navigate(mut session: Session, url: str, post: Option<str>, initiator: st
         session.receive(load.current, reply.headers, std.time.wall_ns() / 1_000_000_000)?
         if !http.is_redirect(reply.status) {
             let policy = document_policy(reply.headers, load.current)
+            let payload = decode_payload(move reply, .Document)?
             return Response {
-                url: move load.current.text, source: decode(move reply)?,
-                passive: policy is .None, policy: policy ?? clox_core.WebPolicy {},
+                url: move load.current.text, source: move payload.source, image: payload.image,
+                passive: payload.image || policy is .None, policy: policy ?? clox_core.WebPolicy {},
             }
         }
         load.follow(reply)?

@@ -76,7 +76,7 @@ enum ScriptValue {
     Element(u64), Elements(Vec<u64>), Event(u64),
     Function { id: u64, scope: i64, params: Vec<str>, body: str },
     Resolver { target: u64, reject: bool },
-    Object(u64), Window, Eval,
+    Object(u64), Window, Eval, RegExp, RegExpPrototype, RegExpFn(PatternMethod),
 }
 
 struct ScriptObject {
@@ -84,6 +84,7 @@ struct ScriptObject {
     worker_id: Option<u64> = .None,
     exception: str = "",
     boxed: Option<ScriptValue> = .None,
+    regexp: Option<ScriptPattern> = .None,
     promise: Option<PromiseState> = .None,
     free: bool = false,
     length: Option<u64> = .None,
@@ -121,6 +122,7 @@ struct Script {
     globals: view Map<str, Binding>,
     window: Binding = Binding { constant: true, value: .Window },
     evaluator: Binding = Binding { constant: false, value: .Eval },
+    regexp_constructor: Binding = Binding { constant: false, value: .RegExp },
     scope: i64 = 0,
     bindings: Map<str, Binding>,
     locals: Map<str, Binding>,
@@ -130,6 +132,7 @@ struct Script {
     worker_id: Option<u64> = .None,
     worker_handler: Option<MessageHandler> = .None,
     skip_effects: bool = false,
+    hoist_scan: bool = false,
     nesting: u64 = 0,
     calls: u64 = 0,
     functions: u64 = 0,
@@ -341,6 +344,7 @@ fn Script.binding(s: Script, name: str, property: bool = false) -> view Binding 
     if s.bindings.get_view(key) is .Some(pending) { return pending }
     if s.globals.get_view(key) is .Some(global) { return global }
     if name == "eval" { return s.evaluator }
+    if name == "RegExp" { return s.regexp_constructor }
     if s.worker_id is .None && (name == "window" || name == "globalThis") { return s.window }
     fail .UnsupportedScript
 }
@@ -405,7 +409,10 @@ fn Script.callback_body(mut s: Script, doc: Document, param: str, concise: bool 
     if !param.is_empty() {
         bindings.insert(param.clone(), Binding { constant: false, variable: true, value: .Undefined })
     }
-    s.checked_body(doc, move bindings, .CheckCallback, concise)?
+    // A callback nested in a function can call a declaration that follows
+    // it in the same body. Validate the binding when registering the job.
+    let mode = if s.mode == .CheckFunction { ScriptMode.CheckFunction } else { ScriptMode.CheckCallback }
+    s.checked_body(doc, move bindings, mode, concise)?
 }
 
 fn Script.checked_body(mut s: Script, doc: Document, move bindings: Map<str, Binding>,
@@ -740,7 +747,7 @@ priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0
     if web_limit != 0 {
         s.bytes_left = 4 * web_limit
         s.web_eval_left = .Some(web_limit)
-        s.web_checks_left = .Some(4096)
+        s.web_checks_left = .Some(web_limit / 16)
     }
     for source in sources {
         s.source = source.to_owned()

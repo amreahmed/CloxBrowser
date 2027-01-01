@@ -1,0 +1,44 @@
+namespace clox_engine
+
+test "reader metadata summarizes a media page using its own text directions and publication date" {
+    let doc = read_web(r#"<html dir=rtl><head><title>Canal tour</title>
+        <meta property="og:title" content="Alternative">
+        <meta property="og:description" content="Alternative">
+        <meta itemprop="duration" content="PT0M19S">
+        <meta itemprop="datePublished" content="2005-04-23T20:31:52-07:00">
+        <meta itemprop="genre" content="Film &amp; Animation">
+        <meta name="description" content="جولة في القناة"></head><body><div></div></body>"#)?
+    assert doc.nodes.len() == 10 && doc.title == "Canal tour"
+    assert doc.nodes[7].text == "0:19 · Published 2005-04-23 · Film & Animation"
+    assert doc.nodes[9].text == "جولة في القناة"
+    let styles = web_styles(doc)?
+    assert styles[1].rtl && !styles[3].rtl && !styles[5].rtl && !styles[7].rtl && styles[9].rtl
+}
+
+test "reader metadata accepts passive Open Graph text only for an empty page" {
+    let head = r#"<head><meta property=og:title hidden content=Hidden>
+        <meta property=og:description aria-hidden=true content=Hidden>
+        <template><meta itemprop=genre content=Hidden></template>
+        <meta PROPERTY="og:title" content="A &amp; B">
+        <meta property="og:description" content="&lt;a href='/test'&gt;&amp;lt;">
+        <meta property=og:image content="https://example.com/image.jpg">
+        <meta property=og:description content=Later></head>"#
+    let doc = read_web("$head<body><meta itemprop=genre content=Body>")?
+    assert doc.title == "A & B" && doc.nodes.len() == 8
+    assert doc.nodes[7].text == "<a href='/test'>&lt;" && doc.media.is_empty()
+    for node in doc.nodes { assert node.href.is_empty() }
+    let article = read_web("$head<body><p>Body text</p></body>")?
+    assert article.title.is_empty() && article.nodes.len() == 4 && article.nodes[3].text == "Body text"
+}
+
+test "reader metadata omits malformed dates and durations and respects component order" {
+    let doc = read_web(r#"<head><meta name=description content=Text>
+        <meta itemprop=datePublished content=2025-02-29>
+        <meta itemprop=duration content=PT99999999999999999999M></head>"#)?
+    assert doc.nodes.len() == 6 && doc.nodes[5].text == "Text"
+    assert media_duration("PT1H2M3S") == "1:02:03"
+    assert media_duration("PT90S") == "1:30"
+    for invalid in ["PT", "PTM", "PT1M1H", "PT1M2M", "PT1Sx", "PT1.5S"] {
+        assert media_duration(invalid).is_empty()
+    }
+}

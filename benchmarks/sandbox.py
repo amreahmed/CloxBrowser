@@ -127,6 +127,23 @@ def check(binary):
         assert update["storage"] == EMPTY
         assert worker.wait(timeout=3) == 0
 
+    for source in (strip, "<script>document.title='Active';</script>"):
+        with renderer(binary) as (channel, worker):
+            frame(channel, "image")
+            frame(channel, source)
+            assert reply(channel) == []
+            frame(channel, {"storage": EMPTY, "bodies": []})
+            update = reply(channel)
+            view = update["view_data"]
+            assert update["reader"] and update["storage"] == EMPTY and not update["events"]
+            assert [node["tag"] for node in view["nodes"]] == ["#document", "body", "img"]
+            if source == strip:
+                picture, = view["media"]
+                assert (picture["node"], picture["width"], picture["height"]) == (2, 2, 1)
+            else:
+                assert not view["media"] and not view["title"]
+            assert worker.wait(timeout=3) == 0
+
     write = "localStorage.setItem('opened', 'yes');"
     failed = write + " throw 'failed';"
     for body in ("", "<main><div id='app'> </div></main>"):

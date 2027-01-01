@@ -498,8 +498,20 @@ priv fn Flow.control(mut flow: Flow, box: ControlBox) -> bool {
     box.y < flow.scroll + flow.height && bottom > flow.scroll
 }
 
+// Images and form controls occupy their own lines. The parent centers
+// the box independently of the text alignment inside an editable field.
+priv fn Style.inline_offset(parent: Style, available: u64, outer: u64) -> u64 {
+    if parent.container is .Some(_) { return 0 }
+    let spare = std.u64.saturating_sub(available, outer)
+    match parent.text_align {
+        .Center => spare / 2,
+        .Right => spare,
+        _ => 0,
+    }
+}
+
 priv fn Flow.input(mut flow: Flow, doc: Document, node: u64, style: Style, fonts: Fonts,
-                  x: u64, y: u64, available: u64, fit_width: bool) -> u64 {
+                  left: u64, y: u64, available: u64, fit_width: bool, parent: Style) -> u64 {
     let line_height = text_height(fonts, style)
     let kind = doc.control_kind(node)
     let width = if style.width == 0 { 240u64 } else { style.width }
@@ -507,7 +519,9 @@ priv fn Flow.input(mut flow: Flow, doc: Document, node: u64, style: Style, fonts
     if kind == .Checkbox || kind == .Radio { width = line_height }
     let rows = if kind == .Textarea && style.height == 0 { 3u64 } else { 1u64 }
     let height = std.num.max(style.height, rows * line_height) + 2 * style.padding
-    let box = ControlBox { node, x, y, width: std.num.min(available, width + 2 * style.padding), height }
+    let outer = std.num.min(available, width + 2 * style.padding)
+    let x = left + parent.inline_offset(available, outer)
+    let box = ControlBox { node, x, y, width: outer, height }
     if flow.control(box) {
         let w = box.width
         let border = 0x8994a6ffu32
@@ -557,10 +571,11 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
     let style = styles[index]
     let x = left + style.margin
     let y = top + style.margin_top
+    let parent = styles[doc.nodes[index].parent]
     flow.fragment(doc, index, y)
     if doc.nodes[index].is_value() {
         let room = flow.control_width(x, available, style.margin)
-        return flow.input(doc, index, style, fonts, x, y, room, assigned.fit_width)
+        return flow.input(doc, index, style, fonts, x, y, room, assigned.fit_width, parent)
     }
     if doc.nodes[index].media_element() && doc.media_for(index) is .Some(slot) {
         let item = doc.media[slot]
@@ -572,7 +587,8 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
                 else { std.num.min(room, if style.width == 0 { natural } else { style.width }) }
             let scaled = std.num.min(16384u64, std.num.max(1u64, width * item.height / item.width))
             let height = if style.height == 0 { scaled } else { style.height }
-            let left_edge = x + style.padding
+            let outer = width + 2 * (style.padding + style.margin)
+            let left_edge = x + style.padding + parent.inline_offset(available, outer)
             let top_edge = y + style.padding
             let controls = doc.nodes[index].tag == "video" && doc.nodes[index].media_controls
             while flow.next < doc.nodes.len() && doc.nodes[flow.next].parent >= index { flow.next += 1 }
@@ -599,7 +615,9 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
             button_width(doc.nodes[flow.next].text, fonts, style)
         } else { 0u64 }
         if style.width == 0 && !assigned.fit_width { outer = std.num.max(12u64, label) + 2 * style.padding }
-        outer = std.num.min(outer, flow.control_width(x, available, style.margin))
+        let room = flow.control_width(x, available, style.margin)
+        outer = std.num.min(outer, room)
+        x += parent.inline_offset(room, outer)
         width = outer - std.num.min(outer, 2 * style.padding)
         center = (width - std.num.min(width, label)) / 2
     }
@@ -616,8 +634,12 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
         })
     }
     let line_height = text_height(fonts, style)
+    // A button's specified height includes its vertical padding. Center
+    // the label and still allow a wrapped label to grow beyond that height.
+    let fixed_button = button && style.height > 0
+    let pad_y = if fixed_button { std.u64.saturating_sub(style.height, line_height) / 2 } else { style.padding }
     let line = Line {
-        left: left + inset + center, top: y + style.padding,
+        left: x + style.padding + center, top: y + pad_y,
         width: width - center * 2, height: line_height, rtl: style.rtl, align: style.text_align,
     }
     if style.container is .Some(_) && !button {
@@ -672,17 +694,18 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
         }
     }
     line.finish(mut flow.items)
-    let natural = line.top - y - style.padding
-    let edges = style.margin_top + style.margin_bottom + 2 * style.padding
+    let natural = line.top - y - pad_y
+    let edges = style.margin_top + style.margin_bottom + 2 * pad_y
     let minimum = std.u64.saturating_sub(assigned.minimum, edges)
-    let height = if style.height > 0 { style.height } else { std.num.max(minimum, natural) }
+    let height = if fixed_button { style.height - 2 * pad_y }
+        else if style.height > 0 { style.height } else { std.num.max(minimum, natural) }
     if button {
         height = std.num.max(line_height, std.num.max(height, natural))
-        let box = ControlBox { node: index, x, y, width: outer, height: height + 2 * style.padding }
+        let box = ControlBox { node: index, x, y, width: outer, height: height + 2 * pad_y }
         if flow.control(box) { flow.controls.push(box) }
     }
     if background {
-        let outer_height = height + 2 * style.padding
+        let outer_height = height + 2 * pad_y
         if y + outer_height <= flow.scroll && flow.items.len() == slot + 1 {
             flow.items.truncate(slot)
         } else {

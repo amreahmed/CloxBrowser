@@ -1,0 +1,181 @@
+namespace clox_engine
+
+// Keep the source in the staged object arena. A failed callback rolls back
+// lastIndex with the other properties and no matcher crosses task boundaries.
+struct ScriptPattern {
+    pattern: str,
+    flags: str,
+}
+
+@derive(Copy, Eq)
+enum PatternMethod { Test, Exec, ToString }
+
+fn PatternMethod.name(method: PatternMethod) -> str {
+    match method {
+        .Test => "test",
+        .Exec => "exec",
+        .ToString => "toString",
+    }
+}
+
+priv fn ScriptPattern.source(re: ScriptPattern) -> str {
+    if re.pattern.is_empty() { return "(?:)" }
+    let source = ""
+    let escaped = false
+    let in_class = false
+    for c in re.pattern.chars() {
+        if script_line_terminator(c) {
+            if !escaped { source.push("\\") }
+            source.push(match c {
+                '\n' => "n",
+                '\r' => "r",
+                0x2028 => "u2028",
+                _ => "u2029",
+            })
+        } else {
+            if !escaped {
+                if c == '[' { in_class = true }
+                if c == ']' { in_class = false }
+                if c == '/' && !in_class { source.push("\\") }
+            }
+            source.push_scalar(c)
+        }
+        escaped = !escaped && c == '\\'
+    }
+    source
+}
+
+fn ScriptPattern.display(re: ScriptPattern) -> str {
+    "/${re.source()}/${re.flags}"
+}
+
+priv fn regexp_flag(key: str) -> str {
+    match key {
+        "hasIndices" => "d",
+        "global" => "g",
+        "ignoreCase" => "i",
+        "multiline" => "m",
+        "dotAll" => "s",
+        "unicode" => "u",
+        "sticky" => "y",
+        _ => "",
+    }
+}
+
+fn regexp_readonly(key: str) -> bool {
+    key == "source" || key == "flags" || !regexp_flag(key).is_empty()
+}
+
+fn ScriptPattern.property(re: ScriptPattern, key: str) -> Option<ScriptValue> {
+    match key {
+        "test" => .Some(.RegExpFn(.Test)),
+        "exec" => .Some(.RegExpFn(.Exec)),
+        "toString" => .Some(.RegExpFn(.ToString)),
+        "constructor" => .Some(.RegExp),
+        "source" => .Some(.Text(re.source())),
+        "flags" => .Some(.Text(re.flags.clone())),
+        _ => {
+            let flag = regexp_flag(key)
+            if flag.is_empty() { return .None }
+            .Some(.Boolean(re.flags.contains(flag)))
+        },
+    }
+}
+
+fn Script.make_regexp(mut s: Script, pattern: str, flags: str) -> ScriptValue fails { RenderError } {
+    if s.hoist_scan { return .Undefined }
+    // Literal syntax is checked even in a skipped branch or uncalled function.
+    check_pattern(pattern, flags)?
+    if s.skipping() { return .Undefined }
+    let ordered = ""
+    for flag in ["d", "g", "i", "m", "s", "u", "y"] {
+        if flags.contains(flag) { ordered.push(flag) }
+    }
+    let re = ScriptPattern { pattern: pattern.clone(), flags: move ordered }
+    let object = ScriptObject { props: Map.new(), regexp: .Some(move re) }
+    object.props.insert("lastIndex", .Number(0))
+    s.allocate_object(move object)?
+}
+
+fn Script.construct_regexp(mut s: Script, move args: Vec<ScriptValue>, with_new: bool)
+        -> ScriptValue fails { RenderError } {
+    let first = args.try_remove(0) ?? ScriptValue.Undefined
+    let second = args.try_remove(0) ?? ScriptValue.Undefined
+    let inherit = second is .Undefined
+    let flags = if inherit { "" } else { s.primitive(move second).as_text() }
+    let pattern = ""
+    if first is .Object(id) && s.objects[id].regexp is .Some(re) {
+        if inherit {
+            if !with_new && !s.objects[id].props.contains("constructor") { return .Object(id) }
+            flags = re.flags.clone()
+        }
+        pattern = re.pattern.clone()
+    } else if !(first is .Undefined) {
+        pattern = s.primitive(move first).as_text()
+    }
+    let result = try s.make_regexp(pattern, flags)
+    if result is .Err(.ScriptSyntax) { return s.raise("SyntaxError", "SyntaxError")? }
+    result?
+}
+
+fn Script.charge_match(mut s: Script, pattern: str, input: str) fails { RenderError } {
+    let bytes = pattern.len() + input.len() + 1
+    if input.len() > 131072 || bytes > s.bytes_left { fail .Limit }
+    s.bytes_left -= bytes
+}
+
+fn Script.regexp_start(s: Script, id: u64, input: str) -> Option<u64> fails { RenderError } {
+    let re = s.objects[id].regexp ?? fail .UnsupportedScript
+    if !re.flags.contains("g") && !re.flags.contains("y") { return .Some(0) }
+    let last = s.objects[id].props.get_view("lastIndex") ?? fail .UnsupportedScript
+    let index = s.primitive(last.to_owned()).numeric()?
+    if index.is_nan() || index < 1.0 { return .Some(0) }
+    if index > input.len().to_f64() + 1.0 { return .None }
+    let units = index.trunc().to_u64()
+    let at = utf16_offset(input, units)
+    if at is .Some(_) { return at }
+    if units > utf16_length(input) { return .None }
+    // Unicode matching starts at the leading surrogate of a pair.
+    if re.flags.contains("u") { return utf16_offset(input, units - 1) }
+    fail .UnsupportedScript
+}
+
+fn Script.regexp_end(mut s: Script, id: u64, input: str, end: u64) {
+    let index = utf16_length(input[..end])
+    s.objects[id].props.insert("lastIndex", .Number(index.to_i64()))
+}
+
+fn Script.regexp_call(mut s: Script, doc: Document, method: PatternMethod, receiver: ScriptValue,
+                      move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    if receiver is .RegExpPrototype && method == .ToString { return .Text("/(?:)/") }
+    let .Object(id) = receiver else { return s.raise("TypeError", "TypeError")? }
+    let .Some(re) = s.objects[id].regexp else { return s.raise("TypeError", "TypeError")? }
+    if method == .ToString {
+        let result = ScriptValue.Text(re.display())
+        s.charge(result)?
+        return result
+    }
+    let input = s.primitive(args.try_remove(0) ?? ScriptValue.Undefined).as_text()
+    if method == .Exec { return s.regexp_exec(id, input)? }
+    if s.objects[id].props.get_view("exec") is .Some(exec) && exec.callable() {
+        if !(exec is .Function { .. }) { fail .UnsupportedScript }
+        let callee = exec.to_owned()
+        s.charge(callee)?
+        let value = s.call_with_args(doc, move callee, [.Text(move input)], receiver.clone())?
+        if s.skipping() { return .Undefined }
+        if value is .Null { return .Boolean(false) }
+        if value is .Object(_) { return .Boolean(true) }
+        return s.raise("TypeError", "TypeError")?
+    }
+    let pattern = re.pattern.clone()
+    let flags = re.flags.clone()
+    s.charge_match(pattern, input)?
+    let start = s.regexp_start(id, input)?
+    let hit: Option<(u64, u64)> = if start is .Some(at) { match_pattern(pattern, flags, input, at)? } else { .None }
+    if flags.contains("g") || flags.contains("y") {
+        let end = if hit is .Some((_, end)) { end } else { 0u64 }
+        s.regexp_end(id, input, end)
+    }
+    .Boolean(hit is .Some(_))
+}

@@ -173,6 +173,25 @@ fn add_media(mut items: Vec<Media>, node: u64, tag: str, uri: str) {
     if decoded.valid(tag) && decoded.bytes.len() <= remaining { items.push(move decoded) }
 }
 
+// A top-level image never enters the HTML parser. An empty media list
+// lets the browser report a decoding failure without losing the current page.
+pub fn image_document(uri: str) -> Document {
+    let doc = Document {
+        nodes: [
+            Node { parent: 0, tag: "#document" },
+            Node { parent: 0, tag: "body" },
+            Node { parent: 1, tag: "img" },
+        ],
+        css: "",
+    }
+    add_media(mut doc.media, 2, "img", uri)
+    if !doc.media.is_empty() {
+        doc.title = "Image (${doc.media[0].width} × ${doc.media[0].height})"
+        doc.labels.push(Label { node: 2, name: doc.title.clone() })
+    }
+    doc
+}
+
 fn Node.media_element(node: Node) -> bool {
     node.tag == "img" || node.tag == "audio" || node.tag == "video"
 }

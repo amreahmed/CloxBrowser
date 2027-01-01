@@ -210,7 +210,7 @@ Linux has passed stages 1 through 5 for the documented workloads. Windows Server
 
 ## Phase 6. Everyday browsing
 
-**Progress on 1 January 2027.** A DuckDuckGo Lite search opened Cambridge Dictionary in the same tab. Back restored all 3,188 characters of the English results. Clox keeps one POST result per window in memory. Controlled HTTP and HTTPS tests confirmed one submission and a working click handler after Back. Two GitHub source files copied with their indentation and blank lines intact. The Blood interpreter now shares live closure variables across calls, events, timers, promises and worker messages. It handles constructors, labelled blocks, `switch`, `do…while`, bitwise operators and policy-controlled indirect `eval`. Standalone comparisons, method calls and computed property updates use the same expression parser as grouped code. [Implementation and live checks](REPORT.md#verification)
+**Progress on 1 January 2027.** The packaged Linux browser completed English and Arabic DuckDuckGo Lite searches, opened results in the same tab and restored the exact result view with Back. Reader opened the Cairo article on Arabic Wikipedia and a source file on GitHub. Direct image navigation works in the sandbox. The Blood interpreter now handles regular expressions, string searches and replacements, function declaration hoisting, computed constructors, `for…in`, property deletion and `try…finally`. [Screenshots](docs/images/clox-browsing.png) · [Implementation and live checks](REPORT.md#verification)
 
 Use a fresh profile and a matching viewport, language, fonts and network for each comparison. Record the date, platform, build, final URL, time to first useful content, screenshots and actions that succeeded. Count a flow as passing when the user can finish it on the live site. Record Reader text, metadata, JavaScript prompts and failed loads separately. Use small reproducible test pages for each fix and rerun the live flow.
 
@@ -225,15 +225,15 @@ Use a fresh profile and a matching viewport, language, fonts and network for eac
 
 ### Live browsing checks
 
-Google Search’s first two inline scripts ran together in the 1 January Linux replay. The third script now passes the previous comparison failure in generated code. The fourth parses a computed property fallback and a `do…while` loop. Both now reach regular expression literals. The packaged browser showed a fallback link for both English and Arabic queries. [Replay and limits](REPORT.md#live-site-requirements)
+All five Google Search inline scripts parsed individually in the 1 January Linux replay. The first two ran together. The third generated another function whose first unresolved name was `Object` in `typeof Object.create`. The packaged browser submitted English and Arabic queries and showed a fallback link on both result pages. [Replay and limits](REPORT.md#live-site-requirements)
 
-1. Parse JavaScript regular expression literals in expression position and distinguish them from division. Add bounded matching and `RegExp.prototype.test`. Check both Google scripts again, then repeat the five-script replay and both live searches.
-2. Add declaration hoisting, symbols and iterator support. Track execution steps, parsing work and memory on each replay.
+1. Expose `Object` as a first-class built-in, implement `Object.create` and support prototype lookup. Verify own and inherited properties, null prototypes and assigned methods. Replay the five scripts together and repeat both live searches.
+2. Complete `var` hoisting, symbols and iterators. Extend regular expression coverage for unmatched backreferences and repeated captures. Track execution steps, parsing work and memory on each replay.
 3. Build `async`/`await` on the Promise queue and load modules with origin and policy checks. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts.
 
-- **DuckDuckGo Lite** — repeat the same-tab Back check with an Arabic query when the service returns listings. The latest packaged run received a human-verification prompt for both languages.
+- **DuckDuckGo Lite** — passed the same-tab search, result and Back checks for `web browser` and `القاهرة` on Linux. Repeat on Windows.
 - **Google** — submit a query with Enter and the button, see actual results, open one and return. Repeat with Arabic and English.
-- **GitHub** — browse a public repository, open a file, search, read an issue and a pull request, and expand a diff.
+- **GitHub** — Reader passed the repository, source file and Back checks. Verify interactive search, issues, pull requests and diff expansion. Resolve duplicate responsive file links.
 - **YouTube** — search for a video, play it with sound, pause, seek, change size and return to search.
 - **Wikipedia and Reddit** — read an article or discussion, follow links, expand sections or replies and use history.
 - **Gmail** — with a test account, load the inbox, open a conversation, save a draft and sign out.

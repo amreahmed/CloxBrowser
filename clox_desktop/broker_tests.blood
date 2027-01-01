@@ -3,6 +3,7 @@ namespace clox_desktop
 test "the maximum network document fits one source frame and the web parser" {
     assert clox_net.MAX_DOCUMENT_BYTES == clox_engine.MAX_WEB_BYTES
     assert clox_net.MAX_DOCUMENT_BYTES <= FRAME_LIMIT
+    assert (clox_net.MAX_DOCUMENT_BYTES + 2) / 3 * 4 + "data:image/jpeg;base64,".len() <= FRAME_LIMIT
     assert fetch_message(.TooLarge).contains("4 MiB")
     let title = "<title>At the limit</title>"
     let source = " ".repeat(clox_net.MAX_DOCUMENT_BYTES - title.len())

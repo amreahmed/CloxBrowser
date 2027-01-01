@@ -1,0 +1,97 @@
+namespace clox_engine
+
+test "finally runs after normal statements and preserves returns from try and catch" {
+    let doc = parse_local(r#"<script>
+        let trace = '';
+        function read(n) {
+            try {
+                if (n < 0) throw 'error';
+                return n;
+            } catch (reason) {
+                trace += reason;
+                return 2;
+            } finally {
+                trace += '!';
+                n = 9;
+            }
+        }
+        try { trace += 'ok'; } finally { trace += '/'; }
+        const a = read(1);
+        const b = read(-1);
+        document.title = trace + '/' + a + b;
+    </script>"#)?
+    assert doc.title == "ok/!error!/12"
+}
+
+test "finally propagates uncaught throws and can replace an earlier return or throw" {
+    let doc = parse_local(r#"<script>
+        let trace = '';
+        function recover() { try { throw 'old'; } finally { return 'saved'; } }
+        function fail() { try { return 'old'; } finally { throw 'new'; } }
+        try {
+            try { throw 'original'; } catch (e) { throw e + '!'; }
+            finally { trace += 'first/'; }
+        } catch (e) { trace += e; }
+        try { fail(); } catch (e) { trace += '/' + e; }
+        document.title = trace + '/' + recover();
+    </script>"#)?
+    assert doc.title == "first/original!/new/saved"
+}
+
+test "finally preserves outer breaks across inner loops and can redirect control flow" {
+    let doc = parse_local(r#"<script>
+        let trace = '';
+        top: while (true) {
+            try { break top; } finally {
+                while (true) { trace += 'a'; break; }
+            }
+            trace += 'wrong';
+        }
+        outside: {
+            inside: { try { break outside; } finally { break inside; } }
+            trace += 'b';
+        }
+        function pick() {
+            done: { try { return 1; } finally { break done; } }
+            return 2;
+        }
+        document.title = trace + pick();
+    </script>"#)?
+    assert doc.title == "ab2"
+}
+
+test "finally respects skipped effects and uncaught timer writes roll back" {
+    let doc = parse_local(r#"<title>Before</title><script>
+        let n = 0;
+        function stop() {
+            return;
+            try { n++; } finally { n++; }
+        }
+        stop();
+        if (false) try { throw 'wrong'; } finally { n++; }
+        setTimeout(() => {
+            try { n++; throw 'stop'; }
+            finally { document.title = 'wrong'; n++; }
+        }, 1);
+        setTimeout(() => { document.title = n; }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    assert doc.title == "Before"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "0"
+}
+
+test "finally requires blocks and cannot suppress policy failures or work limits" {
+    for invalid in ["try {}", "try {} finally x();", "try x(); finally {}", "try {} catch x(); finally {}"] {
+        assert (try check_script_syntax(invalid)) is .Err(.ScriptSyntax)
+    }
+    let endless = "<script>function f() { try { while (true) {} } finally { return 1; } } f();</script>"
+    assert (try parse_local(endless)) is .Err(.Limit)
+    let source = r#"<title>Safe</title><script>
+        function run() { try { eval('1'); } finally { return 'wrong'; } }
+        document.title = run();
+    </script>"#
+    let policy = clox_core.WebPolicy { eval_strings: false }
+    let doc = finish_web(prepare_web(source, policy)?, [], WebStorage {})?
+    assert doc.title == "Safe"
+}

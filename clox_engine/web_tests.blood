@@ -105,15 +105,31 @@ test "checking a function body defers large literals while execution charges eac
 }
 
 test "web loads bound function checks separately from executed steps" {
-    let body = "{}".repeat(4096)
-    let start = "<title>Static</title><script>function later() { $body }</script><script>"
     let finish = "document.title = 'Loaded';</script>"
-    assert active_document("$start$finish")?.title == "Loaded"
-    assert active_document("${start}function extra() { {} } $finish")?.title == "Static"
-    assert active_document("${start}later(); $finish")?.title == "Static"
+    for (form, limit) in [("", 8192u64), ("<form></form>", 4096u64)] {
+        let body = "{}".repeat(limit)
+        let start = "<title>Static</title>$form<script>function later() { $body }</script><script>"
+        assert active_document("$start$finish")?.title == "Loaded"
+        assert active_document("${start}function extra() { {} } $finish")?.title == "Static"
+        assert active_document("${start}later(); $finish")?.title == "Static"
+    }
     let steps = "{}".repeat(255)
     assert active_document("<title>Static</title><script>$steps$finish")?.title == "Loaded"
     assert active_document("<title>Static</title><script>$steps {} $finish")?.title == "Static"
+}
+
+test "large web functions can nest expressions and declare locals within bounded frames" {
+    let blocks = "{".repeat(128)
+    blocks.push("}".repeat(128))
+    let prefix = "<title>Before</title><script>"
+    let end = "document.title = 'Loaded';</script>"
+    assert active_document("$prefix$blocks$end")?.title == "Loaded"
+    assert active_document("$prefix{$blocks}$end")?.title == "Before"
+    let names = ""
+    for i in 0..255 { names.push("p$i,") }
+    let start = "${prefix}function f() { var ${names}last"
+    assert active_document("$start; } f(); $end")?.title == "Loaded"
+    assert active_document("$start,extra; } f(); $end")?.title == "Before"
 }
 
 test "web loads share a bounded dynamic source budget across direct and indirect eval" {

@@ -1,0 +1,262 @@
+namespace clox_engine
+
+// JavaScript's \d and \w are ASCII classes. Its whitespace includes FEFF and
+// excludes NEL. Spell out the complements too, for unions such as [\s\S].
+priv fn regexp_range(code: u8, fold: bool) -> str {
+    match code {
+        'd' => "0-9",
+        'D' => r#"\x00-\x2f\x3a-\u{10ffff}"#,
+        'w' => "A-Za-z0-9_",
+        // Kelvin sign and long s fold onto ASCII k and s. Excluding them
+        // here prevents the case-insensitive complement from matching k/s.
+        'W' => if fold { r#"\x00-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\u017e\u0180-\u2129\u212b-\u{10ffff}"# }
+            else { r#"\x00-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\u{10ffff}"# },
+        's' => r#"\x09-\x0d\x20\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"#,
+        'S' => r#"\x00-\x08\x0e-\x1f\x21-\x9f\xa1-\u167f\u1681-\u1fff\u200b-\u2027\u202a-\u202e\u2030-\u205e\u2060-\u2fff\u3001-\ufefe\uff00-\u{10ffff}"#,
+        _ => "",
+    }
+}
+
+priv fn regexp_hex(pattern: str, at: u64, digits: u64) -> u32 fails { RenderError } {
+    if at + digits > pattern.len() { fail .ScriptSyntax }
+    let value = 0u32
+    for index in at..at + digits {
+        let digit = std.enc.hex_nibble(pattern.byte(index)) ?? fail .ScriptSyntax
+        value = value * 16 + digit.to_u32()
+    }
+    value
+}
+
+// Return true for escapes that introduce an entire set of characters.
+priv fn regexp_escape(mut out: str, pattern: str, mut at: u64, in_class: bool, flags: str)
+        -> bool fails { RenderError } {
+    let start = at
+    at += 1
+    if at == pattern.len() { fail .ScriptSyntax }
+    let code = pattern.byte(at)
+    at += std.text.scalar_len(code)
+    let unicode = flags.contains("u")
+    let fold = flags.contains("i")
+    let literal_word = !unicode && fold && !in_class && (code == 'w' || code == 'W')
+    let range = regexp_range(code, fold && !literal_word)
+    if !range.is_empty() {
+        if literal_word { out.push("(?-i:") }
+        if !in_class { out.push("[") }
+        out.push(range)
+        if !in_class { out.push("]") }
+        if literal_word { out.push(")") }
+        return true
+    } else if !in_class && (code == 'b' || code == 'B') {
+        // Only the boundary assertion uses ASCII mode. Consuming atoms must
+        // still advance by whole UTF-8 characters.
+        reject_assertion_repeat(pattern, at)?
+        out.push(if code == 'b' { r#"(?-u:\b)"# } else { r#"(?-u:\B)"# })
+    } else if code == 'v' {
+        out.push(r#"\x0b"#)
+    } else if code == 'c' {
+        if at == pattern.len() || !std.text.is_ascii_alpha(pattern.byte(at)) { fail .ScriptSyntax }
+        at += 1
+        out.push(pattern[start..at])
+    } else if code == 'k' && !in_class && pattern.matches_at(at, "<") {
+        out.push(r#"\k"#)
+    } else if unicode && (code == 'p' || code == 'P') && pattern.matches_at(at, "{") {
+        let end = pattern.find_from("}", at) ?? fail .ScriptSyntax
+        at = end + 1
+        out.push(pattern[start..at])
+        return true
+    } else if code == 'u' || code == 'x' {
+        if pattern.matches_at(at, "{") {
+            if code == 'x' || !unicode { fail .UnsupportedScript }
+            at = (pattern.find_from("}", at) ?? fail .ScriptSyntax) + 1
+        } else if code == 'u' {
+            let high = regexp_hex(pattern, at, 4)?
+            at += 4
+            if high >= 0xd800 && high <= 0xdbff && pattern.matches_at(at, "\\u") {
+                let low = regexp_hex(pattern, at + 2, 4)?
+                if low < 0xdc00 || low > 0xdfff { fail .UnsupportedScript }
+                at += 6
+                out.push_scalar(0x10000 + (high - 0xd800) * 1024 + low - 0xdc00)
+                return false
+            }
+            if high >= 0xd800 && high <= 0xdfff { fail .UnsupportedScript }
+        } else {
+            let _ = regexp_hex(pattern, at, 2)?
+            at += 2
+        }
+        out.push(pattern[start..at])
+    } else if std.text.is_ascii_digit(code) || code == 'f' || code == 'n' || code == 'r'
+            || code == 't' || code == 'b' || (in_class && code == '-')
+            || r#"^$\.*+?()[]{}|/"#.contains(pattern[start + 1..at]) {
+        out.push(pattern[start..at])
+    } else {
+        // Legacy identity escapes such as \A stand for the letter itself.
+        if unicode { fail .ScriptSyntax }
+        out.push(pattern[start + 1..at])
+    }
+    false
+}
+
+priv fn regexp_class_atom(mut out: str, pattern: str, mut at: u64, flags: str)
+        -> bool fails { RenderError } {
+    if at == pattern.len() { fail .ScriptSyntax }
+    let start = at
+    let code = pattern.byte(at)
+    if code == '\\' { return regexp_escape(mut out, pattern, mut at, true, flags)? }
+    if code == '[' || code == '-' { out.push("\\") }
+    at += std.text.scalar_len(code)
+    out.push(pattern[start..at])
+    false
+}
+
+// Decide range endpoints before handing the expanded classes to the matcher.
+// In legacy syntax a shorthand on either side makes the dash literal.
+priv fn regexp_class(mut out: str, pattern: str, mut at: u64, flags: str) fails { RenderError } {
+    let negated = pattern.matches_at(at, "^")
+    if negated { at += 1 }
+    if pattern.matches_at(at, "]") {
+        out.push(if negated { "(?s:.)" } else { "(?!)" })
+        at += 1
+        return
+    }
+    out.push(if negated { "[^" } else { "[" })
+    while at < pattern.len() {
+        if out.len() > 16384 { fail .Limit }
+        if pattern.byte(at) == ']' {
+            out.push("]")
+            at += 1
+            return
+        }
+        let left_set = regexp_class_atom(mut out, pattern, mut at, flags)?
+        if !pattern.matches_at(at, "-") || pattern.matches_at(at, "-]") { continue }
+        at += 1
+        let right = ""
+        let right_set = regexp_class_atom(mut right, pattern, mut at, flags)?
+        if left_set || right_set {
+            if flags.contains("u") { fail .ScriptSyntax }
+            out.push("\\")
+        }
+        out.push("-")
+        out.push(right)
+    }
+    fail .ScriptSyntax
+}
+
+priv fn regexp_repeat_end(pattern: str, at: u64) -> Option<u64> {
+    if !pattern.matches_at(at, "{") { return .None }
+    let end = pattern.skip_bytes(at + 1, std.text.is_ascii_digit)
+    if end == at + 1 { return .None }
+    if pattern.matches_at(end, ",") {
+        end = pattern.skip_bytes(end + 1, std.text.is_ascii_digit)
+    }
+    if pattern.matches_at(end, "}") { .Some(end + 1) } else { .None }
+}
+
+priv fn reject_assertion_repeat(pattern: str, at: u64) fails { RenderError } {
+    if at == pattern.len() { return }
+    let code = pattern.byte(at)
+    if code == '+' || code == '*' || code == '?' || regexp_repeat_end(pattern, at) is .Some(_) {
+        fail .ScriptSyntax
+    }
+}
+
+priv fn regexp_source(pattern: str, flags: str) -> str fails { RenderError } {
+    if pattern.len() > 4096 { fail .Limit }
+    if flags.len() > 7 { fail .ScriptSyntax }
+    for i in 0..flags.len() {
+        if flags.byte(i) >= 128 { fail .ScriptSyntax }
+        let flag = flags[i..i + 1]
+        if !"dgimsuy".contains(flag) || flags[..i].contains(flag) { fail .ScriptSyntax }
+    }
+
+    let unicode = flags.contains("u")
+    let multiline = flags.contains("m")
+    let dot_all = flags.contains("s")
+    let depth = 0u64
+    let out = ""
+    let at = 0u64
+    while at < pattern.len() {
+        if out.len() > 16384 { fail .Limit }
+        let code = pattern.byte(at)
+        if code == '\\' {
+            let _ = regexp_escape(mut out, pattern, mut at, false, flags)?
+            continue
+        }
+        let start = at
+        at += std.text.scalar_len(code)
+        if code == '[' {
+            regexp_class(mut out, pattern, mut at, flags)?
+            continue
+        } else if code == '(' {
+            depth += 1
+            if depth > 64 { fail .Limit }
+            if pattern.matches_at(at, "?") && !pattern.matches_at(at, "?:")
+                    && !pattern.matches_at(at, "?=") && !pattern.matches_at(at, "?!")
+                    && !pattern.matches_at(at, "?<") { fail .ScriptSyntax }
+        } else if code == ')' {
+            if depth == 0 { fail .ScriptSyntax }
+            depth -= 1
+        } else if code == '.' && !dot_all {
+            out.push(r#"[^\r\n\u2028\u2029]"#)
+            continue
+        } else if code == '$' {
+            reject_assertion_repeat(pattern, at)?
+            out.push(if multiline { r#"(?:\z|(?=[\r\n\u2028\u2029]))"# } else { r#"\z"# })
+            continue
+        } else if code == '^' {
+            reject_assertion_repeat(pattern, at)?
+            out.push(if multiline { r#"(?:\A|(?<=[\r\n\u2028\u2029]))"# } else { "^" })
+            continue
+        } else if code == '{' {
+            if regexp_repeat_end(pattern, start) is .Some(end) {
+                if pattern.matches_at(end, "+") { fail .ScriptSyntax }
+                at = end
+            } else if unicode { fail .ScriptSyntax }
+            else { out.push("\\") }
+        } else if (code == '*' || code == '+' || code == '?') && pattern.matches_at(at, "+") {
+            fail .ScriptSyntax
+        } else if unicode && (code == ']' || code == '}') {
+            fail .ScriptSyntax
+        }
+        out.push(pattern[start..at])
+    }
+    if depth != 0 { fail .ScriptSyntax }
+    if out.len() > 16384 { fail .Limit }
+    out
+}
+
+fn compile_pattern(pattern: str, flags: str, captures: bool = false) -> regex.PcreMatcher fails { RenderError } {
+    let source = regexp_source(pattern, flags)?
+    let options = regex.PcreOptions {
+        case_insensitive: flags.contains("i"),
+        dot_all: flags.contains("s"),
+        need_captures: captures,
+    }
+    match try regex.compile_pcre_with(source, options) {
+        .Ok(compiled) => compiled,
+        .Err(error) => {
+            if error.why.contains("budget") { fail .Limit }
+            fail .ScriptSyntax
+        },
+    }
+}
+
+fn check_pattern(pattern: str, flags: str) fails { RenderError } {
+    let _ = compile_pattern(pattern, flags)?
+}
+
+// The bounded Blood matcher accounts for both backtracking at one offset
+// and work across the whole search. A refused search must abort the script.
+fn match_pattern(pattern: str, flags: str, input: str, start: u64)
+        -> Option<(u64, u64)> fails { RenderError } {
+    if input.len() > 131072 { fail .Limit }
+    if start > input.len() || input.floor_char_boundary(start) != start { return .None }
+    let compiled = compile_pattern(pattern, flags)?
+    match try compiled.try_find_at(input, start) {
+        .Err(_) => fail .Limit,
+        .Ok(.None) => .None,
+        .Ok(.Some(hit)) => {
+            if flags.contains("y") && hit.lo != start { return .None }
+            .Some((hit.lo, hit.hi))
+        },
+    }
+}

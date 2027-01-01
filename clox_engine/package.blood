@@ -6,5 +6,6 @@ Package {
         Dep { name: "clox_core", caps: [] }
         Dep { name: "text.font", source: .Blood }
         Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
     ]
 }

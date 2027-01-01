@@ -44,7 +44,7 @@ fn ScriptValue.numeric(value: ScriptValue) -> f64 fails { RenderError } {
 
 // Truncate before narrowing. Blood wraps integer conversions but saturates
 // direct float-to-integer conversions, so first reduce large doubles mod 2^32.
-priv fn ScriptValue.int32(value: ScriptValue) -> i32 fails { RenderError } {
+fn ScriptValue.int32(value: ScriptValue) -> i32 fails { RenderError } {
     if value is .Number(n) { return n.to_i32() }
     let n = value.numeric()?
     if !n.is_finite() { return 0 }
@@ -70,6 +70,9 @@ fn ScriptValue.as_text(move value: ScriptValue) -> str {
         .Event(_) => "[object Event]",
         .Function { body, .. } => body,
         .Eval => "function eval() { [native code] }",
+        .RegExp => "function RegExp() { [native code] }",
+        .RegExpPrototype => "/(?:)/",
+        .RegExpFn(method) => "function ${method.name()}() { [native code] }",
         .Resolver { .. } => "function () { [native code] }",
         .Object(_) => "[object Object]",
         .Window => "[object Window]",
@@ -83,6 +86,7 @@ fn ScriptValue.nullish(value: ScriptValue) -> bool {
 fn ScriptValue.callable(value: ScriptValue) -> bool {
     if value is .ErrorType(kind) { return is_js_error(kind) }
     value is .Function { .. } || value is .Resolver { .. } || value is .Eval
+        || value is .RegExp || value is .RegExpFn(_)
 }
 
 fn ScriptValue.truthy(value: ScriptValue) -> bool {
@@ -137,6 +141,9 @@ fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     if a is .Object(x) && b is .Object(y) { return x == y }
     if a is .Window && b is .Window { return true }
     if a is .Eval && b is .Eval { return true }
+    if a is .RegExp && b is .RegExp { return true }
+    if a is .RegExpPrototype && b is .RegExpPrototype { return true }
+    if a is .RegExpFn(x) && b is .RegExpFn(y) { return x == y }
     if a is .Function { id: x, .. } && b is .Function { id: y, .. } { return x == y }
     if a is .Resolver { target: x, reject: p } && b is .Resolver { target: y, reject: q } {
         return x == y && p == q
@@ -163,11 +170,15 @@ priv fn Script.has_property(mut s: Script, move left: ScriptValue, target: Scrip
     let key = s.primitive(move left).as_text()
     check_key(key)?
     if target is .Window {
-        if key == "document" || key == "undefined" || key == "NaN" || key == "Infinity" { return .Boolean(true) }
+        if key == "document" || key == "navigator" || key == "undefined" || key == "NaN" || key == "Infinity" {
+            return .Boolean(true)
+        }
         return .Boolean((try s.binding(key, true)) is .Ok(_))
     }
     let .Object(id) = target else { fail .UnsupportedScript }
     let object = s.objects[id]
+    if object.string_key(key) { return .Boolean(true) }
+    if object.regexp is .Some(re) && re.property(key) is .Some(_) { return .Boolean(true) }
     // An explicitly stored undefined still occupies an array slot.
     .Boolean((key == "length" && object.length is .Some(_)) || object.props.contains(key))
 }
@@ -175,6 +186,7 @@ priv fn Script.has_property(mut s: Script, move left: ScriptValue, target: Scrip
 fn Script.operate(mut s: Script, op: str, move left: ScriptValue, move right: ScriptValue) -> ScriptValue fails { RenderError } {
     if op == "in" { return s.has_property(move left, right)? }
     if op == "instanceof" {
+        if right is .RegExp { return .Boolean(left is .Object(id) && s.objects[id].regexp is .Some(_)) }
         let .ErrorType(name) = right else { fail .UnsupportedScript }
         if left is .Object(id) {
             let kind = s.objects[id].exception
@@ -251,7 +263,10 @@ fn Script.operate(mut s: Script, op: str, move left: ScriptValue, move right: Sc
 }
 
 fn Script.enter(mut s: Script) fails { RenderError } {
-    if s.nesting >= 48 { fail .Limit }
+    // Initial web scripts can nest many expressions inside a single
+    // minified function. Keep a smaller stack bound for event tasks.
+    let limit = if s.web_checks_left is .Some(_) { 128u64 } else { 48u64 }
+    if s.nesting >= limit { fail .Limit }
     s.nesting += 1
 }
 
@@ -266,8 +281,13 @@ fn Script.charge(mut s: Script, value: ScriptValue) fails { RenderError } {
             size
         },
         .Object(id) => {
-            if s.objects[id].boxed is .Some(item) && item is .Text(text) { text.len() } else { 17u64 }
+            if s.objects[id].boxed is .Some(item) && item is .Text(text) { text.len() }
+            else if s.objects[id].regexp is .Some(re) { re.pattern.len() + re.flags.len() + 17 }
+            else { 17u64 }
         },
+        // A syntax-only pass reads a placeholder for each scalar. It has
+        // its own check limit and never allocates a runtime scalar here.
+        _ if s.mode.checking() && s.web_checks_left is .Some(_) => 1u64,
         _ => 17u64,
     }
     if bytes > s.bytes_left { fail .Limit }
@@ -297,6 +317,7 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     let c = s.source.byte(start)
     if c == '"' || c == '\'' { return .Text(s.quoted()?) }
     if c == '`' { return s.template_literal(doc)? }
+    if c == '/' { return s.regexp_literal()? }
     if c == '0' {
         let radix = integer_radix(s.source[start..])
         if radix != 0 {
@@ -351,14 +372,25 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
         return s.function_literal(doc, function_name, .Expression)?
     }
     if name == "new" {
+        if s.take('(')? {
+            let target = s.comma_expression(doc)?
+            if !s.take(')')? { fail .ScriptSyntax }
+            return s.construct_member(doc, move target)?
+        }
         let constructor = s.name()?
         if s.take('(')? { return s.construct(doc, constructor, .NewWithParens)? }
         // In new C.x(), the member selects the constructor, not a result property.
-        if s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[")
-                || s.take_optional(.Window)? { fail .UnsupportedScript }
+        if s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[") {
+            let target = if s.skipping() { ScriptValue.Undefined } else { s.binding(constructor)?.value.clone() }
+            return s.construct_member(doc, move target)?
+        }
+        if s.take_optional(.Window)? { fail .ScriptSyntax }
         return s.construct(doc, constructor, .NewWithoutParens)?
     }
     if name == "Promise" && (try s.binding(name)) is .Err(_) { return s.promise_static(doc)? }
+    if name == "String" && !s.skipping() && (try s.binding(name)) is .Err(_) && s.take('.')? {
+        return s.string_static(doc)?
+    }
     if name == "Math" && !s.skipping() && (try s.binding(name)) is .Err(_) && s.take('.')? {
         if s.name()? != "random" || !s.take('(')? { fail .UnsupportedScript }
         let _ = s.arguments(doc)?
@@ -382,15 +414,6 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     if name == "localStorage" || name == "sessionStorage" {
         return s.storage_call(doc, name == "localStorage")?
     }
-    if name == "navigator" && s.take('.')? {
-        let property = s.name()?
-        if s.skipping() { return .Undefined }
-        if property == "language" { return .Text("en-US") }
-        if property != "languages" { fail .UnsupportedScript }
-        let object = ScriptObject { props: Map.new(), length: .Some(1) }
-        object.props.insert("0", .Text("en-US"))
-        return s.allocate_object(move object)?
-    }
     if name == "document" {
         if s.worker_id is .Some(_) { fail .UnsupportedScript }
         return .Element(0)
@@ -398,6 +421,7 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
     if reserved_name(name) { fail .UnsupportedScript }
     if s.take('(')? { return s.invoke(doc, name)? }
     if s.skipping() { return .Undefined }
+    if name == "navigator" && (try s.binding(name)) is .Err(_) { return s.navigator()? }
     let .Ok(binding) = try s.binding(name) else { return s.raise("ReferenceError", "ReferenceError")? }
     binding.value.clone()
 }
@@ -445,7 +469,7 @@ priv fn Script.increment(mut s: Script, move old: ScriptValue, op: str, postfix:
 // A binary or unary operand may end in a postfix update, but only a
 // complete assignment target can take '=' or a compound assignment.
 @derive(Copy, Eq)
-enum MemberContext { AssignmentTarget, Operand, OptionalChain }
+enum MemberContext { AssignmentTarget, Operand, OptionalChain, Delete }
 
 fn Script.member_write(mut s: Script, context: MemberContext) -> bool fails { RenderError } {
     let end = s.at
@@ -509,6 +533,12 @@ priv fn Script.prefix(mut s: Script, doc: Document, context: MemberContext) -> S
         return .Undefined
     }
     if s.take_keyword("typeof")? { return .Text(s.binary(doc, PREFIX_PRECEDENCE)?.type_name()) }
+    if s.take_keyword("delete")? {
+        s.count_term()?
+        let base = s.atom(doc)?
+        s.charge(base)?
+        return s.properties(doc, move base, .Delete)?
+    }
     if s.at_update() {
         s.count_term()?
         let op = s.infix()

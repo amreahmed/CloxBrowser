@@ -1,0 +1,74 @@
+namespace clox_engine
+
+test "for in converts keys to strings and visits indices before ordinary names" {
+    let doc = parse_local(r#"<script>
+        const input = {third: 3, 10: 'ten', '01': 1, 2: 'two', '4294967295': 'end', first: 1};
+        input.third = 4;
+        const order = [];
+        for (var key in input) order.push(key);
+        document.title = order.join('/') + '/' + key + '/' + typeof key;
+    </script>"#)?
+    assert doc.title == "2/10/third/01/4294967295/first/first/string"
+}
+
+test "for in visits a snapshot once and observes deletions and changed values" {
+    let doc = parse_local(r#"<script>
+        let calls = 0;
+        const source = {start: 1, text: 'A', remove: 'old', stop: 'B'};
+        function select() { calls++; return source; }
+        const result = {};
+        for (var key in select()) if (key !== 'start' && key !== 'skip') {
+            result[key] = source[key];
+            source.extra = 'later';
+            delete source.remove;
+            source.stop = 'C';
+        }
+        document.title = calls + '/' + result.text + result.stop + '/' + result.extra + '/' + ('remove' in result);
+    </script>"#)?
+    assert doc.title == "1/AC/undefined/false"
+}
+
+test "for in skips sparse holes and internal properties and honors labelled breaks" {
+    let doc = parse_local(r#"<script>
+        const items = Array(12);
+        items[7] = undefined;
+        items[1] = null;
+        let key = 'before';
+        let trace = '';
+        for (key in items) trace += key;
+        for (key in /a/g) trace += 'wrong';
+        for (key in new Error('oops')) trace += 'wrong';
+        for (key in null) trace += 'wrong';
+        for (key in undefined) trace += 'wrong';
+        done: for (const ch in '🌐x') {
+            for (let next in {a: 1, b: 2}) {
+                if (ch === '2') break done;
+                trace += ch + next;
+                break;
+            }
+        }
+        document.title = trace + '/' + key;
+    </script>"#)?
+    assert doc.title == "170a1a/7"
+}
+
+test "for in captures fresh lexical keys and shares one var across iterations" {
+    let doc = parse_local(r#"<script>
+        const keys = {a: 0, b: 1};
+        const calls = [];
+        for (const name in keys) calls.push(function () { return name; });
+        for (var item in keys) calls.push(function () { return item; });
+        for (var empty in {}) document.title = 'wrong';
+        document.title += calls[0]() + calls[1]() + calls[2]() + calls[3]() + '/' + empty;
+    </script>"#)?
+    assert doc.title == "abbb/undefined"
+    assert (try parse_local("<script>for (const k in {a:1}) k = 1;</script>")) is .Err(.UnsupportedScript)
+}
+
+test "for in validates empty bodies and bounds iteration even without a statement" {
+    let text = "a".repeat(256)
+    assert (try parse_local("<script>for (let k in '$text');</script>")) is .Err(.Limit)
+    let doc = parse_local("<script>for (let k in '$text') { document.title = k; break; }</script>")?
+    assert doc.title == "0"
+    assert (try parse_local("<script>for (var k in {}) { const bad = ; }</script>")) is .Err(_)
+}

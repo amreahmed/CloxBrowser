@@ -350,8 +350,9 @@ priv fn has_class(classes: str, name: str) -> bool {
 }
 
 /// User agent type sizes and block margins, in hundredths of an em.
-priv fn page_defaults(node: Node, mut style: Style) -> u64 {
+priv fn page_defaults(node: Node, mut style: Style, mode: StyleMode) -> u64 {
     if node.code_tabs is .Some(_) { style.face.size = 14 }
+    if node.align_hint is .Some(align) { style.text_align = align }
     let (size, margin) = match node.tag {
         "h1" => (200u64, 67u64),
         "h2" => (150u64, 83u64),
@@ -364,6 +365,10 @@ priv fn page_defaults(node: Node, mut style: Style) -> u64 {
             style.set_margin(8)
             return 0
         },
+        "center" => {
+            style.text_align = .Center
+            return 0
+        },
         "a" if !node.href.is_empty() => {
             style.color = 0x0000eeff
             return 0
@@ -371,10 +376,13 @@ priv fn page_defaults(node: Node, mut style: Style) -> u64 {
         "button" | "input" | "textarea" | "select" | "audio" => {
             if node.tag == "audio" && !node.media_controls { return 0 }
             let button = node.tag == "button" || node.tag == "audio"
+            if !button { style.text_align = .Start }
             style.face = Typeface { family: .Sans, size: 16, bold: button }
             style.names = FamilySource {}
-            style.color = if button { 0xffffffff } else { 0x1e273bff }
-            style.background = if button { 0x3c52c9ff } else { 0xffffffff }
+            // Sites commonly set only the foreground and rely on a light system button.
+            let web_button = mode is .Web && node.tag == "button"
+            style.color = if button && !web_button { 0xffffffff } else { 0x1e273bff }
+            style.background = if web_button { 0xe6e8ecff } else if button { 0x3c52c9ff } else { 0xffffffff }
             style.padding = 8
             style.margin_top = 6
             style.margin_bottom = 6
@@ -420,7 +428,7 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
             }
             if node.rtl is .Some(rtl) { style.rtl = rtl }
             if node.auto_dir { style.rtl = automatic_direction(doc, styles.len()) }
-            let margin_em = if mode is .Fixture { 0u64 } else { page_defaults(node, mut style) }
+            let margin_em = if mode is .Fixture { 0u64 } else { page_defaults(node, mut style, mode) }
             for rule in sheet.tags {
                 if node.tag == rule.name { rule.values.apply(mut style, mut margin_em, mut container) }
             }

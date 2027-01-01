@@ -64,6 +64,33 @@ test "constructors propagate throws and skip inactive arguments and bodies" {
     assert doc.title == "caught/1/TypeError/TypeError/2"
 }
 
+test "member constructors resolve their base and key before arguments" {
+    let doc = parse_local(r#"<script>
+        function A(value) { this.tag = 'first' + value; }
+        function B() { this.tag = 'next'; }
+        const types = {list: [A]};
+        let i = 0;
+        const first = new types.list[i++]((types.list[0] = B, 7));
+        const second = new types['list'][0];
+        const third = new (new A(3), types).list[0]();
+        document.title = first.tag + '/' + second.tag + '/' + i + '/' + third.tag;
+        false && new types.list[i++]();
+        if (i !== 1 || 'tag' in types.list) throw 'receiver';
+    </script>"#)?
+    assert doc.title == "first7/next/1/next"
+}
+
+test "constructor arguments and parameters respect the ordinary frame limit" {
+    let params = ""
+    for i in 0..63 { params.push("p$i,") }
+    let args = "1,".repeat(63)
+    let source = "function C(${params}last){ this.value = last; }"
+    let doc = parse_local("<script>$source document.title = new C(${args}42).value;</script>")?
+    assert doc.title == "42"
+    assert (try parse_local("<script>$source new C(${args}42,43);</script>")) is .Err(.Limit)
+    assert (try check_script_syntax("function C(${params}a,b){}")) is .Err(.Limit)
+}
+
 test "constructors share the call limit and reject unsupported member targets" {
     assert (try parse_local("<script>function C() { new C; } new C;</script>")) is .Err(.Limit)
     assert (try parse_local("<script>new Object.x();</script>")) is .Err(.UnsupportedScript)

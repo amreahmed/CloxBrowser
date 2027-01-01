@@ -117,6 +117,44 @@ test "web links retain browser-resolved URLs and reject unsupported schemes" {
     assert web_href("x".repeat(8193)).is_empty()
 }
 
+test "web reader wraps menu and topic links without grouping prose or code" {
+    let html = r#"<nav><div><ol id="menu"><li><a href="/a">Alpha</a></li><li><a href="/b">Beta</a></li></ol></div></nav>
+        <div id="topics"><a href="/c">One</a><a href="/d">Two</a></div>
+        <ul id="list" class="reader-links"><li>Article</li></ul>
+        <div id="prose">Read <a href="/e">more</a><a href="/f">here</a></div>
+        <pre><div id="code"><a href="/g">X</a><a href="/h">Y</a></div></pre>"#
+    let doc = read_web(html)?
+    for id in ["menu", "topics"] {
+        let node = element_by_id(doc, id) ?? fail RenderError.InvalidHtml
+        assert doc.nodes[node].classes == "reader-links"
+    }
+    for id in ["list", "prose", "code"] {
+        let node = element_by_id(doc, id) ?? fail RenderError.InvalidHtml
+        assert doc.nodes[node].classes.is_empty()
+    }
+    doc.css = ".reader-links {display:flex;flex-wrap:wrap;gap:4px 16px;align-items:start}"
+    for styles in [compute_page_styles(doc)?, web_styles(doc)?] {
+        let wide = layout(doc, styles, 320, 160)?
+        let narrow = layout(doc, styles, 64, 160)?
+        assert wide.links.len() == 8 && narrow.links.len() == 8
+        assert wide.links[0].top == wide.links[1].top && narrow.links[0].top < narrow.links[1].top
+        assert wide.links[2].top == wide.links[3].top && narrow.links[2].top < narrow.links[3].top
+        for i in 0..wide.links.len() { assert wide.links[i].node == narrow.links[i].node }
+    }
+}
+
+test "web reader separates adjacent menu titles and descriptions only in navigation" {
+    let labels = "<a href='/docs'><span><span>دليل</span></span><span>Open the guide</span></a>"
+    let source = "<nav>$labels</nav><p>$labels</p><nav><pre>$labels</pre></nav>"
+    let doc = read_web(source)?
+    assert doc.nodes[4].text == "دليل Open the guide"
+    assert doc.nodes[7].text == "دليلOpen the guide" && doc.nodes[11].text == doc.nodes[7].text
+    let active = prepare_web("<nav>$labels</nav>")?
+    assert active.doc.nodes[4].text == "دليلOpen the guide"
+    let word = read_web("<nav><a href='/x'><span>Sun</span><span>rise</span><span>, a new day</span></a></nav>")?
+    assert word.nodes[4].text == "Sunrise, a new day"
+}
+
 test "web reader makes icon links navigable without replacing visible labels" {
     let source = r#"<a href="/home" title="Ignore" ARIA-LABEL=" Home &amp; help ">
         <svg><title>Icon</title></svg></a><a href="/more" title="More"><span hidden>Hidden</span></a><a
@@ -130,6 +168,20 @@ test "web reader makes icon links navigable without replacing visible labels" {
     assert page.links.len() == 4 && page.links[0].node == 2 && page.links[1].node == 4
     let active = prepare_web(source)?
     assert active.doc.nodes[2].tag == "a" && active.doc.nodes[3].tag == "a"
+}
+
+test "linked pictures without text get a visible filename or fallback link" {
+    let doc = read_web(r#"<a href="/media/My%20map.png?private=1#details"><img src="/thumbnail.png"></a><a
+        href="/view?id=3"><img alt=""></a><a href="/logo.png"><img alt="">Home</a><a
+        href="/labels.svg" title="Map legend"><img></a><a href="javascript:bad()"><img></a><img>"#)?
+    assert doc.nodes.len() == 11
+    assert doc.nodes[3].text == "My map.png" && doc.nodes[5].text == "Image"
+    assert doc.nodes[7].text == "Home" && doc.nodes[9].text == "Map legend"
+    assert doc.nodes[10].href.is_empty()
+    let page = layout(doc, compute_page_styles(doc)?, 600, 400)?
+    assert page.links.len() == 4
+    assert image_link_label("https://example.org") == "Image"
+    assert image_link_label("/photo%0A.png") == "Image"
 }
 
 test "web reader ignores hidden and blocked anchor labels and closes a final unlabeled icon" {

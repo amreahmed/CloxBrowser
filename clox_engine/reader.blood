@@ -114,7 +114,8 @@ priv fn reader_attribute(tag: str, name: str) -> bool {
     match tag {
         "a" => std.text.eq_ignore_ascii_case(name, "aria-label") || std.text.eq_ignore_ascii_case(name, "title"),
         "div" => std.text.eq_ignore_ascii_case(name, "data-line-number"),
-        "meta" => std.text.eq_ignore_ascii_case(name, "name") || std.text.eq_ignore_ascii_case(name, "content"),
+        "meta" => std.text.eq_ignore_ascii_case(name, "name") || std.text.eq_ignore_ascii_case(name, "content")
+            || std.text.eq_ignore_ascii_case(name, "property") || std.text.eq_ignore_ascii_case(name, "itemprop"),
         _ => false,
     }
 }
@@ -198,14 +199,64 @@ priv fn void_tag(name: str) -> bool {
     }
 }
 
+@derive(Copy)
+priv enum SpanBoundary { None, Closed, Adjacent }
+
 struct Reader {
     tree: HtmlTree,
     allow_style: bool = true,
     title: str = "",
     link_label: str = "",
+    spans: SpanBoundary = .None,
     in_head: bool = false,
     skipped: str = "",
     skip_depth: u64 = 0,
+}
+
+// Reader replaces the site's layout with its own wrapping rows for menus.
+// Keep inline links in prose and preformatted listings in their original flow.
+priv fn HtmlTree.can_wrap(tree: HtmlTree, index: u64, require_nav: bool) -> bool {
+    let ancestor = index
+    let navigation = false
+    while ancestor > 0 {
+        let node = tree.nodes[ancestor]
+        if node.code_tabs is .Some(_) { return false }
+        if node.tag == "nav" { navigation = true }
+        ancestor = node.parent
+    }
+    navigation || !require_nav
+}
+
+priv fn HtmlTree.link_group(tree: HtmlTree, index: u64) -> bool {
+    let count = 0u64
+    for i in index + 1..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.parent < index { break }
+        if node.parent > index && node.tag == "#text" { continue }
+        if node.tag != "a" || node.href.is_empty() { return false }
+        count += 1
+    }
+    count >= 2
+}
+
+priv fn HtmlTree.mark_link_rows(mut tree: HtmlTree) {
+    for i in 1..tree.nodes.len() {
+        let row = match tree.nodes[i].tag {
+            "ul" | "ol" => HtmlTree.can_wrap(tree, i, true),
+            "div" | "nav" => HtmlTree.link_group(tree, i) && HtmlTree.can_wrap(tree, i, false),
+            _ => false,
+        }
+        if row { tree.nodes[i].classes = "reader-links" }
+    }
+}
+
+// A menu's title and description are often separate spans whose spacing
+// came from CSS. Only separate a multiword label at a word boundary.
+priv fn menu_label(previous: str, raw: str) -> bool {
+    if previous.is_empty() || !raw.trim_view().contains(" ") { return false }
+    let at = previous.floor_char_boundary(previous.len() - 1)
+    std.text.is_alphanumeric(std.text.decode_char(previous, at).c)
+        && std.text.is_alphanumeric(std.text.decode_char(raw, 0).c)
 }
 
 // Both parsers need a source position for the separator in </a> <a>.
@@ -220,6 +271,11 @@ fn Reader.text(mut reader: Reader, raw: str) fails { RenderError } {
     if reader.in_head || reader.skip_depth > 0 || raw.is_empty() { return }
     let last = reader.tree.nodes.len() - 1
     if reader.tree.nodes[last].parent == reader.tree.parent && reader.tree.nodes[last].tag == "#text" {
+        if reader.spans is .Adjacent && !reader.tree.nodes[reader.tree.parent].href.is_empty()
+                && HtmlTree.can_wrap(reader.tree, reader.tree.parent, true)
+                && menu_label(reader.tree.nodes[last].text, raw) {
+            reader.tree.nodes[last].text.push(" ")
+        }
         web_text(mut reader.tree.nodes[last].text, raw)
     } else if !raw.trim_view().is_empty() || HtmlTree.preformatted(reader.tree) {
         let text = ""
@@ -228,6 +284,7 @@ fn Reader.text(mut reader: Reader, raw: str) fails { RenderError } {
     } else if follows_anchor(reader.tree) {
         HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: " " })?
     }
+    reader.spans = .None
 }
 
 fn Reader.omit(mut reader: Reader, tag: WebTag, active: bool) -> bool {
@@ -280,9 +337,31 @@ priv fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
     HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: move label })?
 }
 
+// A linked image with no text still needs a keyboard and pointer target.
+// Use the link's filename, never a query string or the image request URL.
+priv fn image_link_label(href: str) -> str {
+    let end = std.num.min(href.find("#") ?? href.len(), href.find("?") ?? href.len())
+    let start = end
+    while start > 0 && href.byte(start - 1) != '/' { start -= 1 }
+    if start == end || end - start > 384 || (start >= 2 && href.byte(start - 2) == '/') { return "Image" }
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, href[start..end])
+    if !name.contains(".") || name.len() > 128 { return "Image" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' { return "Image" }
+    }
+    name
+}
+
 priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError } {
     if reader.omit(tag, false) { return }
     let name = tag.name
+    reader.spans = match name {
+        "span" if tag.closing => .Closed,
+        "span" if reader.spans is .Closed => .Adjacent,
+        _ => .None,
+    }
     if name == "body" {
         if !tag.closing && reader.tree.nodes[1].id.is_empty() { reader.tree.nodes[1].id = tag.value("id") }
         return
@@ -299,7 +378,14 @@ priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError
         if !id.is_empty() {
             HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", id: move id })?
         }
-        if name == "img" { reader.text(tag.alt)? }
+        if name == "img" {
+            let parent = reader.tree.nodes[reader.tree.parent]
+            if tag.alt.trim_view().is_empty() && reader.link_label.is_empty()
+                    && parent.tag == "a" && !parent.href.is_empty() {
+                reader.link_label = image_link_label(parent.href)
+            }
+            reader.text(tag.alt)?
+        }
         return
     }
     if name == "a" {
@@ -375,39 +461,40 @@ fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, active: bool)
 
 priv fn HtmlTree.summary_line(mut tree: HtmlTree, tag: str, move text: str) fails { RenderError } {
     if text.is_empty() { return }
-    HtmlTree.append(mut tree, Node { parent: 0, tag: tag.clone() })?
+    HtmlTree.append(mut tree, Node { parent: 0, tag: tag.clone(), auto_dir: true })?
     HtmlTree.append(mut tree, Node { parent: 0, tag: "#text", text: move text })?
     HtmlTree.close(mut tree, tag)
 }
 
-// A script-dependent page may offer only a description in the document head.
-// Preserve the body's text direction and replace the empty structure with
-// plain text. Metadata never re-enters the HTML tokenizer.
-priv fn Reader.summary(mut reader: Reader, move description: str) fails { RenderError } {
-    if description.is_empty() { return }
+// Metadata never re-enters the HTML tokenizer. Each summary line can have
+// a different reading direction from the site's surrounding navigation.
+priv fn Reader.summary(mut reader: Reader, move metadata: PageMetadata) fails { RenderError } {
+    if metadata.description.is_empty() && metadata.og_description.is_empty() { return }
     for node in reader.tree.nodes {
         if node.tag == "#text" && !node.text.trim_view().is_empty() { return }
     }
     reader.tree.nodes.truncate(2)
     reader.tree.parent = 1
     reader.tree.depth = 1
+    let details = metadata.details()
+    if reader.title.is_empty() { reader.title = move metadata.title }
+    let description = if metadata.description.is_empty() { move metadata.og_description } else { move metadata.description }
     HtmlTree.summary_line(mut reader.tree, "h1", "Page summary from metadata")?
     HtmlTree.summary_line(mut reader.tree, "h2", reader.title.clone())?
+    HtmlTree.summary_line(mut reader.tree, "p", move details)?
     HtmlTree.summary_line(mut reader.tree, "p", move description)?
 }
 
 /// Read an inert, text-oriented view of a UTF-8 HTML response.
 pub fn read_web(source: str) -> Document fails { RenderError } {
     let reader = Reader.new(source)?
-    let description = ""
+    let metadata = PageMetadata {}
     let at = 0u64
     loop {
         let .Some(tag) = reader.next_tag(source, mut at, false)? else { break }
         match tag.name {
-            "meta" if reader.in_head && reader.skip_depth == 0 && !tag.hidden && !tag.closing => {
-                if description.is_empty() && tag.keyword("name") == "description" {
-                    description = web_title(tag.raw("content"))
-                }
+            "meta" if reader.in_head && reader.skip_depth == 0 && !tag.hidden && !tag.aria_hidden && !tag.closing => {
+                metadata.collect(tag)
             },
             // Body fallbacks use the same inert text and link handling as ordinary markup.
             "noscript" if !reader.in_head => reader.element(move tag)?,
@@ -422,6 +509,7 @@ pub fn read_web(source: str) -> Document fails { RenderError } {
         }
     }
     reader.finish_link()?
-    reader.summary(move description)?
+    HtmlTree.mark_link_rows(mut reader.tree)
+    reader.summary(move metadata)?
     Document { nodes: move reader.tree.nodes, css: "", title: move reader.title }
 }

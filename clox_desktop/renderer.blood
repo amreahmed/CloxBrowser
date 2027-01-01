@@ -220,7 +220,7 @@ priv fn prepare_active(mode: Option<RenderMode>, source: str) -> clox_engine.Web
     page
 }
 
-priv fn render_initial(mode: Option<RenderMode>) -> Option<clox_engine.Document> needs { Sandbox } {
+priv fn render_initial(mode: Option<RenderMode>, image: bool) -> Option<clox_engine.Document> needs { Sandbox } {
     let source = read_frame(0) ?? return .None
     let prepared = try prepare_active(mode, source)
     let resources = if prepared is .Ok(page) { std.json.encode(page.resources) } else { "[]" }
@@ -237,7 +237,8 @@ priv fn render_initial(mode: Option<RenderMode>) -> Option<clox_engine.Document>
         }
     }
     let reader = active is .None
-    let doc = active ?? (read_document(source) ?? return .None)
+    let doc = if image { clox_engine.image_document(source) }
+        else { active ?? (read_document(source) ?? return .None) }
     let initial = snapshot(doc) ?? return .None
     for item in doc.media {
         initial.media.push(EncodedMedia {
@@ -259,12 +260,13 @@ priv fn render_initial(mode: Option<RenderMode>) -> Option<clox_engine.Document>
 fn renderer_loop() -> u8 needs { Sandbox } {
     if !secure_renderer() { return 1 }
     let frame = read_frame(0) ?? return 1
-    let mode: Option<RenderMode> = if frame == "reader" {
+    let image = frame == "image"
+    let mode: Option<RenderMode> = if frame == "reader" || image {
         .None
     } else {
         .Some(std.json.decode<RenderMode>(frame) ?? return 1)
     }
-    let doc = render_initial(mode) ?? return 1
+    let doc = render_initial(mode, image) ?? return 1
     if doc.fields.is_empty() && clox_engine.event_types(doc).is_empty()
             && clox_engine.next_deadline(doc) is .None { return 0 }
     loop {

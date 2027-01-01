@@ -62,6 +62,40 @@ test "HTML requires a successful response and valid UTF-8 by default" {
     assert (try decode(move reply)) is .Err(.Status(404))
 }
 
+test "only supported raster image documents become inert image payloads" {
+    let reply = http.ClientResponse { status: 200, body: [255, 0, 1] }
+    for kind in ["png", "jpeg", "webp", "gif", "bmp"] {
+        reply.headers.set("Content-Type", "Image/$kind; charset=UTF-8")?
+        let payload = decode_payload(reply.clone(), .Document)?
+        assert payload.image && payload.source == "data:image/$kind;base64,/wAB"
+        assert (try decode(reply.clone(), .Script)) is .Err(.UnsupportedType)
+    }
+    for kind in ["image/svg+xml", "image/unknown", "audio/wav", "video/x-msvideo"] {
+        reply.headers.set("Content-Type", kind)?
+        assert (try decode_payload(reply.clone(), .Document)) is .Err(.UnsupportedType)
+    }
+    reply.headers.set("Content-Type", "text/html")?
+    reply.body = [65]
+    assert !decode_payload(move reply, .Document)?.image
+}
+
+test "image documents honor content encoding, attachment disposition and the document budget" {
+    let reply = http.ClientResponse { status: 200, body: std.compress.gzip.compress(b"ABC") }
+    reply.headers.set("Content-Type", "image/jpeg")?
+    reply.headers.set("Content-Encoding", "gzip")?
+    reply.headers.set("Content-Disposition", "INLINE; filename=image.jpg")?
+    assert decode_payload(reply.clone(), .Document)?.source == "data:image/jpeg;base64,QUJD"
+    reply.headers.set("Content-Disposition", "attachment; filename=image.jpg")?
+    assert (try decode_payload(reply.clone(), .Document)) is .Err(.UnsupportedType)
+    reply.headers.append("Content-Disposition", "inline")?
+    assert (try decode_payload(move reply, .Document)) is .Err(.UnsupportedType)
+    let large = http.ClientResponse { status: 200, body: Vec.filled(MAX_DOCUMENT_BYTES, 0u8) }
+    large.headers.set("Content-Type", "image/png")?
+    assert decode_payload(large.clone(), .Document)?.image
+    large.body.push(0)
+    assert (try decode_payload(move large, .Document)) is .Err(.TooLarge)
+}
+
 test "HTML accepts four MiB on the wire and rejects the next byte" {
     let url = std.url.parse("https://example.org/")?
     assert request(url, .Document, .None, .None, 4000)?.max_response_bytes == 4_194_304

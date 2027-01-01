@@ -4,7 +4,7 @@ Clox is an experimental desktop web browser for Linux and Windows. Its HTML pars
 
 [Browsing roadmap](PLAN.md#phase-6-everyday-browsing) · [Builds](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) · [Implementation report](REPORT.md)
 
-![Clox rendering a local ferry office page with English and Arabic text](docs/images/clox-harbour.png)
+![Four Clox windows showing the Google homepage, GitHub in Reader, DuckDuckGo Lite results and the Cairo article on Arabic Wikipedia](docs/images/clox-browsing.png)
 
 ## Try Clox
 
@@ -26,16 +26,16 @@ python3 packaging/build-linux.py
 
 ## What works on the web
 
-Clox runs a subset of JavaScript, including closures, constructors, `switch`, bitwise operators, promises, timers and worker messages. Pages can submit forms and load same-origin resources. Back and Forward can restore one recent POST result per window from memory. Reader mode shows text and links when a site requires unsupported features or security policies. These checks used a signed-out Linux session.
+Clox runs a subset of JavaScript, including closures, constructors, regular expressions, promises, timers and worker messages. Pages can submit forms and load same-origin resources. Back and Forward can restore one recent POST result per window from memory. The browser can open a PNG, JPEG, GIF, WebP or BMP URL directly. Reader mode shows text and links when a site requires unsupported features or security policies. The table includes private Linux checks from 1 January 2027 and earlier browsing sessions.
 
 | Site | Observed behavior |
 | --- | --- |
 | example.com | A script creates the **Learn more** link, which opens IANA. |
-| DuckDuckGo Lite | English and Arabic searches returned results. Back restored the English list after opening Cambridge Dictionary. Later searches showed a human-verification prompt. |
-| GitHub | Reader displays public repositories, issue threads and source listings. Copied Blood and Python files matched the original indentation and blank lines. Interactive search and diff controls still need testing. |
-| Wikipedia | Reader displays the Web browser article. **Jump to content** and direct section links work. Back and Forward restore the earlier views. |
+| DuckDuckGo Lite | Searches for `web browser` and `القاهرة` each returned ten results. Opening a result and going Back restored the list, scroll position and keyboard focus in both languages. |
+| GitHub | In Reader, **Skip to content** reached repository navigation. Opening `workspace.blood` showed all eight lines with indentation. Back restored the repository listing. Some file links appear twice. |
+| Wikipedia | Reader displays the English Web browser article and the Arabic Cairo article. **Jump to content**, section links and Back work. |
 | Google | The homepage accepts a query. English and Arabic searches show a fallback link to Google’s JavaScript prompt. |
-| YouTube | Reader shows the title and description from page metadata. Streaming playback is pending. |
+| YouTube | Reader displayed a video’s title, duration, publication date, genre and description. Video playback is pending. |
 | Reddit | Reader found no visible text on the programming community page. |
 
 Phase 6 focuses on completing these tasks and comparing pages with Chrome. Desktop polish follows in Phase 7. [Live checks](PLAN.md#live-browsing-checks) · [Test results](REPORT.md#verification)

@@ -1,5 +1,17 @@
 namespace clox_engine
 
+test "node snapshots omit empty style sources and preserve authored attributes" {
+    let node = Node { parent: 1, tag: "p", text: "القاهرة" }
+    let compact = std.json.encode(node)
+    assert !compact.contains("classes") && !compact.contains("inline_style")
+    let restored = std.json.decode<Node>(compact)?
+    assert restored.text == node.text && restored.classes.is_empty() && restored.inline_style.is_empty()
+    node.classes = "article"
+    node.inline_style = "color:blue"
+    let authored = std.json.decode<Node>(std.json.encode(node))?
+    assert authored.classes == node.classes && authored.inline_style == node.inline_style
+}
+
 test "required controls use decoded options, multiline notes and form-scoped radio groups" {
     let doc = parse_local(r#"<form>
         <input type=radio name=a checked required><input type=radio name=a checked>

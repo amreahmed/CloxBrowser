@@ -170,6 +170,7 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
         parent: 0, tag: name.clone(), href: tag.href.clone(), rtl: tag.rtl, auto_dir: tag.auto_dir,
         id: tag.value("id"), classes: tag.value("class"), inline_style: tag.value("style"),
     }
+    if reader.allow_style && tag.has("align") { node.alignment(tag.value("align").trim_view()) }
     let form = parent_form(reader.tree.nodes, tree_parent)
     if name == "form" {
         if form != 0 { fail .UnsupportedHtml }

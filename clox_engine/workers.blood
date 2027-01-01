@@ -73,6 +73,15 @@ priv fn MessageClone.transfer(mut graph: MessageClone, data: ScriptValue, source
             fail .UnsupportedScript
         }
         let slot = graph.slots.get_view(id) ?? fail .UnsupportedScript
+        // Structured cloning copies only the RegExp's source and flags.
+        if object.regexp is .Some(re) {
+            graph.bytes += re.pattern.len() + re.flags.len()
+            if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
+            target[slot].regexp = .Some(re.clone())
+            target[slot].props.insert("lastIndex", .Number(0))
+            i += 1
+            continue
+        }
         target[slot].length = object.length
         for key in object.props.keys_view() {
             graph.bytes += key.len() + 16

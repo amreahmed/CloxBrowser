@@ -1,0 +1,71 @@
+namespace clox_engine
+
+// Only inert text from the document head is eligible for a Reader summary.
+struct PageMetadata {
+    title: str = "",
+    description: str = "",
+    og_description: str = "",
+    duration: str = "",
+    published: str = "",
+    genre: str = "",
+}
+
+// The whole-second subset of ISO 8601 used by media metadata. Bounding
+// each component also bounds the conversion to total seconds.
+priv fn media_duration(raw: str) -> str {
+    if !raw.starts_with("PT") || raw.len() == 2 { return "" }
+    let at = 2u64
+    let seconds = 0u64
+    for (unit, scale) in [("H", 3600u64), ("M", 60u64), ("S", 1u64)] {
+        let end = raw.skip_bytes(at, std.text.is_ascii_digit)
+        if !raw.matches_at(end, unit) { continue }
+        if end == at || end - at > 6 { return "" }
+        let value = std.num.parse_u64(raw[at..end]) ?? return ""
+        seconds += value * scale
+        at = end + 1
+    }
+    if at != raw.len() { return "" }
+    let clock = ""
+    if seconds >= 3600 {
+        clock.push("${seconds / 3600}:")
+        std.text.push_u64_pad_start(mut clock, seconds / 60 % 60, 2, std.text.Char(48))
+    } else {
+        clock.push_u64(seconds / 60)
+    }
+    clock.push(":")
+    std.text.push_u64_pad_start(mut clock, seconds % 60, 2, std.text.Char(48))
+    clock
+}
+
+fn PageMetadata.collect(mut metadata: PageMetadata, tag: WebTag) {
+    let raw = tag.raw("content")
+    if raw.is_empty() { return }
+    if metadata.description.is_empty() && tag.keyword("name") == "description" {
+        metadata.description = web_title(raw)
+    }
+    match tag.keyword("property") {
+        "og:title" if metadata.title.is_empty() => metadata.title = web_title(raw),
+        "og:description" if metadata.og_description.is_empty() => metadata.og_description = web_title(raw),
+        _ => {},
+    }
+    match tag.keyword("itemprop") {
+        "duration" if metadata.duration.is_empty() => metadata.duration = media_duration(web_title(raw)),
+        "datepublished" if metadata.published.is_empty() => {
+            let date = web_title(raw)
+            // Keep the publisher's date even when the timestamp crosses midnight in UTC.
+            if (try std.time.parse_date(date)) is .Ok(_) || (try std.time.parse_rfc3339(date)) is .Ok(_) {
+                metadata.published = date[..10].clone()
+            }
+        },
+        "genre" if metadata.genre.is_empty() => metadata.genre = web_title(raw),
+        _ => {},
+    }
+}
+
+fn PageMetadata.details(metadata: PageMetadata) -> str {
+    let parts: Vec<str> = []
+    if !metadata.duration.is_empty() { parts.push(metadata.duration.clone()) }
+    if !metadata.published.is_empty() { parts.push("Published ${metadata.published}") }
+    if !metadata.genre.is_empty() { parts.push(metadata.genre.clone()) }
+    std.text.join(parts, " · ")
+}

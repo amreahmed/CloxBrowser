@@ -1,5 +1,47 @@
 namespace clox_engine
 
+test "navigator properties and aliases are shared across scripts and tasks in the same realm" {
+    let doc = parse_local(r#"<script>
+        const api = window.navigator;
+        if (!('navigator' in window) || navigator !== api) throw 'identity';
+        if (typeof navigator.read !== 'function') {
+            navigator.read = function() { return this.language + '/' + this.languages[0]; };
+        }
+    </script><script>
+        function local(navigator) { return navigator.language; }
+        setTimeout(() => { document.title = api.read() + '/' + local({language:'ar'}); }, 1);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "en-US/en-US/ar"
+}
+
+test "delete evaluates a computed key once and leaves sparse array length intact" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        const parent = {items: ['A', 'B']};
+        const alias = parent.items;
+        const removed = delete parent.items[n++];
+        document.title = removed + '/' + (0 in alias) + '/' + alias.length + '/' + alias.join('-');
+        document.title += '/' + (delete alias.length) + '/' + (delete alias[0]) + '/' + n;
+    </script>"#)?
+    assert doc.title == "true/false/2/-B/false/true/1"
+}
+
+test "delete observes short circuiting and property changes roll back on exceptions" {
+    let doc = parse_local(r#"<script>
+        const obj = {value: 42};
+        let calls = 0;
+        false && delete obj.value;
+        const empty = null;
+        if (delete empty?.[calls++]) document.title = calls;
+        setTimeout(() => { delete obj.value; throw 'stop'; }, 1);
+        setTimeout(() => { document.title += '/' + obj.value + '/' + (delete /x/g.lastIndex); }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "0/42/false"
+}
+
 test "language templates parse nested substitutions, escapes and multiline text" {
     let doc = parse_local(r#"<script>
         function label(name) { return `Hello ${name ?? 'guest'}`; }

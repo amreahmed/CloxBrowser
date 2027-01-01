@@ -1,0 +1,221 @@
+namespace clox_engine
+
+// Script indices count UTF-16 code units, while Blood strings require UTF-8
+// scalar boundaries. An index between the halves of a pair has no byte offset.
+fn utf16_length(input: str) -> u64 {
+    let count = 0u64
+    for c in input.chars() {
+        count += if c > 65535 { 2u64 } else { 1u64 }
+    }
+    count
+}
+
+fn utf16_offset(input: str, index: u64) -> Option<u64> {
+    let count = 0u64
+    for (offset, c) in input.char_indices() {
+        if count == index { return .Some(offset) }
+        count += if c > 65535 { 2u64 } else { 1u64 }
+        if count > index { return .None }
+    }
+    if count == index { .Some(input.len()) } else { .None }
+}
+
+priv fn string_character(input: str, index: u64, code: bool) -> ScriptValue fails { RenderError } {
+    if index >= input.len() { return .Undefined }
+    let at = 0u64
+    for c in input.chars() {
+        if c > 65535 {
+            if index == at || index == at + 1 {
+                // A lone surrogate can be returned as a number only.
+                if !code { fail .UnsupportedScript }
+                let pair = (c - 65536).to_i64()
+                if index == at { return .Number(0xd800 + pair / 1024) }
+                return .Number(0xdc00 + pair % 1024)
+            }
+            at += 2
+        } else {
+            if index == at {
+                if code { return .Number(c.to_i64()) }
+                let text = ""
+                text.push_scalar(c)
+                return .Text(move text)
+            }
+            at += 1
+        }
+    }
+    .Undefined
+}
+
+fn ScriptObject.string_key(object: ScriptObject, key: str) -> bool {
+    let .Some(.Text(input)) = object.boxed else { return false }
+    if key == "length" { return true }
+    let index = std.num.parse_u64(key) ?? return false
+    key == "$index" && index < utf16_length(input)
+}
+
+fn string_property(input: str, key: str) -> ScriptValue fails { RenderError } {
+    if key == "length" { return .Number(utf16_length(input).to_i64()) }
+    let index = std.num.parse_u64(key) ?? return .Undefined
+    if key != "$index" { return .Undefined }
+    string_character(input, index, false)?
+}
+
+fn Script.string_static(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    if s.name()? != "fromCharCode" || !s.take('(')? { fail .UnsupportedScript }
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    let text = ""
+    let high = 0u32
+    for value in move args {
+        let unit = s.primitive(move value).int32()?.to_u16().to_u32()
+        if high != 0 {
+            if unit < 0xdc00 || unit > 0xdfff { fail .UnsupportedScript }
+            text.push_scalar(0x10000 + (high - 0xd800) * 1024 + unit - 0xdc00)
+            high = 0
+        } else if unit >= 0xd800 && unit <= 0xdbff {
+            high = unit
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            fail .UnsupportedScript
+        } else {
+            text.push_scalar(unit)
+        }
+    }
+    if high != 0 { fail .UnsupportedScript }
+    .Text(move text)
+}
+
+priv fn string_index(value: ScriptValue, fallback: i64 = 0) -> i64 fails { RenderError } {
+    if value is .Undefined { return fallback }
+    let number = value.numeric()?
+    if number.is_nan() { return 0 }
+    number.trunc().to_i64()
+}
+
+priv fn string_range(input: str, key: str, first: ScriptValue, second: ScriptValue)
+        -> ScriptValue fails { RenderError } {
+    let length = utf16_length(input).to_i64()
+    let start = string_index(first)?
+    let end = string_index(second, length)?
+    if key != "substring" && start < 0 { start += length }
+    if key == "slice" && end < 0 { end += length }
+    start = std.num.clamp(start, 0, length)
+    end = std.num.clamp(end, 0, length)
+    if key == "substr" { end = std.num.min(start + end, length) }
+    if key == "substring" && start > end { std.mem.swap(mut start, mut end) }
+    if start >= end { return .Text("") }
+    let begin = utf16_offset(input, start.to_u64()) ?? fail .UnsupportedScript
+    let stop = utf16_offset(input, end.to_u64()) ?? fail .UnsupportedScript
+    .Text(input[begin..stop].clone())
+}
+
+priv fn string_search(input: str, key: str, needle: str, second: ScriptValue)
+        -> ScriptValue fails { RenderError } {
+    let length = utf16_length(input).to_i64()
+    let fallback = if key == "endsWith" { length } else { 0i64 }
+    let index = std.num.clamp(string_index(second, fallback)?, 0, length)
+    if needle.is_empty() {
+        if key == "indexOf" { return .Number(index) }
+        return .Boolean(true)
+    }
+    let position = utf16_offset(input, index.to_u64())
+    if key == "startsWith" || key == "endsWith" {
+        let offset = position ?? return .Boolean(false)
+        if key == "startsWith" { return .Boolean(input[offset..].starts_with(needle)) }
+        return .Boolean(input[..offset].ends_with(needle))
+    }
+    // No well-formed needle starts inside a surrogate pair.
+    let start = position ?? (utf16_offset(input, index.to_u64() + 1) ?? fail .UnsupportedScript)
+    let found = input.find_sub_in(start, input.len(), needle)
+    if key == "includes" { return .Boolean(found is .Some(_)) }
+    let at = found ?? return .Number(-1)
+    .Number(utf16_length(input[..at]).to_i64())
+}
+
+// String.search always starts at zero and preserves the argument's lastIndex.
+priv fn Script.search_pattern(mut s: Script, input: str, move argument: ScriptValue)
+        -> ScriptValue fails { RenderError } {
+    let pattern = ""
+    let flags = ""
+    if argument is .Object(id) && s.objects[id].regexp is .Some(re) {
+        if s.objects[id].props.get_view("exec") is .Some(exec) && exec.callable() { fail .UnsupportedScript }
+        pattern = re.pattern.clone()
+        flags = re.flags.clone()
+    } else if !(argument is .Undefined) {
+        pattern = s.primitive(move argument).as_text()
+    }
+    s.charge_match(pattern, input)?
+    let result = try match_pattern(pattern, flags, input, 0)
+    if result is .Err(.ScriptSyntax) { return s.raise("SyntaxError", "SyntaxError")? }
+    let .Some((at, _)) = result? else { return .Number(-1) }
+    .Number(utf16_length(input[..at]).to_i64())
+}
+
+priv fn Script.split_string(mut s: Script, input: str, move separator: ScriptValue, limit: ScriptValue)
+        -> ScriptValue fails { RenderError } {
+    let maximum = if limit is .Undefined { 4294967295u64 } else { limit.int32()?.to_u32().to_u64() }
+    let single = separator is .Undefined
+    let delimiter = separator.as_text()
+    let parts: Vec<ScriptValue> = []
+    let start = 0u64
+    while parts.len() < maximum {
+        if delimiter.is_empty() && start == input.len() { break }
+        if parts.len() >= 256 { fail .Limit }
+        let end = if single {
+            input.len()
+        } else if delimiter.is_empty() {
+            let next = std.text.decode_char(input, start)
+            if next.c > 65535 { fail .UnsupportedScript }
+            start + next.len
+        } else {
+            input.find_from(delimiter, start) ?? input.len()
+        }
+        parts.push(.Text(input[start..end].clone()))
+        if end == input.len() { break }
+        start = end + delimiter.len()
+    }
+    s.construct_array(move parts)?
+}
+
+fn Script.string_method(mut s: Script, doc: Document, input: str, key: str) -> ScriptValue fails { RenderError } {
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    if key == "toString" || key == "toUpperCase" || key == "toLowerCase" {
+        let text = match key {
+            "toUpperCase" => std.text.upper(input),
+            "toLowerCase" => std.text.lower(input),
+            _ => input.clone(),
+        }
+        let result = ScriptValue.Text(move text)
+        s.charge(result)?
+        return result
+    }
+    if key == "match" || key == "replace" {
+        return s.regexp_string_method(input, key, move args)?
+    }
+    let argument = args.try_remove(0) ?? ScriptValue.Undefined
+    if key == "search" { return s.search_pattern(input, move argument)? }
+    if argument is .Object(id) && s.objects[id].regexp is .Some(_) {
+        if key == "startsWith" || key == "endsWith" || key == "includes" {
+            return s.raise("TypeError", "TypeError")?
+        }
+        if key == "split" { fail .UnsupportedScript }
+    }
+    let first = s.primitive(move argument)
+    let second = s.primitive(args.try_remove(0) ?? ScriptValue.Undefined)
+    match key {
+        "charAt" | "charCodeAt" => {
+            let index = string_index(first)?
+            let value = string_character(input, index.to_u64(), key == "charCodeAt")?
+            if !(value is .Undefined) { return value }
+            if key == "charAt" { .Text("") } else { .NaN }
+        },
+        "slice" | "substring" | "substr" => {
+            let result = string_range(input, key, first, second)?
+            s.charge(result)?
+            result
+        },
+        "indexOf" | "includes" | "startsWith" | "endsWith" => string_search(input, key, first.as_text(), second)?,
+        "split" => s.split_string(input, move first, second)?,
+        _ => fail .UnsupportedScript,
+    }
+}

@@ -23,11 +23,14 @@ fn Script.take_keyword(mut s: Script, word: str) -> bool fails { RenderError } {
     true
 }
 
+// Keep argument vectors bounded for ordinary and constructed calls alike.
+priv const MAX_ARGUMENTS: u64 = 64
+
 fn Script.arguments(mut s: Script, doc: Document, consumed: u64 = 0) -> Vec<ScriptValue> fails { RenderError } {
     let args: Vec<ScriptValue> = []
     if !s.take(')')? {
         loop {
-            if consumed + args.len() >= 16 { fail .Limit }
+            if consumed + args.len() >= MAX_ARGUMENTS { fail .Limit }
             args.push(s.expression(doc)?)
             if s.take(')')? { break }
             if !s.take(',')? { fail .UnsupportedScript }
@@ -38,6 +41,32 @@ fn Script.arguments(mut s: Script, doc: Document, consumed: u64 = 0) -> Vec<Scri
 
 @derive(Copy, Eq)
 enum CallForm { Call, NewWithParens, NewWithoutParens }
+
+// Resolve every key on the original base before evaluating any arguments.
+// A constructed function receives a fresh object even when held in a map.
+fn Script.construct_member(mut s: Script, doc: Document, move callee: ScriptValue) -> ScriptValue fails { RenderError } {
+    while s.property_key(doc, false)? is .Some(key) {
+        callee = s.get_property(callee, key)?
+    }
+    if s.take_optional(.Window)? { fail .ScriptSyntax }
+    let args: Vec<ScriptValue> = if s.take('(')? { s.arguments(doc)? } else { [] }
+    if s.skipping() { return .Undefined }
+    s.construct_value(doc, move callee, move args)?
+}
+
+priv fn Script.construct_value(mut s: Script, doc: Document, move callee: ScriptValue, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    if callee is .RegExp { return s.construct_regexp(move args, true)? }
+    if callee is .ErrorType(kind) { return s.construct_error(kind, move args)? }
+    if !(callee is .Function { .. }) { return s.raise("TypeError", "TypeError")? }
+    s.charge(callee)?
+    let receiver = s.allocate_object(ScriptObject { props: Map.new() })?
+    let result = s.call_with_args(doc, move callee, move args, receiver.clone())?
+    match result {
+        .Undefined | .Null | .Boolean(_) | .Text(_) | .Number(_) | .Decimal(_) | .NaN => receiver,
+        _ => result,
+    }
+}
 
 fn Script.construct(mut s: Script, doc: Document, name: str, form: CallForm)
         -> ScriptValue fails { RenderError } {
@@ -56,15 +85,7 @@ fn Script.construct(mut s: Script, doc: Document, name: str, form: CallForm)
     let args: Vec<ScriptValue> = if form == .NewWithoutParens { [] } else { s.arguments(doc)? }
     if s.skipping() { return .Undefined }
     if move target is .Some(callee) {
-        if callee is .ErrorType(kind) { return s.construct_error(kind, move args)? }
-        if !(callee is .Function { .. }) { return s.raise("TypeError", "TypeError")? }
-        s.charge(callee)?
-        let receiver = s.allocate_object(ScriptObject { props: Map.new() })?
-        let result = s.call_with_args(doc, move callee, move args, receiver.clone())?
-        return match result {
-            .Undefined | .Null | .Boolean(_) | .Text(_) | .Number(_) | .Decimal(_) | .NaN => receiver,
-            _ => result,
-        }
+        return s.construct_value(doc, move callee, move args)?
     }
     if name == "Array" { return s.construct_array(move args)? }
     if name == "Worker" && with_new {
@@ -98,7 +119,7 @@ fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails {
     if (try s.binding(name)) is .Ok(binding) {
         // Ordinary functions can refer to bindings declared or reassigned
         // later. Keep the pre-registration checks for inline callbacks.
-        if s.mode == .CheckCallback && !binding.value.callable() && !(binding.value is .Undefined) {
+        if s.mode == .CheckCallback && !s.hoist_scan && !binding.value.callable() && !(binding.value is .Undefined) {
             fail .UnsupportedScript
         }
         if name == "eval" && binding.value is .Eval {
@@ -116,7 +137,7 @@ fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails {
     if name == "Boolean" || name == "String" || name == "Number" || name == "Object" || name == "Array" {
         return s.construct(doc, name, .Call)?
     }
-    if !s.skipping() || s.mode == .CheckCallback { fail .UnsupportedScript }
+    if !s.skipping() || (s.mode == .CheckCallback && !s.hoist_scan) { fail .UnsupportedScript }
     s.call(doc, .Undefined)?
 }
 
@@ -140,6 +161,8 @@ fn Script.call_with_args(mut s: Script, doc: Document, move callee: ScriptValue,
         -> ScriptValue fails { RenderError } {
     if callee is .ErrorType(kind) { return s.construct_error(kind, move args)? }
     if callee is .Eval { return s.eval_code(doc, move args, false)? }
+    if callee is .RegExp { return s.construct_regexp(move args, false)? }
+    if callee is .RegExpFn(method) { return s.regexp_call(doc, method, receiver, move args)? }
     if callee is .Resolver { target, reject } {
         let value = args.try_remove(0) ?? ScriptValue.Undefined
         s.resolve_once(target, reject, move value)?
@@ -179,14 +202,18 @@ fn Script.call_with_args(mut s: Script, doc: Document, move callee: ScriptValue,
 @derive(Copy, Eq)
 enum FunctionForm { Declaration, Expression }
 
-priv fn Script.function_decl(mut s: Script, doc: Document) fails { RenderError } {
+priv fn Script.bind_function(mut s: Script, move name: str, move value: ScriptValue) fails { RenderError } {
+    s.charge(value)?
+    let binding = Binding { constant: true, variable: true, value: move value }
+    s.declare_name(move name, move binding, true, false)?
+}
+
+priv fn Script.function_decl(mut s: Script, doc: Document, bound: bool) fails { RenderError } {
     let name = s.name()?
     let value = s.function_literal(doc, name, .Declaration)?
-    if !s.skipping() || s.mode.checking() {
-        s.charge(value)?
-        let binding = Binding { constant: true, variable: true, value: move value }
-        s.declare_name(move name, move binding, true, false)?
-    }
+    // Check bodies in source order so callback validation observes the
+    // ordinary bindings, even when the declaration was available on entry.
+    if !bound && (!s.skipping() || s.mode.checking()) { s.bind_function(move name, move value)? }
 }
 
 fn Script.function_literal(mut s: Script, doc: Document, name: str, form: FunctionForm)
@@ -195,7 +222,7 @@ fn Script.function_literal(mut s: Script, doc: Document, name: str, form: Functi
     let params: Vec<str> = []
     if !s.take(')')? {
         loop {
-            if params.len() >= 16 { fail .Limit }
+            if params.len() >= MAX_ARGUMENTS { fail .Limit }
             let param = s.name()?
             if reserved_name(param) || params.contains(param) { fail .UnsupportedScript }
             params.push(move param)
@@ -235,13 +262,14 @@ fn Script.function_literal(mut s: Script, doc: Document, name: str, form: Functi
     value
 }
 
-priv fn declare_binding(mut bindings: Map<str, Binding>, move name: str, move binding: Binding, initialized: bool) fails { RenderError } {
+priv fn declare_binding(mut bindings: Map<str, Binding>, move name: str, move binding: Binding,
+                        initialized: bool, limit: u64) fails { RenderError } {
     if bindings.get_view(name) is .Some(old) {
         if !binding.variable || !old.variable || binding.constant || old.constant { fail .UnsupportedScript }
         if !initialized { return }
-    } else if bindings.len() >= 64 {
-        // The implicit receiver is separate from the 64 user bindings.
-        if bindings.len() > 64 || !bindings.contains("this") { fail .Limit }
+    } else if bindings.len() >= limit {
+        // The implicit receiver is separate from the user bindings.
+        if bindings.len() > limit || !bindings.contains("this") { fail .Limit }
     }
     bindings.insert(move name, move binding)
 }
@@ -279,7 +307,8 @@ priv fn Script.declare_name(mut s: Script, move name: str, move binding: Binding
                             initialized: bool, hoist: bool) fails { RenderError } {
     let target: Option<u64> = if hoist { s.var_block } else if s.scope != 0 { .Some(s.frame_index()?) } else { .None }
     if target is .Some(frame) {
-        declare_binding(mut s.timers.scopes[frame].bindings, move name, move binding, initialized)?
+        let limit = if s.web_checks_left is .Some(_) { 256u64 } else { 64u64 }
+        declare_binding(mut s.timers.scopes[frame].bindings, move name, move binding, initialized, limit)?
     } else {
         s.declare_global(move name, move binding, initialized)?
     }
@@ -386,8 +415,29 @@ priv fn Script.next_iteration(mut s: Script, frame: u64) -> u64 fails { RenderEr
     s.open_scope(move bindings)?
 }
 
+priv fn Script.for_in(mut s: Script, doc: Document) -> bool fails { RenderError } {
+    let keyword = if s.take_keyword("var")? { "var" }
+        else if s.take_keyword("let")? { "let" }
+        else if s.take_keyword("const")? { "const" }
+        else { "" }
+    let .Ok(name) = try s.name() else { return false }
+    if !s.take_keyword("in")? { return false }
+    if reserved_name(name) { fail .ScriptSyntax }
+    if keyword == "var" && (!s.skipping() || s.mode.checking()) {
+        let binding = Binding { constant: false, variable: true, value: .Undefined }
+        s.declare_name(name.clone(), move binding, false, true)?
+    }
+    let source = s.sequence(doc)?
+    if !s.take(')')? { fail .ScriptSyntax }
+    s.enumerate_properties(doc, source, name, keyword)?
+    true
+}
+
 priv fn Script.for_loop(mut s: Script, doc: Document) fails { RenderError } {
     if !s.take('(')? { fail .UnsupportedScript }
+    let start = s.at
+    if s.for_in(doc)? { return }
+    s.at = start
     let frame = s.open_scope(Map.new())?
     if !s.take(';')? {
         s.expression_statement(doc)?
@@ -531,7 +581,7 @@ priv fn Script.switch_statement(mut s: Script, doc: Document) fails { RenderErro
     s.nesting -= 1
 }
 
-priv fn Script.command(mut s: Script, doc: Document) fails { RenderError } {
+priv fn Script.command(mut s: Script, doc: Document, functions_bound: bool = false) fails { RenderError } {
     s.step()?
     if s.source.matches_at(s.at, "{") { return s.branch(doc, true)? }
     if s.take_keyword("try")? { return s.try_catch(doc)? }
@@ -575,7 +625,7 @@ priv fn Script.command(mut s: Script, doc: Document) fails { RenderError } {
         s.for_loop(doc)?
         return s.end_target()?
     }
-    if s.take_keyword("function")? { return s.function_decl(doc)? }
+    if s.take_keyword("function")? { return s.function_decl(doc, functions_bound)? }
     if s.take_keyword("break")? { return s.break_statement()? }
     if s.take_keyword("throw")? {
         if s.restricted_statement_end()? { fail .ScriptSyntax }
@@ -596,10 +646,71 @@ priv fn Script.command(mut s: Script, doc: Document) fails { RenderError } {
     if !s.take(';')? && s.at < s.source.len() && s.source.byte(s.at) != '}' { fail .UnsupportedScript }
 }
 
-fn Script.statements_until(mut s: Script, doc: Document, brace: bool) fails { RenderError } {
+// Use the statement grammar to distinguish declarations from expressions,
+// comments, literals and nested blocks. This pass only discovers names and
+// bodies. The executing parser still checks and charges every statement.
+priv fn Script.find_functions(mut s: Script, doc: Document, brace: bool)
+        -> Vec<(str, ScriptValue)> fails { RenderError } {
+    let functions: Vec<(str, ScriptValue)> = []
     loop {
         if s.take(';')? { continue }
         if s.at == s.source.len() || (brace && s.source.byte(s.at) == '}') { break }
-        s.command(doc)?
+        if s.take_keyword("function")? {
+            if functions.len() >= 64 { fail .Limit }
+            s.step()?
+            let name = s.name()?
+            let value = s.function_literal(doc, name, .Declaration)?
+            functions.push((move name, move value))
+        } else {
+            s.command(doc)?
+        }
+    }
+    functions
+}
+
+priv fn Script.hoist_functions(mut s: Script, doc: Document, brace: bool) -> bool fails { RenderError } {
+    // Ordinary function checks already defer name lookup until dispatch.
+    // Inline callbacks validate their direct calls during registration.
+    if s.hoist_scan || (s.skipping() && s.mode != .CheckCallback) { return false }
+    // A braced callback owns its var frame. A nested branch opens a
+    // separate lexical frame and keeps its declarations inside that block.
+    if brace && !(s.var_block is .Some(frame) && s.timers.scopes[frame].id == s.scope) { return false }
+    // Anonymous function expressions are common in pages without declarations.
+    let at = s.at
+    loop {
+        let start = s.source.find_from("function", at) ?? return false
+        at = s.source.skip_bytes(start + 8, std.text.is_ascii_space)
+        if at < s.source.len() && s.source.byte(at) != '(' { break }
+    }
+    let empty: Map<str, Binding> = Map.new()
+    let scan = Script {
+        source: std.mem.take(mut s.source), at: s.at, mode: s.mode, worker_id: s.worker_id,
+        globals: empty, bindings: Map.new(), locals: Map.new(), writes: Map.new(), listeners: [],
+        skip_effects: true, hoist_scan: true, statements: s.statements, web_checks_left: s.web_checks_left,
+        bytes_left: s.bytes_left, nesting: s.nesting, depth: s.depth, calls: s.calls,
+    }
+    let result = try scan.find_functions(doc, brace)
+    s.source = move scan.source
+    // Skipped receivers can lack type-specific syntax (such as worker
+    // handlers). Leave those programs to the ordinary parser on ambiguity.
+    let .Ok(functions) = move result else { return false }
+    if functions.is_empty() { return false }
+    let scope = s.capture_scope()?
+    for (name, value) in move functions {
+        let .Function { params, body, .. } = move value else { fail .UnsupportedScript }
+        if s.functions == std.u64.MAX { fail .Limit }
+        s.functions += 1
+        let bound = ScriptValue.Function { id: s.functions, scope, params: move params, body: move body }
+        s.bind_function(move name, move bound)?
+    }
+    true
+}
+
+fn Script.statements_until(mut s: Script, doc: Document, brace: bool) fails { RenderError } {
+    let functions_bound = s.hoist_functions(doc, brace)?
+    loop {
+        if s.take(';')? { continue }
+        if s.at == s.source.len() || (brace && s.source.byte(s.at) == '}') { break }
+        s.command(doc, functions_bound)?
     }
 }

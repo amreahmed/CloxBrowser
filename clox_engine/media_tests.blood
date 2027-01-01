@@ -2,6 +2,18 @@ namespace clox_engine
 
 priv const STRIP: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAD0lEQVR4nGP4z8DwHwgbABB5A359Y87XAAAAAElFTkSuQmCC"
 
+test "direct image documents paint one decoded image and never parse markup" {
+    let doc = image_document(STRIP)
+    assert doc.title == "Image (2 × 1)" && doc.labels[0].name == doc.title
+    assert doc.media.len() == 1 && doc.media[0].node == 2
+    let page = layout(doc, web_styles(doc)?, 128, 48)?
+    assert page.items.len() == 1 && page.items[0] is .Image { width: 2, height: 1, .. }
+    for invalid in ["data:image/png;base64,AAAA", "<script>document.title='Wrong'</script>"] {
+        let empty = image_document(invalid)
+        assert empty.nodes.len() == 3 && empty.title.is_empty() && empty.media.is_empty()
+    }
+}
+
 test "linked image preserves intrinsic aspect ratio and blends clipped RGBA at device scale" {
     let doc = parse_local("<a href='test.html'><img width='4' src='${STRIP}' alt='Strip'></a>")?
     assert doc.media.len() == 1 && doc.media[0].width == 2 && doc.media[0].height == 1

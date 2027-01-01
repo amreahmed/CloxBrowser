@@ -30,19 +30,18 @@ fn Script.raise(mut s: Script, kind: str, name: str) -> ScriptValue fails { Rend
     .Undefined
 }
 
-fn Script.try_catch(mut s: Script, doc: Document) fails { RenderError } {
+priv fn Script.exception_block(mut s: Script, doc: Document, enabled: bool) fails { RenderError } {
     s.skip()?
     if !s.source.matches_at(s.at, "{") { fail .ScriptSyntax }
-    let active = !s.skipping()
-    s.branch(doc, true)?
-    if !s.take_keyword("catch")? { fail .UnsupportedScript }
+    s.branch(doc, enabled)?
+}
+
+priv fn Script.catch_block(mut s: Script, doc: Document, active: bool) fails { RenderError } {
     let name = ""
     if s.take('(')? {
         name = s.name()?
         if reserved_name(name) || !s.take(')')? { fail .ScriptSyntax }
     }
-    s.skip()?
-    if !s.source.matches_at(s.at, "{") { fail .ScriptSyntax }
     let caught = active && s.thrown is .Some(_)
     let bindings: Map<str, Binding> = Map.new()
     if caught {
@@ -50,8 +49,31 @@ fn Script.try_catch(mut s: Script, doc: Document) fails { RenderError } {
         if !name.is_empty() { bindings.insert(move name, Binding { constant: false, value: move value }) }
     }
     let frame = s.open_scope(move bindings)?
-    s.branch(doc, caught)?
+    s.exception_block(doc, caught)?
     s.leave_scope(frame)?
+}
+
+fn Script.try_catch(mut s: Script, doc: Document) fails { RenderError } {
+    let active = !s.skipping()
+    s.exception_block(doc, true)?
+    let has_catch = s.take_keyword("catch")?
+    if has_catch { s.catch_block(doc, active)? }
+    if !s.take_keyword("finally")? {
+        if !has_catch { fail .ScriptSyntax }
+        return
+    }
+    if !active { return s.exception_block(doc, false)? }
+    // Suspend the pending completion so finally can run. A return, throw
+    // or break escaping that block supersedes the original completion.
+    let returned = s.returned.take()
+    let thrown = s.thrown.take()
+    let target = s.break_at.take()
+    s.exception_block(doc, true)?
+    if !s.skipping() {
+        s.returned = move returned
+        s.thrown = move thrown
+        s.break_at = target
+    }
 }
 
 // Only direct calls inherit the caller's lexical scope. Both forms share

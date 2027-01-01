@@ -1,0 +1,63 @@
+namespace clox_engine
+
+// Array-index names precede ordinary strings. Map keys keep insertion
+// order, including overwrites, so each ordinary key gets its original rank.
+priv fn ScriptObject.enumeration_keys(object: ScriptObject, mut budget: u64)
+        -> Vec<(u64, str)> fails { RenderError } {
+    let keys: Vec<(u64, str)> = []
+    for key in object.props.keys_view() {
+        if object.regexp is .Some(_) && key == "lastIndex" { continue }
+        if !object.exception.is_empty() && (key == "name" || key == "message") { continue }
+        if key.len() + 1 > budget { fail .Limit }
+        budget -= key.len() + 1
+        let rank = 4294967295u64 + keys.len()
+        let index = std.num.parse_u64(key) ?? 4294967295u64
+        if index < 4294967295 && key == "$index" { rank = index }
+        keys.push((rank, key.clone()))
+    }
+    keys.sort_by { a, b => a.0.cmp(b.0) }
+    keys
+}
+
+fn Script.enumerate_properties(mut s: Script, doc: Document, source: ScriptValue, name: str, keyword: str)
+        fails { RenderError } {
+    let keys: Vec<(u64, str)> = []
+    let count = 0u64
+    if !s.skipping() {
+        if source is .Object(id) {
+            keys = s.objects[id].enumeration_keys(mut s.bytes_left)?
+            count = keys.len()
+        } else if source is .Text(text) {
+            count = utf16_length(text)
+        } else if source is .Window || source is .Element(_) || source is .Elements(_) || source is .Event(_) {
+            fail .UnsupportedScript
+        }
+    }
+    if count == 0 {
+        s.step()?
+        return s.branch(doc, false)?
+    }
+    let start = s.at
+    for i in 0..count {
+        s.step()?
+        // Snapshot the keys once, then observe deletions before each visit.
+        let key = if source is .Object(id) {
+            let key = std.mem.take(mut keys[i].1)
+            if !s.objects[id].props.contains(key) { continue }
+            key
+        } else { "$i" }
+        let value = ScriptValue.Text(move key)
+        let frame: Option<u64> = .None
+        if keyword == "let" || keyword == "const" {
+            let bindings: Map<str, Binding> = Map.new()
+            bindings.insert(name.clone(), Binding { constant: keyword == "const", value: move value })
+            frame = .Some(s.open_scope(move bindings)?)
+        } else {
+            s.assign_binding(name.clone(), move value)?
+        }
+        s.at = start
+        s.branch(doc, true)?
+        if frame is .Some(index) { s.leave_scope(index)? }
+        if s.skipping() { break }
+    }
+}

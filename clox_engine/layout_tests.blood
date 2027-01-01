@@ -192,6 +192,48 @@ test "controls keep padded keyboard targets offscreen and visible hit boxes in d
     assert bottom.items[0] == Draw.Rect { x: 0, y: 50, width: 52, height: 24, color: styles[4].background }
 }
 
+test "center aligns images and controls while field values use their own alignment" {
+    let form = "<form><input value='A' style='width:24px'><button>Go</button></form>"
+    let source = "<body><center><div><img src='${STRIP}' width='24'></div>$form</center></body>"
+    for doc in [parse_local(source)?, prepare_web(source)?.doc] {
+        let styles = web_styles(doc)?
+        let page = layout(doc, styles, 120, 180)?
+        assert page.items[0] is .Image { x: 48, width: 24, .. }
+        let field = page.controls[0]
+        assert field.x == 40 && field.width == 40
+        assert page.input_items(field.node)[0] is .Glyph { x: 48, .. }
+        assert page.controls[1].x == 46 && page.controls[1].width == 28
+        let narrow = layout(doc, styles, 42, 180)?
+        assert narrow.controls[0].x == 8 && narrow.controls[0].width == 26
+    }
+}
+
+test "author alignment overrides center and grid items keep their assigned position" {
+    let doc = parse_local(r#"<center style="text-align:left"><button>Go</button></center>
+        <div style="text-align:center"><button>Go</button></div>
+        <div style="display:grid;text-align:center"><button>Go</button></div>"#)?
+    let page = layout(doc, compute_page_styles(doc)?, 120, 180)?
+    assert page.controls[0].x == 0
+    assert page.controls[1].x == 46
+    assert page.controls[2].x == 0
+}
+
+test "table alignment hints precede CSS and fixed button heights include padding" {
+    let page = prepare_web(r#"<style>td.end { text-align:right }</style>
+        <table><tr><td align="CENTER"><button style="height:30px;margin:0;color:#111">Go</button></td>
+        <td align="left" class="end"><a href="/help">Help</a></td></tr></table>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    let wide = layout(doc, styles, 120, 100)?
+    assert wide.controls[0].x == 46 && wide.controls[0].height == 30
+    assert wide.items[0] is .Rect { color: 0xe6e8ecff, .. }
+    assert wide.items[1] is .Glyph { x: 54, y: 19, code: 'G', color: 0x111111ff, .. }
+    assert wide.items[3] is .Glyph { x: 88, y: 38, code: 'H', .. }
+    let narrow = layout(doc, styles, 39, 100)?
+    assert narrow.controls[0].height == 38
+    assert narrow.links[1].top == 46
+}
+
 test "input preserves spaces and tracks a UTF-8 caret within a fixed width" {
     let doc = parse_local("<input value='ABé D' style='width:18px;padding:2px;margin:0'>")?
     let styles = compute_page_styles(doc)?

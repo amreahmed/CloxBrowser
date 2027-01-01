@@ -1,0 +1,91 @@
+namespace clox_engine
+
+test "hoisted script declarations expose one function before and after their source position" {
+    let doc = parse_local(r#"<script>
+        const saved = twice;
+        let calls = 0;
+        document.title = twice(20) + '/' + window.twice(1);
+        function twice(n) { calls++; return n + n; }
+        document.title += '/' + calls + '/' + (saved === twice);
+    </script>"#)?
+    assert doc.title == "40/2/2/true"
+}
+
+test "hoisted functions after return retain the correct invocation and shadow globals" {
+    let doc = parse_local(r#"<script>
+        function next() { return 'outer'; }
+        const a = make(4);
+        const b = make(8);
+        function make(n) {
+            return next;
+            function next() { return ++n; }
+        }
+        document.title = a() + '/' + b() + '/' + a() + '/' + next();
+    </script>"#)?
+    assert doc.title == "5/9/6/outer"
+}
+
+test "hoisting leaves named expressions, blocks, comments and later scripts private" {
+    let doc = parse_local(r#"<script>
+        // function comment() {}
+        const text = 'function literal() {}';
+        const call = function local() { return nested(); };
+        if (false) { function inactive() {} }
+        { function block() {} }
+        document.title = (window.local === undefined && window.comment === undefined
+            && window.literal === undefined && window.inactive === undefined
+            && window.block === undefined && window.later === undefined);
+        function nested() { return 'ok'; }
+        document.title += '/' + call();
+    </script><script>function later() {}</script>"#)?
+    assert doc.title == "true/ok"
+}
+
+test "hoisted timer functions roll back failed writes and retain callback checks" {
+    let doc = parse_local(r#"<title>Before</title><script>
+        let count = 1;
+        setTimeout(() => { update(); throw 'stop'; }, 1);
+        setTimeout(() => { document.title = count; }, 2);
+        function update() { document.title = 'wrong'; count++; }
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    assert doc.title == "Before"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "1"
+    for source in [
+        "setTimeout(() => { absent(); }, 1); function other() {}",
+        "read(); function read() { return 1; missing(,); }",
+        "read(); let read; function read() {}",
+    ] {
+        assert (try parse_local("<script>$source</script>")) is .Err(_)
+    }
+}
+
+test "hoisted declarations belong to each timer and inline promise executor" {
+    let doc = parse_local(r#"<script>
+        new Promise(resolve => {
+            resolve(read());
+            function read() { return 'promise'; }
+        }).then(value => { document.title = value; });
+        setTimeout(() => {
+            document.title += '/' + read();
+            function read() { return 'timer'; }
+        }, 1);
+        function read() { return 'outer'; }
+    </script>"#)?
+    assert doc.title == "promise"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "promise/timer"
+    let other = parse_local(r#"<script>
+        setTimeout(() => { document.title = late(); function late() { return 42; } }, 1);
+    </script>"#)?
+    let _ = run_task(mut other, .Timer, 1)?
+    assert other.title == "42"
+}
+
+test "hoisted declarations retain the 256 step budget without charging discovery twice" {
+    let blocks = "{}".repeat(253)
+    let source = "${blocks}document.title = typeof read; function read() { return 1; }"
+    assert parse_local("<script>$source</script>")?.title == "function"
+    assert (try parse_local("<script>${source}{}</script>")) is .Err(.Limit)
+}

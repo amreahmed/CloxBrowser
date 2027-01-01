@@ -1,0 +1,90 @@
+namespace clox_engine
+
+test "regexp global string match collects full words and resets lastIndex" {
+    let doc = parse_local(r#"<script>
+        const words = /(\S+)/g;
+        words.lastIndex = 5;
+        const items = '  first\tثاني\nthird'.match(words) || [];
+        const empty = '  '.match(words);
+        document.title = items.join('|') + '/' + items.length + '/' + words.lastIndex + '/' + empty;
+    </script>"#)?
+    assert doc.title == "first|ثاني|third/3/0/null"
+}
+
+test "regexp exec and single string matches expose indexed, optional and named captures" {
+    let doc = parse_local(r#"<script>
+        const re = /(?<word>[a-z]+)([0-9]+)?/g;
+        const hit = re.exec('🌐abc DEF');
+        const plain = 'one-two'.match('([a-z]+)-([a-z]+)');
+        document.title = hit.index + '/' + hit.groups.word + '/' + hit[2] + '/' + hit.input;
+        document.title += '/' + hit.length + '/' + re.lastIndex + '/' + plain.join(':');
+        document.title += '/' + re.exec('🌐abc DEF') + '/' + re.lastIndex;
+    </script>"#)?
+    assert doc.title == "2/abc/undefined/🌐abc DEF/3/5/one-two:one:two/null/0"
+}
+
+test "regexp indices use UTF-16 positions, sharing named pairs and omitting unmatched groups" {
+    let doc = parse_local(r#"<script>
+        const re = /(?<letter>é)(🌐)(x)?/du;
+        const hit = '🌐é🌐'.match(re);
+        const spans = hit.indices;
+        const same = spans[1] === spans.groups.letter;
+        document.title = spans[0].join('-') + '/' + spans[1].join('-') + '/' + spans[2].join('-');
+        document.title += '/' + spans[3] + '/' + same + '/' + 'a'.match(/a/dg).indices;
+    </script>"#)?
+    assert doc.title == "2-5/2-3/3-5/undefined/true/undefined"
+}
+
+test "regexp replace chains global literals and string search is literal" {
+    let doc = parse_local(r#"<script>
+        const plus = '-', slash = '_';
+        const data = 'a+/b/c+=+'.replace(/\+/g, plus).replace(/\//g, slash).replace(/=/g, '');
+        document.title = data + '/' + 'a.b.c'.replace('.', '[$&]') + '/' + 'x'.replace('', 'a');
+    </script>"#)?
+    assert doc.title == "a-_b_c--/a[.]b.c/ax"
+}
+
+test "regexp replacement tokens use the original input and numbered and named groups" {
+    let doc = parse_local(r#"<script>
+        const text = 'abz'.replace(/(?<letter>b)(c)?/, "[$$][$&][$`][$'][$<letter>][$2][$01][$10][$3]");
+        document.title = text + '/' + 'AaAa'.replace(/a/i, 7);
+    </script>"#)?
+    assert doc.title == r#"a[$][b][a][z][b][][b][b0][$3]z/7aAa"#
+}
+
+test "regexp global empty matches advance by scalar and sticky replace honors its starting offset" {
+    let doc = parse_local(r#"<script>
+        const empty = /(?:)/gu;
+        const re = /a/y;
+        re.lastIndex = 1;
+        document.title = 'b🌐'.replace(empty, '_') + '/' + 'é'.match(empty).length;
+        document.title += '/' + 'baa'.replace(re, 'x') + '/' + re.lastIndex;
+        document.title += '/' + 'b'.match(re) + '/' + re.lastIndex;
+    </script>"#)?
+    assert doc.title == "_b_🌐_/2/bxa/2/null/0"
+}
+
+test "regexp single results reserve properties for match metadata and indices" {
+    // The second alternative leaves its groups unmatched, so the /d case
+    // exercises the property budget independently of the object arena.
+    let groups = "(x)".repeat(251)
+    let doc = parse_local("<script>document.title = /a|$groups/d.exec('a').length + '/' + 'a'.match(/a|$groups(x)/).length;</script>")?
+    assert doc.title == "252/253"
+    assert (try parse_local("<script>/a|$groups(x)/d.exec('a');</script>")) is .Err(.Limit)
+    assert (try parse_local("<script>'a'.match(/a|$groups(x)(x)/);</script>")) is .Err(.Limit)
+}
+
+test "regexp repeated unterminated named substitutions preserve the literal suffix" {
+    let suffix = r#"$<"#.repeat(512)
+    let doc = parse_local("<script>document.title = 'aaa'.replace(/(?<x>a)/g, '$suffix').length;</script>")?
+    assert doc.title == "3072"
+}
+
+test "regexp repeated captures and substitution expansion stay within script limits" {
+    let full = "a".repeat(256)
+    let doc = parse_local("<script>document.title = '$full'.match(/a/g).length;</script>")?
+    assert doc.title == "256"
+    assert (try parse_local("<script>'$full'.match(/(?:)/g);</script>")) is .Err(.Limit)
+    let expansion = "z".repeat(2048)
+    assert (try parse_local("<script>'$full'.replace(/a/g, '$expansion');</script>")) is .Err(.Limit)
+}

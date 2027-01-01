@@ -1,5 +1,18 @@
 namespace clox_engine
 
+test "promise handlers can refer to declarations later in their enclosing function" {
+    let doc = parse_local(r#"<script>
+        function start(value) {
+            Promise.reject(value).catch(function(e) { show(e); });
+            function show(e) { document.title = e; }
+        }
+        start('ready');
+    </script>"#)?
+    assert doc.title == "ready"
+    let invalid = "<script>function start(){ Promise.resolve().then(() => absent()); } start();</script>"
+    assert (try parse_local(invalid)) is .Err(.UnsupportedScript)
+}
+
 test "microtasks drain in FIFO order between scripts and before a zero delay timer" {
     let doc = parse_local(r#"<script>
         let order = '';

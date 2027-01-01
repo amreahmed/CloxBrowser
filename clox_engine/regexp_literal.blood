@@ -1,0 +1,32 @@
+namespace clox_engine
+
+// Only an operand can start a literal. Keep the pattern's escapes intact
+// and treat a slash inside a character class as an ordinary character.
+fn Script.regexp_literal(mut s: Script) -> ScriptValue fails { RenderError } {
+    s.at += 1
+    let start = s.at
+    let in_class = false
+    let escaped = false
+    while s.at < s.source.len() {
+        let ch = std.text.decode_char(s.source, s.at)
+        if script_line_terminator(ch.c) { fail .ScriptSyntax }
+        if escaped { escaped = false }
+        else if ch.c == '\\' { escaped = true }
+        else if ch.c == '[' { in_class = true }
+        else if ch.c == ']' { in_class = false }
+        else if ch.c == '/' && !in_class {
+            let from = s.at + 1
+            s.at = s.source.skip_bytes(from) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '$' }
+            if s.source.matches_at(s.at, "\\") { fail .ScriptSyntax }
+            if s.at < s.source.len() && s.source.byte(s.at) >= 128 {
+                let next = std.text.decode_char(s.source, s.at)
+                if next.c != 0xfeff && !std.text.is_whitespace(next.c) { fail .ScriptSyntax }
+            }
+            let pattern = s.source[start..from - 1].clone()
+            let flags = s.source[from..s.at].clone()
+            return s.make_regexp(pattern, flags)?
+        }
+        s.at += ch.len
+    }
+    fail .ScriptSyntax
+}

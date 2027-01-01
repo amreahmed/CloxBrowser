@@ -1,0 +1,127 @@
+namespace clox_engine
+
+test "boxed text has immutable length and indices and permits method overrides" {
+    let doc = parse_local(r#"<script>
+        const box = new String('abc');
+        box.length = 0;
+        box[1] = 'changed';
+        if (1 in box && !(delete box[1])) {
+            document.title = box.slice(1) + '/' + box.length + '/' + box[1];
+        }
+        box.slice = function() { return this[2]; };
+        document.title += '/' + box.slice();
+    </script>"#)?
+    assert doc.title == "bc/3/b/c"
+}
+
+test "string searches use UTF-16 positions and clamp empty needles" {
+    let doc = parse_local(r#"<script>
+        const text = 'a🌐بcdب';
+        if (text.includes('ب', 2) && text.startsWith('ب', 3) && text.endsWith('🌐', 3)
+                && !text.startsWith('ب', 2) && !text.endsWith('🌐', 2) && text.includes('', Infinity)) {
+            document.title = [text.indexOf('ب', 2), text.indexOf('ب', '4.9'), text.indexOf('', Infinity),
+                text.indexOf('🌐', 2), text.indexOf('a', -1), 'undefined'.indexOf()].join();
+        }
+    </script>"#)?
+    assert doc.title == "3,6,7,-1,0,0"
+}
+
+test "string indexing and character methods distinguish missing positions and code units" {
+    let doc = parse_local(r#"<script>
+        const text = 'a🌐ب';
+        if (text[3] === 'ب' && text[4] === undefined && text['03'] === undefined && text.charAt(-1) === '') {
+            document.title = [text.charAt(), text.charAt('3'), text.charAt(40), text.charCodeAt(1),
+                text.charCodeAt(2), text.charCodeAt(3), text.charCodeAt(-1), text.charCodeAt(4)].join();
+        }
+    </script>"#)?
+    assert doc.title == "a,ب,,55356,57104,1576,NaN,NaN"
+}
+
+test "string range methods distinguish relative and swapped indices" {
+    let doc = parse_local(r#"<script>
+        const text = 'a🌐بcd';
+        document.title = [text.slice(1, -1), text.slice(-2), text.slice(3, 1), text.substring(3, 1),
+            text.substring(-5, 1), text.substring(3, undefined), text.slice(-Infinity, Infinity),
+            text.substring(2, 2), text.slice(1, 3).length].join('|');
+    </script>"#)?
+    assert doc.title == "🌐بc|cd||🌐|a|بcd|a🌐بcd||2"
+}
+
+test "string split respects empty text, multi-character separators, limits and truncation" {
+    let doc = parse_local(r#"<script>
+        document.title = [''.split('').length, ''.split(',').length, 'a'.split(undefined, 0).length,
+            'ab'.split().length, 'a..b..'.split('..').join('/'), 'aبc'.split('', 2).join('/'),
+            'a:b'.split(':', -1).join('/'), 'abc'.split('', 4294967297).join('/')].join('|');
+    </script>"#)?
+    assert doc.title == "0|1|0|1|a/b/|a/ب|a/b|a"
+}
+
+test "string methods evaluate extra arguments, preserve user methods and skip inactive calls" {
+    let doc = parse_local(r#"<script>
+        let n = 0;
+        const obj = {slice: function (x) { return x + 1; }};
+        function part(s) { return s['slice'](1, 3, ++n); }
+        if (false) 'ignored'.slice(++n);
+        const missing = null;
+        missing?.slice(++n);
+        document.title = part('page').toString(++n) + obj.slice(n);
+    </script>"#)?
+    assert doc.title == "ag3"
+}
+
+test "string methods bound split output and reject lone surrogate strings" {
+    let many = "a".repeat(257)
+    let doc = parse_local("<script>document.title = '$many'.split('', 256).length;</script>")?
+    assert doc.title == "256"
+    assert (try parse_local("<script>'$many'.split('');</script>")) is .Err(.Limit)
+    for operation in ["slice(1)", "charAt(0)", "split('')"] {
+        assert (try parse_local("<script>'🌐'.$operation;</script>")) is .Err(.UnsupportedScript)
+    }
+}
+
+test "string prefix suffix and inclusion methods reject regular expressions" {
+    let doc = parse_local(r#"<script>
+        let caught = 0;
+        try { 'a'.startsWith(/a/); } catch(e) { if (e instanceof TypeError) caught++; }
+        try { 'a'.endsWith(/a/); } catch(e) { if (e instanceof TypeError) caught++; }
+        try { 'a'.includes(/a/); } catch(e) { if (e instanceof TypeError) caught++; }
+        if ('a/b/'.indexOf(/b/) === 1) document.title = caught;
+    </script>"#)?
+    assert doc.title == "3"
+    assert (try parse_local("<script>'a/b/'.split(/b/);</script>")) is .Err(.UnsupportedScript)
+}
+
+test "string search matches from zero with sticky and global patterns and keeps lastIndex" {
+    let doc = parse_local(r#"<script>
+        const hash = /#|$/g;
+        hash.lastIndex = 10;
+        const text = '🌐bc#d';
+        let error = '';
+        try { text.search('['); } catch (e) { error = e.name; }
+        document.title = [text.search(hash), hash.lastIndex, text.search(/c/y), text.search('b.'),
+            text.search(), text.search(/missing/), error].join();
+    </script>"#)?
+    assert doc.title == "4,10,-1,2,0,-1,SyntaxError"
+}
+
+test "string substr takes a length, with negative starts and case conversion" {
+    let doc = parse_local(r#"<script>
+        const url = 'HTTPS://é.x';
+        document.title = [url.substr(0, 6).toLowerCase(), url.substr(-3, 1).toUpperCase(),
+            url.substr(-3), url.substr(4, -1), url.substr(7, Infinity)].join('|');
+    </script>"#)?
+    assert doc.title == "https:|É|é.x||/é.x"
+}
+
+test "string fromCharCode wraps integers to 16 bits and combines surrogate pairs" {
+    let doc = parse_local(r#"<script>
+        let n = 64;
+        if (false) String.fromCharCode(n++);
+        document.title = String.fromCharCode(++n, '66', 65603.1, 0xd83c, 0xdf10) +
+            String.fromCharCode().length + String.fromCharCode(-1).charCodeAt(0);
+    </script>"#)?
+    assert doc.title == "ABC🌐065535"
+    for unit in ["0xd800", "0xdc00", "0xd800, 65"] {
+        assert (try parse_local("<script>String.fromCharCode($unit);</script>")) is .Err(.UnsupportedScript)
+    }
+}

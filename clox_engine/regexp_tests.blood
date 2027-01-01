@@ -1,0 +1,173 @@
+namespace clox_engine
+
+test "regexp test uses an overridden exec and checks its return type" {
+    let doc = parse_local(r#"<script>
+        const re = /a/;
+        re.exec = function(s) { return this === re && s === '2' ? {} : null; };
+        document.title = re.test('a') + '/' + re.test(2);
+        re.exec = function() { return 1; };
+        try { re.test('x'); } catch (e) { document.title += '/' + e.name; }
+    </script>"#)?
+    assert doc.title == "false/true/TypeError"
+}
+
+test "regexp literals can follow division, comments and return in function bodies" {
+    let doc = parse_local(r#"<script>
+        function score(text) {
+            return /^https?:\/\/[^/?#]+[/]docs\b/i.test(text) ? 12 : 0;
+        }
+        const result = score('HTTPS://example.org/docs/') / /* divisor */ /a/.test('a') / 3;
+        document.title = result + '/' + score('https://example.org/docs2');
+    </script>"#)?
+    assert doc.title == "4/0"
+}
+
+test "regexp lookahead and character classes distinguish URL schemes after whitespace" {
+    let doc = parse_local(r#"<script>
+        const url = /^\s*(?!javascript:)(?:[\w+.-]+:|[^:/?#]*(?:[/?#]|$))/i;
+        document.title = url.test('   jAvAsCrIPt:doSomething()') + '/' + url.test('   HTTPS://foo.com');
+    </script>"#)?
+    assert doc.title == "false/true"
+}
+
+test "regexp class shorthands beside a range dash require legacy mode" {
+    let doc = parse_local(r#"<script>
+        const names = /^[\w-.]+$/.test('abc-def.io') && /^[\w-:]+$/.test('abc-def:42');
+        const digits = /^[a-\d]+$/.test('a-42') && !/^[\d-a]+$/.test('Z');
+        if (names && digits && /^[a-z-\d]+$/u.test('a-42')) document.title = 'ok';
+    </script>"#)?
+    assert doc.title == "ok"
+    assert (try check_script_syntax(r#"/^[\d-a]+$/u;"#)) is .Err(.ScriptSyntax)
+    assert (try check_script_syntax(r#"/^[a-\d]+$/u;"#)) is .Err(.ScriptSyntax)
+}
+
+test "regexp whitespace, dots and line anchors follow JavaScript line terminators" {
+    let doc = parse_local(r#"<script>
+        const lines = !/^foo$/.test('foo\n') && /^foo$/m.test('\rfoo\u2028');
+        const dots = !/./.test('\u2029') && /./s.test('\u2029');
+        if (lines && dots && /^\s+$/.test('\ufeff\xa0')) document.title = 'ok';
+    </script>"#)?
+    assert doc.title == "ok"
+}
+
+test "regexp tests in dynamic web code honor the policy for string evaluation" {
+    let source = r#"<title>Static</title><script>
+        const code = ["/^(one|two)", "[0-9]+$/.test('two42')"].join('');
+        if ((0, eval)(code)) document.title = 'Matched';
+    </script>"#
+    assert finish_web(prepare_web(source)?, [], WebStorage {})?.title == "Matched"
+    let policy = clox_core.WebPolicy { eval_strings: false }
+    assert finish_web(prepare_web(source, policy)?, [], WebStorage {})?.title == "Static"
+}
+
+test "regexp constructor and function calls parse string escapes and coerce test arguments" {
+    let doc = parse_local(r#"<script>
+        const digits = new RegExp('^\\d+$');
+        const word = RegExp('^ready$', 'i');
+        if (digits.test(42) && !digits.test('4.2') && word.test('READY') && /^undefined$/.test()) {
+            document.title = 'ok';
+        }
+    </script>"#)?
+    assert doc.title == "ok"
+}
+
+test "regexp constructor aliases preserve identity, source and canonical flags" {
+    let doc = parse_local(r#"<script>
+        const Make = RegExp;
+        const re = new Make('a/b\n', 'ig');
+        const copy = new Make(re);
+        if (Make(re) === re && copy !== re && copy instanceof RegExp && copy.global && copy.ignoreCase) {
+            document.title = re.source + '|' + re.flags + '|' + copy.toString();
+        }
+    </script>"#)?
+    assert doc.title == r#"a\/b\n|gi|/a\/b\n/gi"#
+}
+
+test "regexp prototype test uses its call receiver and rejects an ordinary object" {
+    let doc = parse_local(r#"<script>
+        const re = /ready/i;
+        const check = RegExp.prototype.test;
+        if (check === re.test && check.call(re, 'READY')) {
+            try { RegExp.prototype.test.call({}, 'ready'); }
+            catch (error) { document.title = error.name; }
+        }
+    </script>"#)?
+    assert doc.title == "TypeError"
+}
+
+test "regexp constructor syntax errors are catchable and invalid literals fail before execution" {
+    let doc = parse_local(r#"<script>
+        try { new RegExp('('); } catch (error) { document.title = error.name; }
+        try { RegExp('a', 'gg'); } catch (error) { document.title += '/' + error.name; }
+    </script>"#)?
+    assert doc.title == "SyntaxError/SyntaxError"
+    assert (try check_script_syntax("try { /(/; } catch (error) {}")) is .Err(.ScriptSyntax)
+}
+
+test "regexp global matches share a UTF-16 lastIndex through aliases and reset on failure" {
+    let doc = parse_local(r#"<script>
+        const re = /a/g;
+        const alias = re;
+        const text = '🌐aéa';
+        const first = re.test(text);
+        document.title = first + '/' + alias.lastIndex;
+        alias.test(text);
+        document.title += '/' + re.lastIndex;
+        const third = re.test(text);
+        document.title += '/' + third + '/' + alias.lastIndex;
+    </script>"#)?
+    assert doc.title == "true/3/5/false/0"
+}
+
+test "regexp sticky matches start at lastIndex and ordinary tests leave it alone" {
+    let doc = parse_local(r#"<script>
+        const sticky = /a/y;
+        const plain = /a/;
+        plain.lastIndex = 8;
+        if (!sticky.test('ba') && plain.test('ba')) {
+            sticky.lastIndex = 1;
+            if (sticky.test('ba')) document.title = sticky.lastIndex + '/' + plain.lastIndex;
+        }
+    </script>"#)?
+    assert doc.title == "2/8"
+}
+
+test "regexp test skips inactive arguments and rolls back a failed timer's lastIndex" {
+    let doc = parse_local(r#"<script>
+        const re = /x/g;
+        let calls = 0;
+        false && re.test(++calls);
+        setTimeout(() => { re.test('xx'); throw 'cancel'; }, 1);
+        setTimeout(() => { re.test('xx'); document.title = calls + '/' + re.lastIndex; }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "0/1"
+}
+
+test "regexp worker clones preserve matching and reset lastIndex on both transfers" {
+    let doc = parse_local(r#"<script>
+        const re = /^ab/gi;
+        re.lastIndex = 4;
+        const w = new Worker("data:text/javascript,onmessage=e=>{if(e.data.test('AB')) postMessage(e.data);}");
+        w.onmessage = e => {
+            const reply = e.data;
+            if (reply !== re && reply.lastIndex === 0 && reply.test('Ab')) {
+                document.title = reply.lastIndex + '/' + re.lastIndex;
+            }
+        };
+        w.postMessage(re);
+    </script>"#)?
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "2/4"
+}
+
+test "regexp syntax rejects unclosed literals, invalid patterns and flags in inactive code" {
+    for literal in ["/unfinished", "/[a/", "/(/", "/a/ii", "/a/z", r#"/a\/"#] {
+        assert (try check_script_syntax("false && $literal;")) is .Err(.ScriptSyntax)
+    }
+    for newline in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+        assert (try check_script_syntax("function f() { return /a${newline}b/; }")) is .Err(.ScriptSyntax)
+        assert (try check_script_syntax("let re = /a\\${newline}b/;")) is .Err(.ScriptSyntax)
+    }
+}

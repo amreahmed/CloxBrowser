@@ -1,0 +1,224 @@
+namespace clox_engine
+
+// Retain spans into the original string. Overlapping captures and replacement
+// expansions are charged when their text is copied into a JavaScript value.
+priv struct StringMatches {
+    hits: Vec<Vec<Option<regex.Span>>> = [],
+    names: Map<str, u64> = Map.new(),
+    global: bool = false,
+    indices: bool = false,
+}
+
+priv fn Script.collect_matches(mut s: Script, id: u64, input: str, repeat: bool)
+        -> StringMatches fails { RenderError } {
+    let re = s.objects[id].regexp.clone() ?? fail .UnsupportedScript
+    let global = re.flags.contains("g")
+    let sticky = re.flags.contains("y")
+    let result = StringMatches { global: repeat && global, indices: re.flags.contains("d") }
+    s.charge_match(re.pattern, input)?
+    let compiled = compile_pattern(re.pattern, re.flags, true)?
+    let names = compiled.capture_names()
+    if names.len() >= 256 { fail .Limit }
+    for i in 0..names.len() {
+        if names[i].is_empty() { continue }
+        check_key(names[i])?
+        result.names.insert(names[i].clone(), i + 1)
+    }
+    let scratch = compiled.scratch()
+    let start = if result.global { 0u64 } else { s.regexp_start(id, input)? ?? (input.len() + 1) }
+    let end = 0u64
+    while start <= input.len() {
+        let .Ok(found) = try compiled.try_captures_at_scratch(input, start, mut scratch) else { fail .Limit }
+        let .Some(groups) = move found else { break }
+        let whole = groups[0] ?? fail .UnsupportedScript
+        if sticky && whole.lo != start { break }
+        for group in groups {
+            if group is .Some(span) && (!input.is_char_boundary(span.lo) || !input.is_char_boundary(span.hi)) {
+                fail .UnsupportedScript
+            }
+        }
+        let cost = groups.len() * 24
+        if result.hits.len() >= 256 || cost > s.bytes_left { fail .Limit }
+        s.bytes_left -= cost
+        result.hits.push(move groups)
+        end = whole.hi
+        if !result.global { break }
+        start = end
+        if whole.lo == end {
+            if end == input.len() { break }
+            let next = std.text.decode_char(input, end)
+            if next.c > 65535 && !re.flags.contains("u") { fail .UnsupportedScript }
+            start += next.len
+        }
+    }
+    // Global string methods always begin at zero and finish with a failed
+    // search. A direct exec advances just once, including on a global regex.
+    if global || sticky { s.regexp_end(id, input, if result.global { 0u64 } else { end }) }
+    result
+}
+
+priv fn Script.capture_text(mut s: Script, input: str, capture: Option<regex.Span>)
+        -> ScriptValue fails { RenderError } {
+    let .Some(span) = capture else { return .Undefined }
+    let size = span.hi - span.lo
+    if size > s.bytes_left { fail .Limit }
+    s.bytes_left -= size
+    .Text(input[span.lo..span.hi].clone())
+}
+
+priv fn Script.capture_indices(mut s: Script, input: str, capture: Option<regex.Span>)
+        -> ScriptValue fails { RenderError } {
+    let .Some(span) = capture else { return .Undefined }
+    // Offset conversions can scan the same prefix for several groups.
+    if span.hi > s.bytes_left { fail .Limit }
+    s.bytes_left -= span.hi
+    let start = utf16_length(input[..span.lo])
+    let end = start + utf16_length(input[span.lo..span.hi])
+    s.construct_array([.Number(start.to_i64()), .Number(end.to_i64())])?
+}
+
+priv fn Script.capture_array(mut s: Script, input: str, found: StringMatches, indices: bool)
+        -> ScriptObject fails { RenderError } {
+    let groups = found.hits[0]
+    let array = ScriptObject { props: Map.new(), length: .Some(groups.len()) }
+    for i in 0..groups.len() {
+        let item = if indices { s.capture_indices(input, groups[i])? } else { s.capture_text(input, groups[i])? }
+        array.props.insert("$i", move item)
+    }
+    let named = ScriptObject { props: Map.new() }
+    for name in found.names.keys_view() {
+        let index = found.names.get_view(name) ?? fail .UnsupportedScript
+        let value = array.props.get_view("$index") ?? fail .UnsupportedScript
+        s.charge(value)?
+        named.props.insert(name.clone(), value.to_owned())
+    }
+    let value = if named.props.is_empty() { ScriptValue.Undefined } else { s.allocate_object(move named)? }
+    array.props.insert("groups", move value)
+    array
+}
+
+priv fn Script.match_array(mut s: Script, input: str, found: StringMatches) -> ScriptValue fails { RenderError } {
+    if found.hits.is_empty() { return .Null }
+    if found.global {
+        let array = ScriptObject { props: Map.new(), length: .Some(found.hits.len()) }
+        for i in 0..found.hits.len() {
+            array.props.insert("$i", s.capture_text(input, found.hits[i][0])?)
+        }
+        return s.allocate_object(move array)?
+    }
+    // Reserve keys for groups, index, input and the optional indices array.
+    let metadata = if found.indices { 4u64 } else { 3u64 }
+    if found.hits[0].len() + metadata > 256 { fail .Limit }
+    let array = s.capture_array(input, found, false)?
+    let whole = found.hits[0][0] ?? fail .UnsupportedScript
+    array.props.insert("index", .Number(utf16_length(input[..whole.lo]).to_i64()))
+    array.props.insert("input", .Text(input.clone()))
+    if found.indices {
+        let indices = s.capture_array(input, found, true)?
+        array.props.insert("indices", s.allocate_object(move indices)?)
+    }
+    s.allocate_object(move array)?
+}
+
+fn Script.regexp_exec(mut s: Script, id: u64, input: str) -> ScriptValue fails { RenderError } {
+    let found = s.collect_matches(id, input, false)?
+    s.match_array(input, found)?
+}
+
+// Interpret one token after a dollar sign. Unrecognized tokens keep the
+// dollar and leave the following text to be processed literally.
+priv fn substitution(input: str, template: str, mut at: u64, groups: [Option<regex.Span>],
+                     names: Map<str, u64>, last_close: u64) -> view str from { input, template } fails { RenderError } {
+    let whole = groups[0] ?? fail .UnsupportedScript
+    let token = template.byte(at)
+    if token == '$' || token == '&' || token == '`' || token == '\'' {
+        at += 1
+        if token == '$' { return template[at - 1..at] }
+        if token == '&' { return input[whole.lo..whole.hi] }
+        if token == '`' { return input[..whole.lo] }
+        return input[whole.hi..]
+    }
+    let number = 0u64
+    if std.text.is_ascii_digit(token) {
+        number = (token - '0').to_u64()
+        if at + 1 < template.len() && std.text.is_ascii_digit(template.byte(at + 1)) {
+            let pair = number * 10 + (template.byte(at + 1) - '0').to_u64()
+            if pair != 0 && pair < groups.len() {
+                number = pair
+                at += 1
+            }
+        }
+        if number == 0 || number >= groups.len() { return template[at - 1..at] }
+        at += 1
+    } else if token == '<' && at < last_close && !names.is_empty() {
+        let end = template.find_from(">", at + 1) ?? return template[at - 1..at]
+        let name = template[at + 1..end]
+        at = end + 1
+        number = names.get_view(name) ?? return input[..0]
+    } else {
+        return template[at - 1..at]
+    }
+    let span = groups[number] ?? return input[..0]
+    input[span.lo..span.hi]
+}
+
+priv fn Script.append_replacement(mut s: Script, mut output: str, part: str) fails { RenderError } {
+    if part.len() > s.bytes_left { fail .Limit }
+    s.bytes_left -= part.len()
+    output.push(part)
+}
+
+priv fn Script.replace_matches(mut s: Script, input: str, template: str, found: StringMatches)
+        -> ScriptValue fails { RenderError } {
+    let output = ""
+    let start = 0u64
+    // A run of incomplete named substitutions must not rescan the suffix.
+    let last_close = std.bytes.rfind_byte(template, '>') ?? 0u64
+    for groups in found.hits {
+        let whole = groups[0] ?? fail .UnsupportedScript
+        s.append_replacement(mut output, input[start..whole.lo])?
+        let available = s.bytes_left
+        if template.len() > available { fail .Limit }
+        let at = 0u64
+        while at < template.len() {
+            let mark = std.bytes.find_byte(template, at, template.len(), '$')
+            if mark + 1 >= template.len() {
+                s.append_replacement(mut output, template[at..])?
+                break
+            }
+            s.append_replacement(mut output, template[at..mark])?
+            at = mark + 1
+            let part = substitution(input, template, mut at, groups, found.names, last_close)?
+            s.append_replacement(mut output, part)?
+        }
+        s.bytes_left = std.num.min(s.bytes_left, available - template.len())
+        start = whole.hi
+    }
+    s.append_replacement(mut output, input[start..])?
+    .Text(move output)
+}
+
+fn Script.regexp_string_method(mut s: Script, input: str, name: str, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    let search = args.try_remove(0) ?? ScriptValue.Undefined
+    let found = StringMatches {}
+    if search is .Object(id) && s.objects[id].regexp is .Some(_) {
+        if s.objects[id].props.get_view("exec") is .Some(exec) && exec.callable() { fail .UnsupportedScript }
+        found = s.collect_matches(id, input, true)?
+    } else if name == "match" {
+        let value = s.construct_regexp([move search], true)?
+        if s.skipping() { return .Undefined }
+        let .Object(id) = value else { fail .UnsupportedScript }
+        return s.regexp_exec(id, input)?
+    } else {
+        let needle = s.primitive(move search).as_text()
+        if input.find_sub_in(0, input.len(), needle) is .Some(lo) {
+            found.hits.push([.Some(regex.Span { lo, hi: lo + needle.len() })])
+        }
+    }
+    if name == "match" { return s.match_array(input, found)? }
+    let replacement = args.try_remove(0) ?? ScriptValue.Undefined
+    if replacement.callable() { fail .UnsupportedScript }
+    let template = s.primitive(move replacement).as_text()
+    s.replace_matches(input, template, found)?
+}

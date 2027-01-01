@@ -8,10 +8,15 @@ pub struct Node {
     pub parent: u64,
     pub tag: str,
     pub id: str = "",
+    // The renderer clears these after computing styles for the browser.
+    @std.Json(omit_empty)
     pub classes: str = "",
+    @std.Json(omit_empty)
     pub inline_style: str = "",
     pub rtl: Option<bool> = .None,
     pub auto_dir: bool = false,
+    @std.Json(omit_empty)
+    align_hint: Option<TextAlign> = .None,
     // A Reader code listing can declare its tab stops without retaining CSS.
     @std.Json(omit_empty)
     code_tabs: Option<u8> = .None,
@@ -126,6 +131,17 @@ priv fn direction(value: str) -> Option<bool> {
     .None
 }
 
+// HTML alignment hints have lower priority than every author CSS rule.
+fn Node.alignment(mut node: Node, value: str) {
+    match node.tag {
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "tr" => {},
+        _ => return,
+    }
+    if std.text.eq_ignore_ascii_case(value, "left") { node.align_hint = .Some(.Left) }
+    if std.text.eq_ignore_ascii_case(value, "right") { node.align_hint = .Some(.Right) }
+    if std.text.eq_ignore_ascii_case(value, "center") { node.align_hint = .Some(.Center) }
+}
+
 priv fn read_attributes(source: str, mut at: u64, mut node: Node, mut label: Label, mut language: str,
                         mut field: FormControl) fails { RenderError } {
     while at < source.len() {
@@ -148,6 +164,7 @@ priv fn read_attributes(source: str, mut at: u64, mut node: Node, mut label: Lab
             "aria-labelledby" => label.labelled_by = decode_html(value.trim())?,
             "class" => node.classes = decode_html(value.to_owned())?,
             "style" => node.inline_style.push(decode_html(value.to_owned())?),
+            "align" => node.alignment(value.trim_view()),
             "src" if node.media_element() => node.href = value.trim(),
             "width" | "height" if node.media_element() => node.dimension(name, value),
             "alt" if node.tag == "img" => node.text = decode_html(value.to_owned())?,
@@ -214,7 +231,7 @@ priv fn head_text(source: str, mut at: u64, tag: str) -> view str {
 priv fn supported_tag(tag: str) -> bool {
     match tag {
         "html" | "head" | "title" | "meta" | "style" | "body" | "main" | "header" |
-        "footer" | "nav" | "section" | "article" | "aside" | "div" | "p" | "a" | "h1" |
+        "footer" | "nav" | "section" | "article" | "aside" | "center" | "div" | "p" | "a" | "h1" |
         "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul" | "ol" | "li" | "br" | "pre" => true,
         _ => false,
     }
