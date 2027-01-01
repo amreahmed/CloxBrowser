@@ -36,19 +36,6 @@ static bool confined(Child *child) {
 }
 
 int wmain(int argc, WCHAR **argv) {
-    if (argc == 3 && !lstrcmpW(argv[2], L"--startup")) {
-        uint64_t probe = spawn_image(argv[1]);
-        if (!probe) return 1;
-        char name[64];
-        while (clox_sandbox_receive(probe, name, sizeof(name)))
-            fprintf(stderr, "Startup: %.64s\n", name);
-        DWORD code;
-        Child *app = lookup(probe);
-        if (WaitForSingleObject(app->process, 3000) == WAIT_OBJECT_0 && GetExitCodeProcess(app->process, &code))
-            fprintf(stderr, "Startup probe status 0x%08lx\n", code);
-        clox_sandbox_stop(probe);
-        return 0;
-    }
     if (argc != 2 || clox_sandbox_secure()) return 1;
     uint64_t id = spawn_image(argv[1]);
     if (!id) {

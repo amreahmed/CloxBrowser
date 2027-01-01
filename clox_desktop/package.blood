@@ -25,6 +25,9 @@ Package {
         windows: Link {
             c_sources: ["msaa.c", "sandbox_windows.c"]
             libs: ["SDL3", "user32", "comctl32", "oleacc", "oleaut32", "ole32", "uuid", "advapi32"]
+            // Only the desktop uses SDL. An isolated page process must be
+            // able to start without mapping the windowing library.
+            ld_flags: ["-Wl,/DELAYLOAD:SDL3.dll"]
         }
     }
 }

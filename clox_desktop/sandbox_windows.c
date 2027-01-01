@@ -195,7 +195,7 @@ static bool launch(Child *child, PCWSTR image, HANDLE client, PSID sid) {
     SECURITY_CAPABILITIES caps = {0};
     caps.AppContainerSid = sid;
     DWORD policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
-    // The desktop image imports User32 through SDL3 before main. Its UI
+    // The desktop image imports User32 for accessibility before main. Its UI
     // access is restricted by the job so the loader can initialize User32.
     DWORD64 mitigation = PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON |
         PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON;
