@@ -1,5 +1,17 @@
 namespace clox_engine
 
+test "worker property reads and calls through an object use the same receiver" {
+    let doc = parse_local(r#"<script>
+        const box = {w: new Worker("data:text/javascript,onmessage=e=>postMessage(e.data)")};
+        document.title = box.w?.onmessage ?? 'ready';
+        box.w.onmessage = e => { document.title += e.data; };
+        box.w.postMessage('!');
+    </script>"#)?
+    assert doc.title == "ready"
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "ready!"
+}
+
 test "worker accepts a base64 script and rejects malformed base64 and non-UTF8" {
     let doc = parse_local(r#"<script>
         const w = new Worker("data:application/javascript;base64,cG9zdE1lc3NhZ2UoNDIp");

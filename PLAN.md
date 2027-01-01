@@ -210,7 +210,7 @@ Linux has passed stages 1 through 5 for the documented workloads. Windows Server
 
 ## Phase 6. Everyday browsing
 
-**Progress on 1 January 2027.** A DuckDuckGo Lite search opened Cambridge Dictionary in the same tab. Back restored all 3,188 characters of the English results. Clox keeps one POST result per window in memory. Controlled HTTP and HTTPS tests confirmed one submission and a working click handler after Back. Two GitHub source files copied with their indentation and blank lines intact. The Blood interpreter now shares live closure variables across calls, events, timers, promises and worker messages. It handles constructors, labelled blocks, `switch`, bitwise operators and policy-controlled indirect `eval`. [Implementation and live checks](REPORT.md#verification)
+**Progress on 1 January 2027.** A DuckDuckGo Lite search opened Cambridge Dictionary in the same tab. Back restored all 3,188 characters of the English results. Clox keeps one POST result per window in memory. Controlled HTTP and HTTPS tests confirmed one submission and a working click handler after Back. Two GitHub source files copied with their indentation and blank lines intact. The Blood interpreter now shares live closure variables across calls, events, timers, promises and worker messages. It handles constructors, labelled blocks, `switch`, `do…while`, bitwise operators and policy-controlled indirect `eval`. Standalone comparisons, method calls and computed property updates use the same expression parser as grouped code. [Implementation and live checks](REPORT.md#verification)
 
 Use a fresh profile and a matching viewport, language, fonts and network for each comparison. Record the date, platform, build, final URL, time to first useful content, screenshots and actions that succeeded. Count a flow as passing when the user can finish it on the live site. Record Reader text, metadata, JavaScript prompts and failed loads separately. Use small reproducible test pages for each fix and rerun the live flow.
 
@@ -225,9 +225,9 @@ Use a fresh profile and a matching viewport, language, fonts and network for eac
 
 ### Live browsing checks
 
-Google Search’s first two inline scripts ran together in the 1 January Linux replay. The 65,020-byte third script parsed and reached a comparison in dynamically generated code. The fourth stopped at a logical expression using a computed property. The packaged browser showed a fallback link for both English and Arabic queries. [Replay and limits](REPORT.md#live-site-requirements)
+Google Search’s first two inline scripts ran together in the 1 January Linux replay. The third script now passes the previous comparison failure in generated code. The fourth parses a computed property fallback and a `do…while` loop. Both now reach regular expression literals. The packaged browser showed a fallback link for both English and Arabic queries. [Replay and limits](REPORT.md#live-site-requirements)
 
-1. Use the expression parser for statements that start with comparisons, property chains or assignments. Check evaluation order and side effects with small test pages. Repeat the five-script replay and both live searches.
+1. Parse JavaScript regular expression literals in expression position and distinguish them from division. Add bounded matching and `RegExp.prototype.test`. Check both Google scripts again, then repeat the five-script replay and both live searches.
 2. Add declaration hoisting, symbols and iterator support. Track execution steps, parsing work and memory on each replay.
 3. Build `async`/`await` on the Promise queue and load modules with origin and policy checks. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts.
 

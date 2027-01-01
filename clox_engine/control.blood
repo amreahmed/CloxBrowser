@@ -127,19 +127,12 @@ fn Script.call(mut s: Script, doc: Document, move callee: ScriptValue, move rece
     s.call_with_args(doc, move callee, move args, move receiver)?
 }
 
-fn Script.call_method(mut s: Script, doc: Document, move target: ScriptValue, key: str)
+fn Script.explicit_call(mut s: Script, doc: Document, move target: ScriptValue)
         -> ScriptValue fails { RenderError } {
-    if key == "join" && target is .Object(id) && s.objects[id].length is .Some(_) {
-        return s.join_items(doc, target)?
-    }
-    if key == "call" && target.callable() {
-        let args = s.arguments(doc)?
-        if s.skipping() { return .Undefined }
-        let receiver = args.try_remove(0) ?? ScriptValue.Undefined
-        return s.call_with_args(doc, move target, move args, move receiver)?
-    }
-    let callee = s.get_property(target, key)?
-    s.call(doc, move callee, move target)?
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    let receiver = args.try_remove(0) ?? ScriptValue.Undefined
+    s.call_with_args(doc, move target, move args, move receiver)?
 }
 
 fn Script.call_with_args(mut s: Script, doc: Document, move callee: ScriptValue,
@@ -297,18 +290,10 @@ fn Script.update_value(mut s: Script, doc: Document, move old: ScriptValue) -> S
     let op = s.update_operator()
     if op.is_empty() { fail .UnsupportedScript }
     s.at += op.len()
-    let step = (op == "+" || op == "-") && s.source.matches_at(s.at, op)
-    let right = if step {
-        s.at += 1
-        ScriptValue.Number(1)
-    } else {
-        if !s.source.matches_at(s.at, "=") { fail .UnsupportedScript }
-        s.at += 1
-        s.expression(doc)?
-    }
+    if !s.take('=')? { fail .UnsupportedScript }
+    let right = s.expression(doc)?
     if s.skipping() { return .Undefined }
     s.charge(old)?
-    if step { return s.operate(op, numeric_result(old.numeric()?), move right)? }
     s.operate(op, move old, move right)?
 }
 
@@ -328,61 +313,6 @@ fn Script.declare(mut s: Script, doc: Document, keyword: str) fails { RenderErro
         }
         if !s.take(',')? { break }
     }
-}
-
-fn Script.assignment(mut s: Script, doc: Document, move first: str) fails { RenderError } {
-    if first == "const" || first == "let" || first == "var" {
-        return s.declare(doc, first)?
-    }
-    if reserved_name(first) { fail .UnsupportedScript }
-    if s.take('(')? {
-        let _ = s.invoke(doc, first)?
-        return
-    }
-    let target = if s.skipping() || s.source.matches_at(s.at, "=") {
-        ScriptValue.Undefined
-    } else { s.binding(first)?.value.clone() }
-    loop {
-        if (target is .Element(_) || target is .Elements(_) || target is .Event(_)) &&
-                (s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[")) {
-            let _ = s.dom_tail(doc, move target, true)?
-            return
-        }
-        let .Some(key) = s.property_key(doc, false)? else { break }
-        if target is .Object(object) && s.objects[object].worker_id is .Some(id) {
-            return s.worker_member(doc, id, key)?
-        }
-        if s.promise_method(target, key) && s.take('(')? {
-            let child = s.react(doc, target, key)?
-            let _ = s.properties(doc, move child)?
-            return
-        }
-        if !(target is .Window) && key == "push" && s.take('(')? {
-            let _ = s.push_items(doc, target)?
-            return
-        }
-        if s.take('(')? {
-            let _ = s.call_method(doc, move target, key)?
-            return
-        }
-        s.skip()?
-        if s.source.matches_at(s.at, "?.") {
-            let method = s.get_property(target, key)?
-            let _ = s.properties(doc, move method, move target)?
-            return
-        }
-        if s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[") {
-            target = s.get_property(target, key)?
-            continue
-        }
-        let old = if s.source.matches_at(s.at, "=") { ScriptValue.Undefined } else { s.get_property(target, key)? }
-        let value = s.update_value(doc, move old)?
-        s.set_property(target, move key, move value)?
-        return
-    }
-    let value = s.update_value(doc, move target)?
-    if s.skipping() { return }
-    s.assign_binding(move first, move value)?
 }
 
 fn Script.assign_binding(mut s: Script, move first: str, move value: ScriptValue, property: bool = false)
@@ -436,8 +366,8 @@ priv fn Script.condition(mut s: Script, doc: Document) -> bool fails { RenderErr
     !s.skipping() && test_value.truthy()
 }
 
-// Statement-only operations such as DOM writes and postfix property updates
-// can appear on either side of a comma. Declarations consume their own list.
+// Each comma-separated statement operand consumes a step. Declarations
+// consume their own list before control returns here.
 priv fn Script.expression_statement(mut s: Script, doc: Document) fails { RenderError } {
     s.statement(doc)?
     while s.take(',')? {
@@ -612,6 +542,21 @@ priv fn Script.command(mut s: Script, doc: Document) fails { RenderError } {
         s.branch(doc, condition)?
         if s.take_keyword("else")? { s.branch(doc, !condition)? }
         return
+    }
+    if s.take_keyword("do")? {
+        s.targets.push(BreakTarget { label: "", function_frame: s.var_block })
+        let start = s.at
+        loop {
+            s.step()?
+            s.at = start
+            s.branch(doc, true)?
+            if !s.take_keyword("while")? { fail .ScriptSyntax }
+            // After a break, return or throw, condition still checks syntax
+            // while skipping effects and ending the loop.
+            if !s.condition(doc)? { break }
+        }
+        let _ = s.take(';')?
+        return s.end_target()?
     }
     if s.take_keyword("while")? {
         s.targets.push(BreakTarget { label: "", function_frame: s.var_block })

@@ -259,12 +259,16 @@ priv fn Script.split_text(mut s: Script, doc: Document, value: ScriptValue) -> S
 // just before running its callback so earlier mutations are visible.
 priv fn Script.predicate(mut s: Script, doc: Document, value: ScriptValue, find: bool)
         -> ScriptValue fails { RenderError } {
-    let parens = s.take('(')?
-    let name = s.name()?
-    if reserved_name(name) || (parens && !s.take(')')?) { fail .UnsupportedScript }
-    s.skip()?
-    if !s.source.matches_at(s.at, "=>") { fail .UnsupportedScript }
-    let start = s.at + 2
+    let argument = s.at
+    let .Some(params) = s.inline_params(false, 1)? else {
+        // A skipped receiver may be a user object with an ordinary method.
+        if !s.skipping() { fail .UnsupportedScript }
+        s.at = argument
+        let _ = s.arguments(doc)?
+        return .Undefined
+    }
+    let name = params.pop() ?? fail .UnsupportedScript
+    let start = s.at
     let length = 0u64
     if !s.skipping() {
         let .Object(id) = value else { fail .UnsupportedScript }
@@ -305,17 +309,14 @@ priv fn Script.predicate(mut s: Script, doc: Document, value: ScriptValue, find:
     answer
 }
 
-fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue, move receiver: ScriptValue = .Undefined)
+fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue, move context: MemberContext)
         -> ScriptValue fails { RenderError } {
+    let receiver = ScriptValue.Undefined
     let skip = s.skip_effects
-    let chain = false
+    let dom_depth = 0u64
     loop {
-        if value is .Element(_) || value is .Elements(_) || value is .Event(_) {
-            value = s.dom_tail(doc, move value, false)?
-            break
-        }
         let optional = s.take_optional(value)?
-        if optional { chain = true }
+        if optional { context = .OptionalChain }
         if s.take('(')? {
             value = s.call(doc, move value, move receiver)?
             receiver = .Undefined
@@ -323,42 +324,51 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue, move
         }
         let .Some(key) = s.property_key(doc, optional)? else { break }
         receiver = .Undefined
-        s.skip()?
-        if s.assignment_operator() {
-            if chain { fail .ScriptSyntax }
+        let write = s.member_write(context)?
+        if value.is_dom() {
+            dom_depth += 1
+            if dom_depth > 64 { fail .Limit }
+            value = s.dom_member(doc, value, key, write, context)?
+            if write { break }
+            continue
+        }
+        if value is .Object(id) && s.objects[id].worker_id is .Some(worker)
+                && (write || s.source.matches_at(s.at, "(")) {
+            s.worker_member(doc, worker, key)?
+            value = .Undefined
+            continue
+        }
+        if write {
             let old = if s.source.matches_at(s.at, "=") { ScriptValue.Undefined } else { s.get_property(value, key)? }
-            let item = s.update_value(doc, move old)?
-            s.set_property(value, move key, item.clone())?
-            value = move item
+            let update = s.update_member(doc, move old)?
+            s.set_property(value, move key, move update.stored)?
+            value = move update.result
             break
         }
-        // A missing queried element stored in a binding has no DOM type.
-        // Still parse a skipped event callback with the listener grammar.
-        if optional && s.skipping() && key == "addEventListener" {
-            s.skip()?
-            if s.source.matches_at(s.at, "(") {
-                s.listen(doc, 0)?
-                value = .Undefined
-                continue
-            }
+        // A skipped receiver has no DOM type, but its callback still needs
+        // the listener grammar even if the receiver came through an object.
+        if s.mode == .Load && s.skipping() && key == "addEventListener" && s.source.matches_at(s.at, "(") {
+            s.listen(doc, 0)?
+            value = .Undefined
+            continue
         }
         if value is .Window || (value is .Object(id) && s.objects[id].props.contains(key)) {
             // Retain the base for both obj.method() and obj.method?.().
             receiver = move value
             value = s.get_property(receiver, key)?
         } else if value.callable() && key == "call" && s.take('(')? {
-            value = s.call_method(doc, move value, key)?
+            value = s.explicit_call(doc, move value)?
         } else if s.promise_method(value, key) && s.take('(')? {
             value = s.react(doc, value, key)?
         } else if key == "push" && s.take('(')? {
             value = s.push_items(doc, value)?
         } else if key == "join" && s.take('(')? {
             value = s.join_items(doc, value)?
-        } else if key == "split" && s.take('(')? {
+        } else if !s.skipping() && key == "split" && s.take('(')? {
             value = s.split_text(doc, value)?
         } else if (key == "find" || key == "some") && s.take('(')? {
             value = s.predicate(doc, value, key == "find")?
-        } else if key == "valueOf" && s.take('(')? {
+        } else if !s.skipping() && key == "valueOf" && s.take('(')? {
             if !s.take(')')? { fail .UnsupportedScript }
             value = s.primitive(move value)
         } else {

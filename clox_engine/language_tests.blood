@@ -295,6 +295,124 @@ test "language precedence, comparison, branching and short-circuit effects" {
     assert doc.events is .None
 }
 
+test "language standalone comparisons short circuit assignments in precedence order" {
+    let doc = parse_local(r#"<script>
+        let n = 1;
+        n < 2 && (n = 3);
+        n < 2 && (n = 7);
+        n + 1 === 4 && n >= 3 && (n += 2);
+        document.title = n;
+    </script>"#)?
+    assert doc.title == "5"
+}
+
+test "language standalone computed property fallback evaluates only the required keys once" {
+    let doc = parse_local(r#"<script>
+        const source = [0, 1];
+        const target = [0, 0];
+        let reads = 0;
+        let writes = 0;
+        source[reads++] || (target[writes++] = reads);
+        source[reads++] || (target[writes++] = reads);
+        document.title = reads + '/' + writes + '/' + target.join('/');
+    </script>"#)?
+    assert doc.title == "2/1/1/0"
+}
+
+test "language standalone method comparisons preserve receivers and skip inactive calls" {
+    let doc = parse_local(r#"<script>
+        let calls = 0;
+        const meter = {base: 2, read: function () { calls++; return this.base; }};
+        let result = 0;
+        meter.read() * 2 === 4 && (result = meter.read());
+        meter.read() > 4 && meter.read();
+        document.title = result + '/' + calls;
+    </script>"#)?
+    assert doc.title == "2/3"
+}
+
+test "language standalone assignments decode escaped names before updating bindings" {
+    let doc = parse_local(r#"<script>
+        let count = 0;
+        \u0063ount = 4;
+        cou\u006Et += 2;
+        document.title = count;
+    </script>"#)?
+    assert doc.title == "6"
+}
+
+test "language standalone indexed updates coerce strings and evaluate each key once" {
+    let doc = parse_local(r#"<script>
+        const values = ['2', '5'];
+        let i = 0;
+        const old = values[i++]++;
+        values[i++]--;
+        document.title = i + '/' + (old === 2) + '/' + (values[0] === 3) + '/' + (values[1] === 4);
+    </script>"#)?
+    assert doc.title == "2/true/true/true"
+}
+
+test "language standalone member assignments require a valid target" {
+    let start = "<p>Text</p><script>let n = 1, box = {x: 2};"
+    for bad in [
+        "n + box.x = 3", "-box.x += 1", "n * document.title = 3",
+        "box?.x++", "document.querySelector('p')?.style.color = 'red'", "box['x']\n++",
+    ] {
+        assert (try parse_local("$start $bad;</script>")) is .Err(_)
+    }
+    let doc = parse_local("$start n + (box.x = 3); document.title = n + box.x++ + '/' + box.x;</script>")?
+    assert doc.title == "4/4"
+}
+
+test "language standalone DOM statements reach styles and listeners through object properties" {
+    let doc = parse_local(r#"<button>Go</button><script>
+        const box = {el: document.querySelector('button')};
+        box.el.style.color = 'red';
+        box.el.addEventListener('click', () => {
+            document.title = box.el.style.color;
+            box.el.style.color = 'blue';
+        });
+    </script>"#)?
+    assert dispatch(mut doc, 1, .Click)? && doc.title == "red"
+    assert compute_page_styles(doc)?[1].color == 0x0000ffff
+}
+
+test "language standalone user methods in timers skip inactive arguments" {
+    let doc = parse_local(r#"<script>
+        let calls = 0;
+        function record(value) { document.title += value; }
+        const box = {find: record, nested: {addEventListener: record}};
+        setTimeout(() => {
+            if (false) box.find(calls++);
+            box.find(++calls);
+            box.nested.addEventListener('ok');
+        }, 1);
+    </script>"#)?
+    assert doc.title == ""
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "1ok"
+}
+
+test "language do while runs a comma statement before the test and respects breaks" {
+    let doc = parse_local(r#"<script>
+        let i = 0, tests = 0;
+        const trace = [];
+        do trace.push(i), i++; while (++tests < 3);
+        do { trace.push(i); break; } while (++tests);
+        if (false) do i++; while (++tests);
+        do i++; while (false)
+        document.title = trace.join('') + '/' + i + '/' + tests;
+    </script>"#)?
+    assert doc.title == "0123/4/3"
+}
+
+test "language do while checks skipped conditions and bounds empty loops" {
+    for bad in ["do {} if (false);", "do {} while ();", "do {break;} while ();"] {
+        assert (try check_script_syntax(bad)) is .Err(.ScriptSyntax)
+    }
+    assert (try parse_local("<script>do ; while (true);</script>")) is .Err(.Limit)
+}
+
 test "language loops, block scope, arrays and aliased nested properties" {
     let doc = parse_local(r#"<script>
         const a = [1, 2];

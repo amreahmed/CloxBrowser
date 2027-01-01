@@ -208,6 +208,12 @@ priv fn Script.unicode_escape(mut s: Script) -> u32 fails { RenderError } {
     code.to_u32()
 }
 
+fn Script.starts_name(s: Script) -> bool {
+    if s.at == s.source.len() { return false }
+    let b = s.source.byte(s.at)
+    std.text.is_ascii_alpha(b) || b == '_' || b == '$' || s.source.matches_at(s.at, "\\u")
+}
+
 fn Script.name(mut s: Script) -> str fails { RenderError } {
     s.skip()?
     let start = s.at
@@ -457,16 +463,15 @@ fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue
 fn Script.statement(mut s: Script, doc: Document, after_comma: bool = false) fails { RenderError } {
     s.skip()?
     let start = s.at
-    if start < s.source.len() {
-        let b = s.source.byte(start)
-        if b == '(' || b == '"' || b == '\'' || b == '`' || b == '~' || b == '!' || b == '+' || b == '-'
-                || std.text.is_ascii_digit(b) {
-            let _ = s.expression(doc)?
-            return
-        }
+    if !s.starts_name() {
+        let _ = s.expression(doc)?
+        return
     }
     let first = s.name()?
-    if after_comma && (first == "var" || first == "let" || first == "const") { fail .ScriptSyntax }
+    if first == "var" || first == "let" || first == "const" {
+        if after_comma { fail .ScriptSyntax }
+        return s.declare(doc, first)?
+    }
     if s.worker_id is .Some(id) && (first == "onmessage" || first == "self") {
         if first == "self" && !s.take('.')? { fail .UnsupportedScript }
         let method = if first == "self" { s.name()? } else { first }
@@ -476,14 +481,6 @@ fn Script.statement(mut s: Script, doc: Document, after_comma: bool = false) fai
         } else if method == "postMessage" && s.take('(')? {
             s.post_message(doc, id, true)?
         } else { fail .UnsupportedScript }
-        return
-    }
-    if first == "localStorage" || first == "sessionStorage" {
-        let _ = s.storage_call(doc, first == "localStorage")?
-        return
-    }
-    if first == "setTimeout" || first == "setInterval" {
-        let _ = s.schedule(doc, first == "setInterval")?
         return
     }
     if first == "clearTimeout" || first == "clearInterval" {
@@ -496,21 +493,10 @@ fn Script.statement(mut s: Script, doc: Document, after_comma: bool = false) fai
         if number > 0 && number < s.timers.next_id { s.timers.cleared.push(number) }
         return
     }
-    s.skip()?
-    if first == "new" || first == "this" || first == "navigator" || first == "typeof" || first == "void"
-            || ((first == "Promise" || first == "Math") && (try s.binding(first)) is .Err(_))
-            || s.source.matches_at(s.at, ",") || s.infix() == "in" || s.at_update()
-            || s.source.matches_at(s.at, "&&") || s.source.matches_at(s.at, "||") || bitwise_operator(s.infix())
-            || s.source.matches_at(s.at, "(") || s.source.matches_at(s.at, "==")
-            || s.source.matches_at(s.at, "?")
-            || s.source.matches_at(s.at, "!=") || s.source.matches_at(s.at, ";")
-            || s.source.matches_at(s.at, "}") || s.at == s.source.len() {
-        s.at = start
-        let _ = s.expression(doc)?
-        return
-    }
-    if first == "document" || s.starts_dom(first)? { return s.dom_statement(doc, first)? }
-    s.assignment(doc, move first)?
+    // A name or computed key alone cannot distinguish a write from the
+    // start of a longer expression. Evaluate the entire expression once.
+    s.at = start
+    let _ = s.expression(doc)?
 }
 
 fn Script.execute(mut s: Script, doc: Document) fails { RenderError } {

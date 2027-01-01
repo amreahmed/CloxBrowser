@@ -1,35 +1,7 @@
 namespace clox_engine
 
-// During syntax checking a callback may refer to a binding declared later.
-// Recognize DOM methods by their spelling then, and by value type at runtime.
-fn Script.starts_dom(mut s: Script, name: str) -> bool fails { RenderError } {
-    s.skip()?
-    let dot = s.source.matches_at(s.at, ".")
-    if !dot && !s.source.matches_at(s.at, "[") { return false }
-    if !s.skipping() {
-        let item = s.binding(name)?.value
-        return item is .Element(_) || item is .Event(_) || item is .Elements(_)
-    }
-    if !dot { return false }
-    let start = s.at
-    s.at += 1
-    let property = s.name()?
-    s.at = start
-    match property {
-        "querySelector" | "querySelectorAll" | "appendChild" | "insertBefore" | "remove" |
-        "insertAdjacentHTML" | "append" | "prepend" | "children" |
-        "removeChild" | "setAttribute" | "removeAttribute" | "getAttribute" | "hasAttribute" |
-        "target" | "currentTarget" | "parentElement" | "addEventListener" | "classList" | "style" | "preventDefault" | "stopPropagation" => true,
-        _ => false,
-    }
-}
-
-fn Script.dom_value(mut s: Script, doc: Document, name: str) -> ScriptValue fails { RenderError } {
-    s.dom_chain(doc, name, false)?
-}
-
-fn Script.dom_statement(mut s: Script, doc: Document, first: str) fails { RenderError } {
-    let _ = s.dom_chain(doc, first, true)?
+fn ScriptValue.is_dom(value: ScriptValue) -> bool {
+    value is .Element(_) || value is .Event(_) || value is .Elements(_)
 }
 
 // All listeners see the same event. A saved event keeps its own data and
@@ -70,114 +42,70 @@ priv fn Script.event_property(mut s: Script, value: ScriptValue, name: str) -> S
     }
 }
 
-priv fn Script.dom_chain(mut s: Script, doc: Document, name: str, statement: bool)
-        -> ScriptValue fails { RenderError } {
-    if s.worker_id is .Some(_) { fail .UnsupportedScript }
-    let value = if name == "document" {
-        ScriptValue.Element(0)
-    } else if s.skipping() {
-        ScriptValue.Undefined
-    } else {
-        s.binding(name)?.value.clone()
+// The expression parser consumes the key and handles optional chaining.
+// Charge DOM reads once. Assignments already paid for their right operand.
+fn Script.dom_member(mut s: Script, doc: Document, value: ScriptValue, property: str, write: bool,
+                     context: MemberContext) -> ScriptValue fails { RenderError } {
+    if value is .Event(_) {
+        if write { fail .UnsupportedScript }
+        return s.event_property(value, property)?
     }
-    s.dom_tail(doc, move value, statement)?
+    if value is .Elements(list) {
+        if write { fail .UnsupportedScript }
+        if property == "length" { return .Number(list.len().to_i64()) }
+        let i = std.num.parse_u64(property) ?? fail .UnsupportedScript
+        return if i < list.len() { ScriptValue.Element(list[i]) } else { ScriptValue.Undefined }
+    }
+    let .Element(node) = value else { fail .UnsupportedScript }
+    if write {
+        let old = if s.source.matches_at(s.at, "=") || s.skipping() {
+            ScriptValue.Undefined
+        } else { s.read_property(doc, node, property)? }
+        let update = s.update_member(doc, move old)?
+        if !s.skipping() { s.write_property(doc, node, property, move update.stored)? }
+        return move update.result
+    }
+    if property == "style" && s.take('.')? {
+        return s.style_property(doc, node, context)?
+    }
+    let result = s.dom_read(doc, node, property)?
+    if !(result is .Element(_)) { s.charge(result)? }
+    result
 }
 
-fn Script.dom_tail(mut s: Script, doc: Document, move value: ScriptValue, statement: bool)
+priv fn Script.dom_read(mut s: Script, doc: Document, node: u64, property: str)
         -> ScriptValue fails { RenderError } {
-    let skip = s.skip_effects
-    let depth = 0u64
-    let chain = false
-    loop {
-        let optional = s.take_optional(value)?
-        if optional { chain = true }
-        if chain && s.skipping() && s.take('(')? {
-            value = s.call(doc, .Undefined)?
-            continue
-        }
-        let .Some(property) = s.property_key(doc, optional)? else { break }
-        depth += 1
-        if depth > 64 { fail .Limit }
-        if value is .Event(_) || (s.skipping() && (property == "preventDefault" || property == "stopPropagation")) {
-            value = s.event_property(value, property)?
-            continue
-        }
-        if value is .Elements(list) {
-            if property == "length" { value = .Number(list.len().to_i64()) }
-            else {
-                let i = std.num.parse_u64(property) ?? fail .UnsupportedScript
-                value = if i < list.len() { ScriptValue.Element(list[i]) } else { ScriptValue.Undefined }
-            }
-            continue
-        }
-        if !s.skipping() && !(value is .Element(_)) {
-            value = s.get_property(value, property)?
-            continue
-        }
-        let node = if value is .Element(id) { id } else { 0u64 }
-        if property == "addEventListener" {
-            if !statement && !chain { fail .UnsupportedScript }
-            s.listen(doc, node)?
-            value = .Undefined
-            break
-        }
-        if property == "getElementById" || property == "querySelector" ||
-                property == "querySelectorAll" || property == "createElement" {
-            if node != 0 && (property == "getElementById" || property == "createElement") {
-                fail .UnsupportedScript
-            }
-            if !s.take('(')? { fail .UnsupportedScript }
-            let argument = s.selector_argument(doc)?
-            if !s.take(')')? { fail .UnsupportedScript }
-            if s.skipping() { value = .Undefined }
-            else if property == "createElement" { value = s.create_element(doc, argument)? }
-            else { value = s.query(doc, node, property, argument)? }
-            continue
-        }
-        if property == "insertAdjacentHTML" {
-            s.insert_html(doc, node)?
-            value = .Undefined
-            continue
-        }
-        if property == "appendChild" || property == "insertBefore" || property == "removeChild" || property == "remove"
-                || property == "append" || property == "prepend" {
-            value = s.mutate_tree(doc, node, property)?
-            continue
-        }
-        if property == "getAttribute" || property == "hasAttribute" ||
-                property == "setAttribute" || property == "removeAttribute" {
-            value = s.attribute_call(doc, node, property)?
-            continue
-        }
-        if property == "style" && s.take('.')? {
-            value = s.style_property(doc, node, statement && !chain)?
-            continue
-        }
-        if property == "classList" {
-            value = s.class_call(doc, node)?
-            continue
-        }
-        s.skip()?
-        let assign = !chain && (s.assignment_operator() || (statement && !s.source.matches_at(s.at, ".") &&
-                !s.source.matches_at(s.at, "[") && !s.source.matches_at(s.at, "?.")))
-        if assign {
-            let old = if s.source.matches_at(s.at, "=") || s.skipping() {
-                ScriptValue.Undefined
-            } else { s.read_property(doc, node, property)? }
-            let item = s.update_value(doc, move old)?
-            value = .Undefined
-            if !s.skipping() {
-                // A concise arrow can return the result of a DOM assignment.
-                if !statement { value = item.clone() }
-                s.write_property(doc, node, property, move item)?
-            }
-            break
-        }
-        value = if s.skipping() { ScriptValue.Undefined } else { s.read_property(doc, node, property)? }
+    if property == "addEventListener" {
+        s.listen(doc, node)?
+        return .Undefined
     }
-    if s.skip_effects && !skip { value = .Undefined }
-    s.skip_effects = skip
-    value
+    if property == "getElementById" || property == "querySelector" ||
+            property == "querySelectorAll" || property == "createElement" {
+        if node != 0 && (property == "getElementById" || property == "createElement") {
+            fail .UnsupportedScript
+        }
+        if !s.take('(')? { fail .UnsupportedScript }
+        let argument = s.selector_argument(doc)?
+        if !s.take(')')? { fail .UnsupportedScript }
+        if s.skipping() { return .Undefined }
+        if property == "createElement" { return s.create_element(doc, argument)? }
+        return s.query(doc, node, property, argument)?
+    }
+    if property == "insertAdjacentHTML" {
+        s.insert_html(doc, node)?
+        return .Undefined
+    }
+    if property == "appendChild" || property == "insertBefore" || property == "removeChild" || property == "remove"
+            || property == "append" || property == "prepend" {
+        return s.mutate_tree(doc, node, property)?
+    }
+    if property == "getAttribute" || property == "hasAttribute" ||
+            property == "setAttribute" || property == "removeAttribute" {
+        return s.attribute_call(doc, node, property)?
+    }
+    if property == "classList" { return s.class_call(doc, node)? }
+    if s.skipping() { return .Undefined }
+    s.read_property(doc, node, property)?
 }
 
 priv fn Script.mutate_tree(mut s: Script, doc: Document, parent: u64, method: str)
@@ -370,7 +298,7 @@ priv fn Script.selector_argument(mut s: Script, doc: Document) -> str fails { Re
 
 // Replace one inline declaration, preserving other properties. Repeated
 // toggles must not grow the declaration string on every event.
-priv fn Script.style_property(mut s: Script, doc: Document, id: u64, statement: bool)
+priv fn Script.style_property(mut s: Script, doc: Document, id: u64, context: MemberContext)
         -> ScriptValue fails { RenderError } {
     let property = s.name()?
     let name = match property {
@@ -394,6 +322,7 @@ priv fn Script.style_property(mut s: Script, doc: Document, id: u64, statement: 
         "width" | "height" | "padding" | "margin" | "background" | "direction" | "color" => property,
         _ => fail .UnsupportedScript,
     }
+    let write = s.member_write(context)?
     let next = ""
     let old = ""
     if !s.skipping() {
@@ -405,15 +334,20 @@ priv fn Script.style_property(mut s: Script, doc: Document, id: u64, statement: 
             let colon = pair.find(":") ?? fail .InvalidCss
             if std.text.eq_ignore_ascii_case(pair[..colon].trim_view(), name) {
                 old = pair[colon + 1..].trim()
-            } else if statement {
+            } else if write {
                 next.push(pair)
                 next.push(";")
             }
         }
     }
-    if !statement { return .Text(move old) }
-    let value = s.update_value(doc, .Text(move old))?.as_text()
+    if !write {
+        let result = ScriptValue.Text(move old)
+        s.charge(result)?
+        return result
+    }
+    let update = s.update_member(doc, .Text(move old))?
     if s.skipping() { return .Undefined }
+    let value = update.stored.as_text()
     if value.contains(";") { fail .InvalidCss }
     if !value.is_empty() {
         next.push(name)
@@ -421,5 +355,5 @@ priv fn Script.style_property(mut s: Script, doc: Document, id: u64, statement: 
         next.push(value)
     }
     s.set_attribute(doc, id, "style", move next)?
-    .Undefined
+    move update.result
 }

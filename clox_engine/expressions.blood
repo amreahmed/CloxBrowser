@@ -365,7 +365,7 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
         if s.skipping() { return .Undefined }
         return numeric_result(s.random.unit())
     }
-    if name == "Number" && s.take('.')? {
+    if name == "Number" && (try s.binding(name)) is .Err(_) && s.take('.')? {
         return match s.name()? {
             "NaN" => .NaN,
             "MAX_VALUE" => .Decimal(std.f64.MAX),
@@ -391,7 +391,10 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
         object.props.insert("0", .Text("en-US"))
         return s.allocate_object(move object)?
     }
-    if name == "document" || s.starts_dom(name)? { return s.dom_value(doc, name)? }
+    if name == "document" {
+        if s.worker_id is .Some(_) { fail .UnsupportedScript }
+        return .Element(0)
+    }
     if reserved_name(name) { fail .UnsupportedScript }
     if s.take('(')? { return s.invoke(doc, name)? }
     if s.skipping() { return .Undefined }
@@ -420,10 +423,53 @@ priv fn Script.update_name(mut s: Script, move name: str, op: str, postfix: bool
     let .Ok(binding) = try s.binding(name) else { return s.raise("ReferenceError", "ReferenceError")? }
     let old = binding.value.clone()
     s.charge(old)?
+    let update = s.increment(move old, op, postfix)?
+    s.assign_binding(move name, move update.stored)?
+    move update.result
+}
+
+// Postfix updates store the new value and yield the old numeric value.
+struct Update {
+    stored: ScriptValue,
+    result: ScriptValue,
+}
+
+priv fn Script.increment(mut s: Script, move old: ScriptValue, op: str, postfix: bool)
+        -> Update fails { RenderError } {
     let previous = numeric_result(s.primitive(move old).numeric()?)
-    let result = s.operate(op, previous.clone(), .Number(1))?
-    s.assign_binding(move name, result.clone())?
-    if postfix { previous } else { result }
+    let stored = s.operate(op, previous.clone(), .Number(1))?
+    let result = if postfix { move previous } else { stored.clone() }
+    Update { stored: move stored, result: move result }
+}
+
+// A binary or unary operand may end in a postfix update, but only a
+// complete assignment target can take '=' or a compound assignment.
+@derive(Copy, Eq)
+enum MemberContext { AssignmentTarget, Operand, OptionalChain }
+
+fn Script.member_write(mut s: Script, context: MemberContext) -> bool fails { RenderError } {
+    let end = s.at
+    s.skip()?
+    if s.at_update() {
+        if has_line_terminator(s.source[end..s.at]) { fail .UnsupportedScript }
+    } else {
+        if !s.assignment_operator() { return false }
+        if context != .AssignmentTarget { fail .ScriptSyntax }
+    }
+    if context == .OptionalChain { fail .ScriptSyntax }
+    true
+}
+
+fn Script.update_member(mut s: Script, doc: Document, move old: ScriptValue) -> Update fails { RenderError } {
+    if s.at_update() {
+        let op = s.infix()
+        s.at += 2
+        if s.skipping() { return Update { stored: .Undefined, result: .Undefined } }
+        s.charge(old)?
+        return s.increment(move old, op, true)?
+    }
+    let value = s.update_value(doc, move old)?
+    Update { stored: value.clone(), result: move value }
 }
 
 // Parentheses alone preserve the identifier reference in (eval)(code).
@@ -439,7 +485,7 @@ priv fn Script.grouped_eval(mut s: Script, start: u64) -> bool fails { RenderErr
     reference
 }
 
-priv fn Script.prefix(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+priv fn Script.prefix(mut s: Script, doc: Document, context: MemberContext) -> ScriptValue fails { RenderError } {
     s.skip()?
     if s.take('(')? {
         let start = s.at
@@ -449,7 +495,7 @@ priv fn Script.prefix(mut s: Script, doc: Document) -> ScriptValue fails { Rende
             let args = s.arguments(doc)?
             value = s.eval_code(doc, move args, true)?
         }
-        return s.properties(doc, move value)?
+        return s.properties(doc, move value, context)?
     }
     if s.take('!')? { return .Boolean(!s.binary(doc, PREFIX_PRECEDENCE)?.truthy()) }
     if s.take('~')? {
@@ -479,8 +525,8 @@ priv fn Script.prefix(mut s: Script, doc: Document) -> ScriptValue fails { Rende
     }
     s.count_term()?
     let value = s.atom(doc)?
-    s.charge(value)?
-    s.properties(doc, move value)?
+    if !(value is .Element(_)) { s.charge(value)? }
+    s.properties(doc, move value, context)?
 }
 
 fn Script.infix(s: Script) -> str {
@@ -556,12 +602,10 @@ priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue
     if minimum == 0 {
         s.skip()?
         let start = s.at
-        let end = s.source.skip_bytes(start) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '$' }
-        if end > start && !std.text.is_ascii_digit(s.source.byte(start)) {
-            s.at = end
+        if s.starts_name() {
+            let name = s.name()?
             s.skip()?
             if s.assignment_operator() {
-                let name = s.source[start..end].clone()
                 if reserved_name(name) { fail .UnsupportedScript }
                 let value = if s.take('=')? {
                     s.binary(doc, 0)?
@@ -578,7 +622,7 @@ priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue
             s.at = start
         }
     }
-    let value = s.prefix(doc)?
+    let value = s.prefix(doc, if minimum == 0 { .AssignmentTarget } else { .Operand })?
     let skip = s.skip_effects
     let logical = false
     let coalescing = false

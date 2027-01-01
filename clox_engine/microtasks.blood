@@ -64,7 +64,7 @@ priv fn Script.enqueue_job(mut s: Script, move kind: Job) fails { RenderError } 
 
 // A different argument is an ordinary expression, including when checking
 // a user-defined .then(). The caller rewinds on a failed lookahead.
-priv fn Script.inline_params(mut s: Script, function: bool, limit: u64) -> Option<Vec<str>> fails { RenderError } {
+fn Script.inline_params(mut s: Script, function: bool, limit: u64) -> Option<Vec<str>> fails { RenderError } {
     let parens = s.take('(')?
     if function && !parens { return .None }
     let params: Vec<str> = []
