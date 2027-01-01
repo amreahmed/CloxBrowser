@@ -26,6 +26,32 @@ test "web reader flattens inline formatting and decodes text after tokenization"
     assert compute_page_styles(doc)?[9].color == 0x0000eeff
 }
 
+test "web reader retains visible fragment targets and decodes IDs once" {
+    let doc = read_web(r#"<body id="page">
+        <a id="jump" href='#content'>Jump to content</a><main ID="content" id="ignored">
+        <h2 id="Caf&#233;_&amp;_tea">Heading</h2>
+        <span hidden id="hidden">Hidden</span><script id="code">run()</script>
+        <p id="&amp;lt;" onclick="run()" class="x">Article</p></main></body>"#)?
+    assert doc.nodes.len() == 9 && doc.nodes[1].id == "page"
+    assert doc.nodes[2].id == "jump" && doc.nodes[2].href == "#content"
+    assert doc.nodes[4].id == "content" && doc.nodes[5].id == "Café_&_tea"
+    assert doc.nodes[7].id == "&lt;" && doc.nodes[7].classes.is_empty()
+    let long = "x".repeat(8193)
+    assert read_web("<p id='$long'>Article</p>")?.nodes[2].id.is_empty()
+}
+
+test "web reader keeps inline fragment targets in the surrounding text flow" {
+    let doc = read_web(r#"<h2><span id="History">History</span></h2><p>Before
+        <em id="middle">more text</em> <img id="map" alt="Map"> after</p>"#)?
+    assert doc.nodes[3].tag == "#text" && doc.nodes[3].id == "History" && doc.nodes[3].text == "History"
+    assert doc.nodes[6].id == "middle" && doc.nodes[6].text == "more text "
+    assert doc.nodes[7].id == "map" && doc.nodes[7].text == "Map after"
+    let plain = read_web("<h2>History</h2><p>Before more text Map after</p>")?
+    let page = layout(doc, compute_page_styles(doc)?, 120, 320)?
+    let expected = layout(plain, compute_page_styles(plain)?, 120, 320)?
+    assert page.content_height == expected.content_height && page.items == expected.items
+}
+
 test "web reader skips hidden subtrees, raw data and nonvisual elements" {
     let doc = read_web(r#"<head>metadata<template><title>wrong</title></template><title>OK</title></head>
 <p>before<span hidden><span>hidden</span>still hidden</span><img hidden alt=hidden>

@@ -1,5 +1,72 @@
 namespace clox_desktop
 
+test "section links keep the live document and restore each visit's own scroll" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(560, 240)
+        let url = "https://example.org/article?q=1"
+        let source = "<a href='#Caf%C3%A9+tea'>Jump</a>"
+        source.push("<p>First</p>".repeat(16))
+        source.push("<h2 id='Café+tea'>Section</h2>")
+        source.push("<p>Last</p>".repeat(16))
+        b.open(url, .NewTab)?
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        let .Some(top) = b.layout.fragment_top(b.tabs[0].page.doc, "Café+tea") else { assert false; return }
+        assert top > b.view_height() && top < b.last_scroll()
+        b.tabs[0].history[0].submitted = true
+        b.tabs[0].memory.modified()
+        b.move_focus(false)?
+        let start = b.scroll()
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.scroll() == top && b.address.value == "$url#Caf%C3%A9+tea"
+        assert b.tabs[0].memory.changed && b.reload_blocker(0) == "Form submission"
+        assert b.scroll_by(41)?
+        b.travel(-1)?
+        assert b.address.value == url && b.scroll() == start
+        b.travel(1)?
+        assert b.scroll() == top + 41
+        b.follow(b.layout.links[0].node)?
+        assert b.scroll() == top && b.tabs[0].history.len() == 2
+        b.open("$url#absent", .Navigate)?
+        assert b.scroll() == top && b.address.value == "$url#absent"
+        b.travel(-1)?
+        b.open("$url#TOP", .Navigate)?
+        assert b.scroll() == 0 && b.tabs[0].history.len() == 3
+        assert b.scroll_by(50)?
+        b.open("$url#", .Navigate)?
+        assert b.scroll() == 0 && b.next_request() is .None && b.request_id == 1
+        b.open("https://example.org/article?q=2#TOP", .Navigate)?
+        assert b.next_request() is .Some(_)
+    }
+}
+
+test "deep links wait for first layout and respect a later manual scroll on reload" {
+    provide { Sandbox, std.sys.Host } {
+        let b = Browser.new(480, 260)
+        let url = "https://example.org/article#end"
+        let source = "<p>Chapter</p>".repeat(20)
+        source.push("<p id='end'>End</p>")
+        b.open(url, .NewTab)?
+        b.reflow()?
+        let initial = b.request_id
+        b.open("fixtures/index.html", .NewTab)?
+        b.receive(initial, reader_page(url.clone(), source))?
+        b.activate(0)?
+        assert b.scroll() > 0 && b.scroll() == b.last_scroll()
+        assert b.scroll_by(-99999)?
+        b.reflow()?
+        assert b.scroll() == 0
+        b.travel(0)?
+        assert b.next_request() is .Some(_)
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        assert b.scroll() == 0
+        b.open("https://example.org/new", .Navigate)?
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        assert b.scroll() == b.last_scroll() && b.tabs[0].history.len() == 2
+        b.travel(-1)?
+        assert b.next_request() is .Some(_)
+    }
+}
+
 test "typed URLs commit only after success, follow links using the final URL and restore history" {
     provide { Sandbox, std.sys.Host, Sdl } {
         let b = Browser.new(960, 360)

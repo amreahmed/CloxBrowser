@@ -80,8 +80,11 @@ fn Browser.request(mut b: Browser, input: str, destination: Destination)
         // Keep a retryable address even when the first request in a new tab fails.
         let doc = clox_engine.read_web("")?
         let blank = make_page(url.clone(), move doc, mut b.fonts)?
+        blank.placeholder = true
         b.commit(b.active, move blank, .NewTab)?
         target = .History(0)
+    } else if b.navigate_fragment(url, destination)? {
+        return
     }
     b.unfocus()
     b.request_id += 1

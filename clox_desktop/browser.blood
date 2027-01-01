@@ -6,6 +6,10 @@ pub struct Visit {
     path: str,
     scroll: u64 = 0,
     submitted: bool = false,
+    // Index of the first entry sharing this document. Two loads of the same
+    // URL (including a form submission) can have different documents.
+    document: u64 = 0,
+    seek_fragment: bool = false,
 }
 
 pub struct Tab {
@@ -83,8 +87,8 @@ priv fn Browser.layout_at(b: Browser, scroll: u64) -> clox_engine.Layout fails {
 
 fn Browser.reflow(mut b: Browser) fails { clox_engine.RenderError } {
     b.patch_frame = false
-    // A pending or failed wake must never clamp the saved scroll to zero.
-    if b.tabs[b.active].memory.sleeping {
+    // A new web tab or a pending wake has no document to position yet.
+    if b.tabs[b.active].memory.sleeping || b.tabs[b.active].page.placeholder {
         b.layout = clox_engine.Layout { items: [], content_height: 0 }
         return
     }
@@ -95,12 +99,18 @@ fn Browser.reflow(mut b: Browser) fails { clox_engine.RenderError } {
     }
     let scroll = b.scroll()
     b.layout = b.layout_at(scroll)?
-    // A resized or reloaded page can shrink past its old scroll position.
-    let limit = b.last_scroll()
-    if scroll > limit {
-        let cursor = b.tabs[b.active].cursor
-        b.tabs[b.active].history[cursor].scroll = limit
-        b.scroll_to(limit)?
+    // A background load first gets layout on activation. Later reflows and
+    // history traversals use the user's position, even if it is zero.
+    let cursor = b.tabs[b.active].cursor
+    let position = scroll
+    if b.tabs[b.active].history[cursor].seek_fragment {
+        position = b.fragment_scroll(b.tabs[b.active].page.path) ?? scroll
+        b.tabs[b.active].history[cursor].seek_fragment = false
+    }
+    let after = std.num.min(position, b.last_scroll())
+    if after != scroll {
+        b.scroll_to(after)?
+        b.tabs[b.active].history[cursor].scroll = after
     }
 }
 
@@ -163,6 +173,73 @@ fn Browser.close_tab(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } f
 @derive(Copy)
 pub enum Destination { NewTab, Navigate, History(u64) }
 
+priv fn Tab.push_visit(mut tab: Tab, move visit: Visit) {
+    tab.cursor += 1
+    tab.history.truncate(tab.cursor)
+    tab.history.push(move visit)
+}
+
+priv fn document_url(url: str) -> view str {
+    url[..url.find("#") ?? url.len()]
+}
+
+priv fn Browser.fragment_scroll(b: Browser, url: str) -> Option<u64> {
+    let hash = url.find("#") ?? return .None
+    let raw = url[hash + 1..]
+    if raw.is_empty() { return .Some(0) }
+    let doc = b.tabs[b.active].page.doc
+    if b.layout.fragment_top(doc, raw) is .Some(top) { return .Some(top) }
+    if raw.contains("%") {
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, raw)
+        if b.layout.fragment_top(doc, decoded) is .Some(top) { return .Some(top) }
+    }
+    if std.text.eq_ignore_ascii_case(raw, "top") { return .Some(0) }
+    .None
+}
+
+// A fragment link uses the live document, including its fields, timers and
+// renderer. A reload or an unrelated history entry must still fetch the page.
+fn Browser.navigate_fragment(mut b: Browser, url: str, destination: Destination) -> bool
+        fails { clox_engine.RenderError } {
+    let index = b.active
+    let tab = b.tabs[index]
+    let visit = tab.history[tab.cursor]
+    if tab.memory.sleeping || tab.page.placeholder || document_url(tab.page.path) != document_url(url) {
+        return false
+    }
+    let next = tab.cursor
+    let position = visit.scroll
+    match destination {
+        .Navigate => {
+            if !url.contains("#") { return false }
+            position = b.fragment_scroll(url) ?? position
+            if tab.page.path != url { next += 1 }
+        },
+        .History(cursor) => {
+            if cursor == tab.cursor || tab.history[cursor].document != visit.document { return false }
+            position = tab.history[cursor].scroll
+            next = cursor
+        },
+        .NewTab => return false,
+    }
+    let after = std.num.min(position, b.last_scroll())
+    let document = visit.document
+    let submitted = visit.submitted
+    b.blur_page()
+    if after != b.scroll() { b.scroll_to(after)? }
+    if destination is .Navigate && next != b.tabs[index].cursor {
+        b.tabs[index].push_visit(Visit { path: url.clone(), document, submitted, scroll: after })
+    } else {
+        b.tabs[index].cursor = next
+        b.tabs[index].history[next].scroll = after
+    }
+    b.tabs[index].page.path = url.clone()
+    if b.tabs[index].page.doc.title.is_empty() { b.tabs[index].page.title = url.clone() }
+    b.unfocus()
+    true
+}
+
 fn Browser.open(mut b: Browser, path: str, destination: Destination) needs { Sandbox, std.sys.Fs }
         fails { clox_engine.RenderError } {
     if !(destination is .NewTab) {
@@ -207,9 +284,9 @@ fn Browser.commit(mut b: Browser, index: u64, move page: Page, destination: Dest
         .Navigate => {
             b.tabs[index].page.disconnect()
             let next = b.tabs[index].cursor + 1
-            b.tabs[index].history.truncate(next)
-            b.tabs[index].history.push(Visit { path: page.path.clone() })
-            b.tabs[index].cursor = next
+            b.tabs[index].push_visit(Visit {
+                path: page.path.clone(), document: next, seek_fragment: is_web(page.path),
+            })
             b.tabs[index].page = move page
         },
         .History(cursor) => {

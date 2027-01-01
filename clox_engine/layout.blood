@@ -33,10 +33,21 @@ pub struct Layout {
     pub content_height: u64,
     pub links: Vec<LinkRange> = [],
     pub controls: Vec<ControlBox> = [],
+    fragments: Vec<(u64, u64)> = [],
     blocks: Vec<BlockExtent> = [],
     width: u64 = 0,
     pub dirty_top: u64 = 0,
     pub dirty_bottom: u64 = 0,
+}
+
+/// Look up the first matching element in tree order, even when a later
+/// duplicate is visible and the first one has no layout box.
+pub fn Layout.fragment_top(layout: Layout, doc: Document, id: str) -> Option<u64> {
+    let .Some(node) = element_by_id(doc, id) else { return .None }
+    for (index, top) in layout.fragments {
+        if index == node { return .Some(top) }
+    }
+    .None
 }
 
 priv fn Layout.damage(mut page: Layout, top: u64, bottom: u64) {
@@ -98,10 +109,18 @@ struct Flow {
     items: Vec<Draw> = [],
     links: Vec<LinkRange> = [],
     controls: Vec<ControlBox> = [],
+    fragments: Vec<(u64, u64)> = [],
     blocks: Vec<BlockExtent> = [],
     reuse: bool = false,
     overflows: u64 = 0,
     measuring: bool = false,
+}
+
+// Keep only positioned IDs, independent of the clipped display list.
+fn Flow.fragment(mut flow: Flow, doc: Document, node: u64, top: u64) {
+    if !flow.reuse && !flow.measuring && !doc.nodes[node].id.is_empty() {
+        flow.fragments.push((node, top))
+    }
 }
 
 priv fn collapsible(byte: u8) -> bool {
@@ -340,7 +359,7 @@ pub fn refresh_text(mut layout: Layout, doc: Document, styles: [Style], fonts: F
             next: child, width: layout.width, height: rows_height, scroll: letter.y,
             items: Vec.with_capacity(std.num.min(text.len(), end - first + 1)),
         }
-        flow.text(mut line, fonts, text, styles, 0)
+        let _ = flow.text(mut line, fonts, text, styles, 0)
         line.finish(mut flow.items)
         if line.top != last + height || flow.items.is_empty() { return false }
         layout.replace_items(first, end - first, flow.items)
@@ -351,9 +370,12 @@ pub fn refresh_text(mut layout: Layout, doc: Document, styles: [Style], fonts: F
 }
 
 /// A word following a space wraps as a unit. Long words may break within it.
-fn Flow.text(mut flow: Flow, mut line: Line, fonts: Fonts, text: str, styles: [Style], link: u32) {
+/// Return the first line occupied by this run after wrapping.
+fn Flow.text(mut flow: Flow, mut line: Line, fonts: Fonts, text: str, styles: [Style], link: u32) -> u64 {
     let node = flow.next
     let style = styles[node]
+    let first_top = line.top
+    let first = true
     let at: u64 = 0
     while at < text.len() {
         if collapsible(text.byte(at)) {
@@ -383,9 +405,14 @@ fn Flow.text(mut flow: Flow, mut line: Line, fonts: Fonts, text: str, styles: [S
             let offset = start + cursor
             let (glyph, advance) = next_cluster(fonts, style, word, mut cursor)
             if line.used > 0 && line.used + advance > line.width * 64 { line.advance(mut flow.items) }
+            if first {
+                first_top = line.top
+                first = false
+            }
             flow.letter(mut line, fonts, style, glyph, node, offset, advance, link)
         }
     }
+    first_top
 }
 
 /// Text-only anchors share a line with their siblings. Keep block layout for
@@ -496,6 +523,7 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
     let style = styles[index]
     let x = left + style.margin
     let y = top + style.margin_top
+    flow.fragment(doc, index, y)
     if doc.nodes[index].is_value() {
         let room = flow.control_width(x, available, style.margin)
         return flow.input(doc, index, style, fonts, x, y, room, assigned.fit_width)
@@ -563,6 +591,7 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
     }
     let previous_margin = 0u64
     let anchor = 0u64
+    let anchor_slot = 0u64
     while flow.next < doc.nodes.len() {
         let node = doc.nodes[flow.next]
         if node.parent == index {
@@ -576,15 +605,24 @@ fn Flow.block(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, left
         }
         if node.tag == "a" && inline_anchor(doc, styles, flow.next) {
             anchor = flow.next
+            anchor_slot = flow.fragments.len()
+            flow.fragment(doc, anchor, line.top)
             flow.next += 1
         } else if node.tag == "#text" {
             let target = if anchor != 0 && !doc.nodes[anchor].href.is_empty() { anchor.to_u32() } else { link }
             if !button || width > 0 {
-                flow.text(mut line, fonts, node.text, styles, target)
+                let first_top = flow.text(mut line, fonts, node.text, styles, target)
+                // An empty anchor stays at the insertion point. A nonempty
+                // anchor follows its first word if that word wrapped.
+                if anchor != 0 && flow.next == anchor + 1 && anchor_slot < flow.fragments.len() {
+                    flow.fragments[anchor_slot] = (anchor, first_top)
+                }
+                flow.fragment(doc, flow.next, first_top)
             }
             flow.next = flow.next + 1
             previous_margin = 0
         } else if node.tag == "br" {
+            flow.fragment(doc, flow.next, line.top)
             line.advance(mut flow.items)
             flow.next = flow.next + 1
             previous_margin = 0
@@ -652,7 +690,7 @@ priv fn Flow.render(move flow: Flow, doc: Document, styles: [Style], fonts: Font
     let content_height = flow.block(doc, styles, fonts, 0, 0, width, 0, 0, Allocation {})?
     if flow.next != doc.nodes.len() { fail .InvalidHtml }
     Layout { items: flow.items, content_height, links: flow.links, controls: flow.controls,
-             blocks: flow.blocks, width }
+             fragments: flow.fragments, blocks: flow.blocks, width }
 }
 
 /// Reuse block geometry and all keyboard targets for this editable layout.
@@ -666,6 +704,7 @@ pub fn Layout.scroll_to(mut page: Layout, doc: Document, styles: [Style], fonts:
     let flow = Flow {
         width: page.width, height, scroll, edit_node: field, edit_caret: caret, reuse: true,
         blocks: std.mem.take(mut page.blocks), items: std.mem.take(mut page.items),
+        fragments: std.mem.take(mut page.fragments),
         controls: std.mem.take(mut page.controls), links: std.mem.take(mut page.links),
     }
     flow.items.clear()

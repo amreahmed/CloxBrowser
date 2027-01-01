@@ -30,7 +30,7 @@ Clox can run scripts, submit forms and load same-origin resources on supported p
 | --- | --- |
 | example.com | A script creates the **Learn more** link, which opens IANA. |
 | GitHub | Reader displays public repositories, including this README, and issue threads. Interactive search and diff controls still need testing. |
-| Wikipedia | Reader displays the Web browser article. Following a link to the main page and going back works. Jumping to a section needs work. |
+| Wikipedia | Reader displays the Web browser article. **Jump to content** and direct section links work. Back and Forward restore the earlier views. |
 | Google | The homepage accepts a query. Search stops at Google’s JavaScript prompt. |
 | YouTube | Reader shows the title and description from page metadata. Streaming playback is pending. |
 | Reddit | Reader found no visible text on the programming community page. |

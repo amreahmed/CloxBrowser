@@ -107,6 +107,7 @@ fn Browser.restore_saved_tabs(mut b: Browser) needs { Sandbox, std.sys.Fs }
         b.append_tab(move page, true)
         let last = b.tabs.len() - 1
         b.tabs[last].history[0].scroll = tab.scroll.to_u64()
+        b.tabs[last].history[0].seek_fragment = false
     }
     b.activate(saved.active)?
 }

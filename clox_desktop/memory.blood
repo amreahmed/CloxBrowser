@@ -40,7 +40,8 @@ fn TabMemory.committed(mut memory: TabMemory, now_ms: u64) {
 fn Browser.append_tab(mut b: Browser, move page: Page, sleeping: bool) {
     b.saver.last_id += 1
     let memory = TabMemory { id: b.saver.last_id, hidden_ms: b.now_ms, sleeping }
-    b.tabs.push(Tab { history: [Visit { path: page.path.clone() }], page: move page, memory })
+    let visit = Visit { path: page.path.clone(), seek_fragment: is_web(page.path) }
+    b.tabs.push(Tab { history: [move visit], page: move page, memory })
 }
 
 fn Browser.note_activation(mut b: Browser, index: u64) {

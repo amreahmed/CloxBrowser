@@ -108,6 +108,7 @@ priv fn hidden_style(style: str) -> bool {
 }
 
 priv fn reader_attribute(tag: str, name: str) -> bool {
+    if std.text.eq_ignore_ascii_case(name, "id") { return true }
     match tag {
         "a" => std.text.eq_ignore_ascii_case(name, "aria-label") || std.text.eq_ignore_ascii_case(name, "title"),
         "meta" => std.text.eq_ignore_ascii_case(name, "name") || std.text.eq_ignore_ascii_case(name, "content"),
@@ -151,6 +152,8 @@ priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_sty
             let key = std.text.ascii_lower_str(name.to_owned())
             if !tag.has(key) {
                 let end = value.floor_char_boundary(std.num.min(value.len(), 8192u64))
+                // A truncated ID could turn an unrelated fragment into a match.
+                if key == "id" && end < value.len() { end = 0 }
                 tag.attributes.push((move key, value[..end].clone()))
             }
         }
@@ -260,17 +263,27 @@ priv fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
 }
 
 priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError } {
-    if reader.omit(tag, false) || tag.name == "body" { return }
+    if reader.omit(tag, false) { return }
     let name = tag.name
-    if name == "img" && !tag.closing {
-        reader.text(tag.alt)?
+    if name == "body" {
+        if !tag.closing && reader.tree.nodes[1].id.is_empty() { reader.tree.nodes[1].id = tag.value("id") }
         return
     }
     let block = match name {
         "table" | "tr" | "td" | "th" | "pre" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
         _ => supported_tag(name),
     }
-    if !block { return }
+    if !block {
+        if tag.closing || (void_tag(name) && name != "img") { return }
+        // A transparent wrapper starts a text run at the target. The following
+        // text joins it without turning the wrapper into a block or a link.
+        let id = tag.value("id")
+        if !id.is_empty() {
+            HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", id: move id })?
+        }
+        if name == "img" { reader.text(tag.alt)? }
+        return
+    }
     if name == "a" {
         reader.finish_link()?
         if !tag.closing && !tag.href.is_empty() {
@@ -281,7 +294,10 @@ priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError
     if tag.closing {
         HtmlTree.close(mut reader.tree, name)
     } else {
-        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: name.clone(), rtl: tag.rtl, auto_dir: tag.auto_dir, href: move tag.href })?
+        HtmlTree.append(mut reader.tree, Node {
+            parent: 0, tag: name.clone(), id: tag.value("id"), rtl: tag.rtl, auto_dir: tag.auto_dir,
+            href: move tag.href,
+        })?
     }
 }
 
@@ -294,7 +310,7 @@ fn Reader.new(source: str) -> Reader fails { RenderError } {
 }
 
 // Consume ordinary text, comments and declarations before returning each tag.
-// Reader keeps only the few attributes it needs for fallback text.
+// Reader keeps only fragment targets and the attributes needed for fallback text.
 fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, active: bool)
         -> Option<WebTag> fails { RenderError } {
     while at < source.len() {

@@ -77,6 +77,14 @@ class Site(BaseHTTPRequestHandler):
                 self.respond(SCRIPT, "text/javascript")
         elif self.path == "/state":
             self.respond(STATE)
+        elif self.path in ("/sections", "/reader-sections"):
+            headers = {}
+            if self.path == "/reader-sections":
+                headers["Content-Security-Policy"] = "default-src 'none'"
+            rows = "".join(f"<p>Paragraph {i}</p>" for i in range(40))
+            self.respond(f"""<h1>Article {self.path}</h1><p>Introduction</p>
+                <p><a href="#notes">Read the notes</a></p>
+                {rows}<h2 id="notes">Notes</h2>""", **headers)
         elif self.path == "/policy":
             self.respond("<h1>Reader only</h1>" + PAGE,
                          **{"Content-Security-Policy": "default-src 'none'"})
@@ -236,6 +244,32 @@ def check_search(ui, server):
     assert len(server.submissions) == posts
 
 
+def check_fragments(ui, server):
+    def viewport():
+        # Exclude the address bar and history buttons from the comparison.
+        return ui.command("grim", "-g", "0,120 1280x600", "-t", "ppm", "-")
+
+    for path in ("/sections", "/reader-sections"):
+        before = len(server.requests)
+        ui.visit(server.origin + path)
+        ui.expect(f"Article {path}")
+        # The last heading is so close to the bottom that End gives its exact viewport.
+        ui.keys("-k", "Escape", "-k", "End")
+        notes = viewport()
+        ui.keys("-k", "Home", "-k", "Down")
+        start = viewport()
+        assert start != notes, path
+        ui.keys("-k", "Tab", "-k", "Return")
+        assert viewport() == notes, f"Did not jump to {path}#notes"
+        ui.keys("-P", "Alt_L", "-k", "Left", "-p", "Alt_L")
+        assert viewport() == start, f"Back lost the scroll position on {path}"
+        ui.keys("-P", "Alt_L", "-k", "Right", "-p", "Alt_L")
+        assert viewport() == notes, f"Forward lost the section on {path}"
+        paths = [request for request, _ in server.requests[before:]]
+        assert paths == [path], paths
+    print("Active and Reader section links restored scroll on Back and Forward with one request per page")
+
+
 def check(env, first, second):
     first.other = second.origin
     url = first.origin
@@ -315,6 +349,7 @@ def check(env, first, second):
         ui.expect("Data Cairo 12")
         assert first.requests[-1] == ("/state", None)
         check_search(ui, first)
+        check_fragments(ui, first)
     assert profile.read_bytes() == saved
     with window(env, url + "/state") as ui:
         ui.expect("Data Cairo null")
@@ -357,6 +392,7 @@ def check_tls(env, certs):
                 ("/submit", server.origin, "__Host-trip=8", b"sample=demo42")
             ], server.submissions
             check_search(ui, server)
+            check_fragments(ui, server)
     print("Verified HTTPS form, protected clipboard, Secure cookie and same-origin POST passed")
 
 

@@ -147,7 +147,8 @@ priv fn Flow.cell(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts,
         let style = styles[index]
         let line = Line { left: left + cell.x, top, width: cell.width,
                           height: text_height(fonts, style), rtl: style.rtl, align: style.text_align }
-        flow.text(mut line, fonts, doc.nodes[index].text, styles, link)
+        let first_top = flow.text(mut line, fonts, doc.nodes[index].text, styles, link)
+        flow.fragment(doc, index, first_top)
         line.finish(mut flow.items)
         flow.next += 1
         return line.top - top

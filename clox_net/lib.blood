@@ -96,7 +96,13 @@ priv fn single_header(headers: http.ClientHeaders, name: str) -> Option<str> {
 priv fn redirect(current: str, headers: http.ClientHeaders) -> std.url.Url fails { FetchError } {
     let location = single_header(headers, "Location") ?? fail .Redirect
     if location.trim_view().is_empty() { fail .Redirect }
-    let next = target(current, location)?
+    // Redirects inherit the original fragment unless Location supplies one,
+    // including an explicit empty fragment.
+    let destination = location.trim()
+    if !destination.contains("#") && (try current.find("#")) is .Ok(hash) {
+        destination.push(current[hash..])
+    }
+    let next = target(current, destination)?
     if current.starts_with("https://") && next.scheme != "https" { fail .Blocked }
     next
 }

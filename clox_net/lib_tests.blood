@@ -36,6 +36,11 @@ test "redirects reapply navigation rules and reject an HTTPS downgrade" {
     assert (try redirect(base, headers)) is .Err(.Redirect)
     headers.set("location", "../new")?
     assert redirect(base, headers)?.text == "https://example.org/new"
+    assert redirect("$base#part", headers)?.text == "https://example.org/new#part"
+    headers.set("location", "../new#section")?
+    assert redirect("$base#part", headers)?.text == "https://example.org/new#section"
+    headers.set("location", "../new#")?
+    assert redirect("$base#part", headers)?.text == "https://example.org/new#"
     headers.set("location", "http://example.org/new")?
     assert (try redirect(base, headers)) is .Err(.Blocked)
     headers.set("location", "https://127.0.0.1/local")?

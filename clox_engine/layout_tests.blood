@@ -1,5 +1,41 @@
 namespace clox_engine
 
+test "fragment positions follow final box alignment across clipping and scroll reuse" {
+    let doc = parse(r#"<main><div style="height:80px"></div>
+        <div id="row" style="display:flex;align-items:center;margin:2px">
+            <div id="middle">A</div><div style="height:20px">B</div>
+        </div>
+        <div style="display:none"><p id="hidden">X</p></div>
+        <p id="hidden">Later duplicate</p>
+        <p id="middle">Another duplicate</p>
+    </main>"#)?
+    let styles = compute_styles(doc)?
+    let fonts = Fonts.new()
+    let page = layout_editable(doc, styles, fonts, 180, 10, 0, 0, 0)?
+    assert page.items.is_empty()
+    for y in [0u64, 88u64, 120u64] {
+        page.scroll_to(doc, styles, fonts, 10, y, 0, 0)?
+        assert page.fragment_top(doc, "row") == .Some(82)
+        assert page.fragment_top(doc, "middle") == .Some(88)
+        assert page.fragment_top(doc, "hidden") is .None
+        assert page.fragment_top(doc, "Middle") is .None
+        assert page.fragment_top(doc, "") is .None
+    }
+}
+
+test "inline fragment positions follow the first wrapped word and retain empty targets" {
+    let doc = read_web(r#"<p>AA <a id="go" href="x"><span id="word">B C D</span></a><br id="line"><a id="empty"></a></p>"#)?
+    let styles = compute_styles(doc)?
+    let narrow = layout(doc, styles, 18, 8)?
+    assert narrow.fragment_top(doc, "go") == .Some(8)
+    assert narrow.fragment_top(doc, "word") == .Some(narrow.links[0].top)
+    assert narrow.fragment_top(doc, "line") == .Some(16)
+    assert narrow.fragment_top(doc, "empty") == .Some(24)
+    let wide = layout(doc, styles, 96, 8)?
+    assert wide.fragment_top(doc, "go") == .Some(0)
+    assert wide.fragment_top(doc, "word") == .Some(0)
+}
+
 test "scroll reuse matches full layout across links, clipped fields and overflowing boxes" {
     let doc = parse_local(r#"<html><body style="background:#eee;margin:3px">
         <div><p>Begin <a href="a">long link with several words</a></p></div>
