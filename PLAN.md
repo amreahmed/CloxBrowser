@@ -210,7 +210,7 @@ Linux has passed stages 1 through 5 for the documented workloads. Windows Server
 
 ## Phase 6. Everyday browsing
 
-**Progress on 1 January 2027.** DuckDuckGo Lite returned English and Arabic search results. Clox opened an English result in a separate tab and kept the original list available. Two live GitHub source files copied with their indentation and blank lines intact. Section links now guide keyboard focus, scroll restoration and deferred tab loading. The Blood interpreter runs bounded microtasks, Promise chains and array inputs to `all`, `allSettled` and `race`. The next JavaScript work covers the Promise constructor, asynchronous functions and modules. [Implementation and live checks](REPORT.md#verification)
+**Progress on 1 January 2027.** A DuckDuckGo Lite search opened Cambridge Dictionary in the same tab. Back restored all 3,188 characters of the English results. Clox keeps one POST result per window in memory. Controlled HTTP and HTTPS tests confirmed one submission and a working click handler after Back. Two GitHub source files copied with their indentation and blank lines intact. The Blood interpreter runs `new Promise` and preserves pending reactions across scripts, events, timers and worker messages. [Implementation and live checks](REPORT.md#verification)
 
 Use a fresh profile and a matching viewport, language, fonts and network for each comparison. Record the date, platform, build, final URL, time to first useful content, screenshots and actions that succeeded. Count a flow as passing when the user can finish it on the live site. Record Reader text, metadata, JavaScript prompts and failed loads separately. Use small reproducible test pages for each fix and rerun the live flow.
 
@@ -225,9 +225,9 @@ Use a fresh profile and a matching viewport, language, fonts and network for eac
 
 ### Live browsing checks
 
-The first blockers in the 1 January Linux sample guide the next work. Google Search uses script nonces and `strict-dynamic` with about 92 KiB of inline code. GitHub’s repository page uses an import map and six cross-origin modules. YouTube’s watch page sends two policies and over 1.3 MiB of inline scripts. Implement the applicable policy checks alongside module loading and measure execution costs before raising the current 64 KiB script budget. [Response samples](REPORT.md#live-site-requirements)
+Google Search used script nonces and `strict-dynamic` with about 91 KiB of inline code in the 1 January Linux sample. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts. Next, implement `async`/`await` using the Promise queue, then load modules with the required origin and policy checks. Measure execution costs before raising the current 64 KiB script budget. [Response samples](REPORT.md#live-site-requirements)
 
-- **DuckDuckGo Lite** — repeat the English and Arabic checks and test same-tab Back after a POST search. Restore the result list without resubmitting a form.
+- **DuckDuckGo Lite** — repeat the same-tab Back check with an Arabic query when the service returns listings. The latest packaged run received a human-verification prompt for both languages.
 - **Google** — submit a query with Enter and the button, see actual results, open one and return. Repeat with Arabic and English.
 - **GitHub** — browse a public repository, open a file, search, read an issue and a pull request, and expand a diff.
 - **YouTube** — search for a video, play it with sound, pause, seek, change size and return to search.
