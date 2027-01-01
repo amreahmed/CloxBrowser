@@ -13,9 +13,15 @@ priv struct JobHandler {
     global: bool = false,
 }
 
+priv enum Reaction {
+    Chain { success: Option<JobHandler>, failure: Option<JobHandler> },
+    Collect { output: u64, index: u64, all_settled: bool },
+    Race,
+}
+
 priv enum Job {
     Call(JobHandler),
-    React { source: u64, target: u64, success: Option<JobHandler>, failure: Option<JobHandler> },
+    React { source: u64, target: u64, reaction: Reaction },
     Adopt { source: u64, target: u64 },
     Done,
 }
@@ -108,16 +114,46 @@ priv fn Script.promise_source(s: Script, value: ScriptValue) -> Option<u64> fail
     .None
 }
 
+priv fn Script.settled_promise(mut s: Script, rejected: bool, move value: ScriptValue) -> u64 fails { RenderError } {
+    if !rejected && s.promise_source(value)? is .Some(id) { return id }
+    allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Settled { rejected, value: move value }) })?
+}
+
+// Read the array during the call. Later edits to its entries do not change
+// the inputs, and each reaction writes its original index regardless of order.
+priv fn Script.collect_promises(mut s: Script, input: ScriptValue, method: str) -> ScriptValue fails { RenderError } {
+    let .Object(array) = input else { fail .UnsupportedScript }
+    let .Some(length) = s.objects[array].length else { fail .UnsupportedScript }
+    if length > 64 { fail .Limit }
+    let output: Option<u64> = if method == "race" { .None } else {
+        let array_id = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), length: .Some(length) })?
+        if length == 0 { return .Object(s.settled_promise(false, .Object(array_id))?) }
+        .Some(array_id)
+    }
+    let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
+    for index in 0..length {
+        let value = s.get_property(input, "$index")?
+        let source = s.settled_promise(false, move value)?
+        let reaction = if output is .Some(id) {
+            Reaction.Collect { output: id, index, all_settled: method == "allSettled" }
+        } else { Reaction.Race }
+        s.enqueue_job(.React { source, target, reaction: move reaction }, 0)?
+    }
+    .Object(target)
+}
+
 fn Script.promise_static(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
     if !s.take('.')? { fail .UnsupportedScript }
     let method = s.name()?
-    if (method != "resolve" && method != "reject") || !s.take('(')? { fail .UnsupportedScript }
+    if !s.take('(')? { fail .UnsupportedScript }
     let args = s.arguments(doc)?
     if s.skipping() { return .Undefined }
-    let rejected = method == "reject"
     let value = if args.is_empty() { ScriptValue.Undefined } else { args.try_remove(0) ?? fail .UnsupportedScript }
-    if !rejected && s.promise_source(value)? is .Some(id) { return .Object(id) }
-    s.allocate_object(ScriptObject { props: Map.new(), promise: .Some(.Settled { rejected, value: move value }) })?
+    match method {
+        "resolve" | "reject" => .Object(s.settled_promise(method == "reject", move value)?),
+        "all" | "allSettled" | "race" => s.collect_promises(value, method)?,
+        _ => fail .UnsupportedScript,
+    }
 }
 
 fn Script.promise_method(s: Script, value: ScriptValue, key: str) -> bool {
@@ -144,7 +180,8 @@ fn Script.react(mut s: Script, doc: Document, value: ScriptValue, method: str) -
     if s.skipping() { return .Undefined }
     let .Object(source) = value else { fail .UnsupportedScript }
     let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
-    s.enqueue_job(.React { source, target, success: move success, failure: move failure })?
+    let reaction = Reaction.Chain { success: move success, failure: move failure }
+    s.enqueue_job(.React { source, target, reaction: move reaction })?
     .Object(target)
 }
 
@@ -178,18 +215,43 @@ priv fn Script.run_handler(mut s: Script, doc: Document, move handler: JobHandle
     s.execute(doc)?
 }
 
+priv fn Script.collect_result(mut s: Script, target: u64, output: u64, index: u64,
+                              all_settled: bool, rejected: bool, move value: ScriptValue) fails { RenderError } {
+    if all_settled {
+        let record = s.allocate_object(ScriptObject { props: Map.new() })?
+        s.set_property(record, "status", .Text(if rejected { "rejected" } else { "fulfilled" }))?
+        s.set_property(record, if rejected { "reason" } else { "value" }, move value)?
+        value = move record
+    } else if rejected {
+        return s.settle(target, true, move value)?
+    }
+    s.set_property(.Object(output), "$index", move value)?
+    if s.objects[output].length == .Some(s.objects[output].props.len()) {
+        s.settle(target, false, .Object(output))?
+    }
+}
+
 priv fn Script.run_job(mut s: Script, doc: Document, move job: Job) fails { RenderError } {
     match move job {
         .Call(handler) => s.run_handler(doc, move handler, .Undefined)?,
         .Adopt { source, target } => {
-            s.enqueue_job(.React { source, target, success: .None, failure: .None }, 0)?
+            let reaction = Reaction.Chain { success: .None, failure: .None }
+            s.enqueue_job(.React { source, target, reaction: move reaction }, 0)?
         },
-        .React { source, target, success, failure } => {
+        .React { source, target, reaction } => {
+            // A race or a rejected Promise.all may already have a winner.
+            if s.objects[target].promise is .Some(.Settled { .. }) { return }
             let .Some(.Settled { rejected, value }) = s.objects[source].promise else { fail .UnsupportedScript }
             let failed = rejected
             let result = value.clone()
             s.charge(result)?
-            let handler = if rejected { move failure } else { move success }
+            let handler = match move reaction {
+                .Chain { success, failure } => if rejected { move failure } else { move success },
+                .Race => return s.settle(target, rejected, move result)?,
+                .Collect { output, index, all_settled } => {
+                    return s.collect_result(target, output, index, all_settled, rejected, move result)?
+                },
+            }
             if move handler is .Some(callback) {
                 // A JavaScript throw rejects the child. Engine errors still
                 // abort the transaction, including every staged DOM edit.
@@ -208,10 +270,11 @@ priv fn Script.run_job(mut s: Script, doc: Document, move job: Job) fails { Rend
 // Checkpoints run only after the outer script or callback has returned.
 // Nested jobs append to the tail and share the enclosing task's budgets.
 fn Script.drain_microtasks(mut s: Script, doc: Document) fails { RenderError } {
-    if s.timers.ready.is_empty() { return }
+    if s.timers.jobs.is_empty() { return }
     let mode = s.mode
     let scope = s.scope
     s.mode = .Dispatch
+    s.returned = .None
     let next = 0u64
     while next < s.timers.ready.len() {
         let i = s.timers.ready[next]
@@ -221,7 +284,8 @@ fn Script.drain_microtasks(mut s: Script, doc: Document) fails { RenderError } {
         s.returned = .None
         next += 1
     }
-    if next != s.timers.jobs.len() { fail .UnsupportedScript }
+    // This subset has no external resolvers. After the queue empties, any
+    // remaining reactions depend on a cycle or an empty race and can never run.
     s.timers.ready.clear()
     s.timers.jobs.clear()
     s.scope = scope

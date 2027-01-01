@@ -31,6 +31,74 @@ test "promise chains preserve identity, return values and independent subscriber
     assert doc.title == "starta1011" && doc.events is .None
 }
 
+test "Promise.all snapshots array entries and preserves order when the first settles last" {
+    let doc = parse_local(r#"<script>
+        const later = Promise.resolve('A').then(x => Promise.resolve(x));
+        const items = [later, 'B', Promise.resolve('C'), later];
+        Promise.all(items).then(values => {
+            document.title += values.length + values[0] + values[1] + values[2] + values[3];
+        });
+        items[1] = 'changed';
+        Promise.all([]).then(values => document.title += values.length);
+        queueMicrotask(() => document.title += '/');
+    </script>"#)?
+    assert doc.title == "0/4ABCA"
+}
+
+test "Promise.all rejects once while allSettled reports each outcome" {
+    let doc = parse_local(r#"<script>
+        const late = Promise.resolve().then(() => { throw 'late'; });
+        const items = [late, 42, Promise.reject('first')];
+        Promise.all(items).catch(reason => document.title += reason);
+        Promise.allSettled(items).then(results => {
+            document.title += '/' + results[0].status + ':' + results[0].reason;
+            document.title += '/' + results[1].status + ':' + results[1].value;
+            document.title += '/' + results[2].status + ':' + results[2].reason;
+        });
+    </script>"#)?
+    assert doc.title == "first/rejected:late/fulfilled:42/rejected:first"
+}
+
+test "Promise.race takes the first settled input and unreachable reactions stay dormant" {
+    let doc = parse_local(r#"<script>
+        const never = Promise.race([]);
+        const one = Promise.resolve().then(() => two);
+        const two = Promise.resolve().then(() => one);
+        one.then(() => document.title = 'wrong');
+        Promise.race([never, Promise.reject('first'), 3]).catch(reason => document.title += reason);
+        Promise.race([Promise.resolve(1).then(x => x), 2]).then(value => document.title += value);
+    </script><script>
+        two.then(() => document.title = 'wrong');
+        never.catch(() => document.title = 'wrong');
+    </script><script>
+        Promise.all([never, Promise.reject('done')]).catch(value => document.title += value);
+    </script>"#)?
+    assert doc.title == "first2done"
+}
+
+test "an explicit return from an event listener leaves its Promise jobs runnable" {
+    let doc = parse_local(r#"<button>Go</button><script>
+        document.querySelector('button').addEventListener('click', () => {
+            Promise.all(['clicked']).then(values => document.title = values[0]);
+            return false;
+        });
+    </script>"#)?
+    assert dispatch(mut doc, 1, .Click)? && doc.title == "clicked"
+}
+
+test "Promise collection jobs share the checkpoint limit and retain sparse array slots" {
+    let doc = parse_local(r#"<script>
+        let items = [];
+        items[2] = 'last';
+        Promise.all(items).then(values => {
+            if (values[0] === undefined && values[1] === undefined) document.title = values[2];
+        });
+    </script>"#)?
+    assert doc.title == "last"
+    assert (try parse_local("<script>let a = []; a[64] = 1; Promise.all(a);</script>")) is .Err(.Limit)
+    assert (try parse_local("<script>let a = []; a[63] = 1; Promise.all(a).then(() => {});</script>")) is .Err(.Limit)
+}
+
 test "concise arrows return assignments and named callbacks read their defining scope" {
     let doc = parse_local(r#"<p>Initial</p><script>
         const label = document.querySelector('p');

@@ -50,7 +50,11 @@ queueMicrotask(() => { order += ' queued'; });
 order = 'sync';
 document.querySelector('button').addEventListener('click', () => {
     let message = 'before';
-    queueMicrotask(() => { result.textContent = message; });
+    const first = Promise.race([Promise.resolve('A'), 'B']);
+    const outcomes = Promise.allSettled([Promise.reject('offline')]);
+    Promise.all([first, outcomes]).then(values => {
+        result.textContent = message + ' ' + values[0] + ' ' + values[1][0].reason;
+    });
     message = 'After click';
 });
 </script>"""
@@ -292,8 +296,8 @@ def check_microtasks(ui, server):
     ui.visit(server.origin + "/microtasks")
     ui.expect("sync first queued first-chained timer")
     ui.keys("-k", "Tab", "-k", "Return")
-    ui.expect("After click")
-    print("Promise chaining, microtask order before timers and click capture passed")
+    ui.expect("After click A offline")
+    print("Promise chaining, array combinators, microtask order before timers and click capture passed")
 
 
 def check(env, first, second):
