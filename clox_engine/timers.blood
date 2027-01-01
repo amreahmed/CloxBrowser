@@ -1,12 +1,23 @@
 namespace clox_engine
 
+priv enum TimerAction {
+    Run { handler: JobHandler, value: ScriptValue },
+    Message(WorkerMessage),
+}
+
 priv struct Timer {
     id: i64,
     due_ms: u64,
     period_ms: u64,
-    body: str,
+    action: TimerAction,
     scope: i64 = 0,
-    message: Option<WorkerMessage> = .None,
+}
+
+priv fn Timer.bytes(timer: Timer) -> u64 {
+    match timer.action {
+        .Run { handler, .. } => handler.bytes(),
+        .Message(message) => message.bytes,
+    }
 }
 
 // Callbacks created by one invocation share locals, including changes made
@@ -17,7 +28,9 @@ priv struct TimerScope {
     bindings: Map<str, Binding>,
 }
 
-priv fn find_capture(scopes: Vec<TimerScope>, mut id: i64, name: str) -> Option<u64> {
+fn Script.capture(s: Script, name: str) -> Option<u64> {
+    let scopes = s.timers.scopes
+    let id = s.scope
     let i = scopes.len()
     while id != 0 && i > 0 {
         i -= 1
@@ -28,25 +41,8 @@ priv fn find_capture(scopes: Vec<TimerScope>, mut id: i64, name: str) -> Option<
     .None
 }
 
-priv fn capture_index(scopes: Vec<TimerScope>, start: i64, name: str) -> Option<u64> {
-    let id = start
-    find_capture(scopes, mut id, name)
-}
-
-@derive(Copy)
-enum Capture { Staged(u64), Saved(u64), Global }
-
-// A microtask can run before the scopes created by this task are committed.
-// Walk those first, then continue along the incoming timer's saved chain.
-fn Script.capture(s: Script, name: str) -> Capture {
-    let id = s.scope
-    if find_capture(s.timers.scopes, mut id, name) is .Some(i) { return .Staged(i) }
-    if find_capture(s.scopes, mut id, name) is .Some(i) { return .Saved(i) }
-    .Global
-}
-
-// Stage edits alongside DOM writes. Executing an interval never needs to
-// clone the other timers, their callback strings or the document's globals.
+// A single checkpoint can update several saved scopes with the same names.
+// Stage the bounded scope graph and pending reactions together for rollback.
 struct TimerEdits {
     next_id: i64 = 1,
     next_scope: i64 = 1,
@@ -110,28 +106,18 @@ fn Script.close_scope(mut s: Script, start: CaptureStart, move bindings: Map<str
     }
 }
 
-priv fn mark_parents(scopes: [TimerScope], mut live: Set<i64>) {
+fn EventState.prune_scopes(mut state: EventState) {
+    let live = Set.with_capacity<i64>(state.scopes.len())
+    for timer in state.timers { let _ = live.insert(timer.scope) }
+    for job in state.jobs { let _ = live.insert(job.scope) }
     // Parents precede children, so one reverse pass marks the whole chain.
-    let i = scopes.len
+    let i = state.scopes.len()
     while i > 0 {
         i -= 1
-        let scope = scopes[i]
+        let scope = state.scopes[i]
         if scope.parent != 0 && live.contains(scope.id) { let _ = live.insert(scope.parent) }
     }
-}
-
-priv fn live_scopes(state: EventState, edits: TimerEdits) -> Set<i64> {
-    let live = Set.with_capacity<i64>(state.scopes.len() + edits.scopes.len())
-    if state.scopes.is_empty() && edits.scopes.is_empty() { return live }
-    for timer in state.timers {
-        if timer.scope != 0 && !edits.cleared.contains(timer.id) { let _ = live.insert(timer.scope) }
-    }
-    for timer in edits.added {
-        if timer.scope != 0 && !edits.cleared.contains(timer.id) { let _ = live.insert(timer.scope) }
-    }
-    mark_parents(edits.scopes, mut live)
-    mark_parents(state.scopes, mut live)
-    live
+    state.scopes.retain { scope => live.contains(scope.id) }
 }
 
 priv fn validate_timers(edits: TimerEdits, current: [Timer]) fails { RenderError } {
@@ -141,14 +127,12 @@ priv fn validate_timers(edits: TimerEdits, current: [Timer]) fails { RenderError
     for timer in current {
         if edits.cleared.contains(timer.id) { continue }
         count += 1
-        bytes += timer.body.len()
-        if timer.message is .Some(message) { bytes += message.bytes }
+        bytes += timer.bytes()
     }
     for timer in edits.added {
         if edits.cleared.contains(timer.id) { continue }
         count += 1
-        bytes += timer.body.len()
-        if timer.message is .Some(message) { bytes += message.bytes }
+        bytes += timer.bytes()
     }
     if count > 64 || bytes > 65536 { fail .Limit }
 }
@@ -161,18 +145,16 @@ priv fn enqueue(mut timers: Vec<Timer>, move timer: Timer) {
     timers.insert(index, move timer) ?? return
 }
 
-priv fn apply_timers(move edits: TimerEdits, mut state: EventState, live: Set<i64>, reschedule: bool) {
+priv fn apply_timers(move edits: TimerEdits, mut state: EventState, reschedule: bool) {
     state.next_id = edits.next_id
     state.next_scope = edits.next_scope
+    state.scopes = move edits.scopes
+    state.jobs = move edits.jobs
     let repeat: Option<Timer> = if reschedule && !edits.cleared.contains(state.timers[0].id) {
         state.timers.try_remove(0)
     } else { .None }
     if !edits.cleared.is_empty() {
         state.timers.retain { timer => !edits.cleared.contains(timer.id) }
-        state.scopes.retain { scope => live.contains(scope.id) }
-    }
-    for scope in move edits.scopes {
-        if live.contains(scope.id) { state.scopes.push(move scope) }
     }
     for timer in move edits.added {
         if !edits.cleared.contains(timer.id) { enqueue(mut state.timers, move timer) }
@@ -185,7 +167,7 @@ fn EventState.prune_worker_messages(mut state: EventState) {
     if !state.workers.is_empty() {
         let workers = state.workers
         state.timers.retain { timer =>
-            if timer.message is .Some(message) { workers[message.id].active } else { true }
+            if timer.action is .Message(message) { workers[message.id].active } else { true }
         }
     }
 }

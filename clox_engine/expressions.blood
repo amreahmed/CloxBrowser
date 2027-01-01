@@ -41,14 +41,19 @@ fn ScriptValue.as_text(move value: ScriptValue) -> str {
         .Undefined => "undefined",
         .Element(_) => "[object HTMLElement]",
         .Elements(_) => "[object NodeList]",
-        .Event => "[object Event]",
+        .Event(_) => "[object Event]",
         .Function { body, .. } => body,
+        .Resolver { .. } => "function () { [native code] }",
         .Object(_) => "[object Object]",
     }
 }
 
 fn ScriptValue.nullish(value: ScriptValue) -> bool {
     value is .Null || value is .Undefined
+}
+
+fn ScriptValue.callable(value: ScriptValue) -> bool {
+    value is .Function { .. } || value is .Resolver { .. }
 }
 
 fn ScriptValue.truthy(value: ScriptValue) -> bool {
@@ -67,7 +72,7 @@ priv fn ScriptValue.type_name(value: ScriptValue) -> str {
         .Number(_) | .Decimal(_) | .NaN => "number",
         .Boolean(_) => "boolean",
         .Undefined => "undefined",
-        .Function { .. } => "function",
+        .Function { .. } | .Resolver { .. } => "function",
         _ => "object",
     }
 }
@@ -102,7 +107,10 @@ priv fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     if a is .Element(x) && b is .Element(y) { return x == y }
     if a is .Object(x) && b is .Object(y) { return x == y }
     if a is .Function { id: x, .. } && b is .Function { id: y, .. } { return x == y }
-    if a is .Event && b is .Event { return true }
+    if a is .Resolver { target: x, reject: p } && b is .Resolver { target: y, reject: q } {
+        return x == y && p == q
+    }
+    if a is .Event(x) && b is .Event(y) { return x == y }
     if strict { return false }
     let .Ok(x) = try a.numeric() else { return false }
     let .Ok(y) = try b.numeric() else { return false }

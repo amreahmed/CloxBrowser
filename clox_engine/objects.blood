@@ -33,7 +33,7 @@ fn Script.literal(mut s: Script, doc: Document, array: bool) -> ScriptValue fail
                 object.props.insert("$index", .Element(node))
             }
         } else if !s.skipping() {
-            check_item(key, value)?
+            check_key(key)?
             object.props.insert(move key, move value)
         }
         if !s.take(',')? {
@@ -68,10 +68,9 @@ fn Script.primitive(s: Script, move value: ScriptValue) -> ScriptValue {
     value
 }
 
-priv fn check_item(key: str, value: ScriptValue) fails { RenderError } {
+priv fn check_key(key: str) fails { RenderError } {
     if key.len() > 256 { fail .Limit }
     if key == "__proto__" { fail .UnsupportedScript }
-    if value is .Event { fail .UnsupportedScript }
 }
 
 // The optional token ends before a decimal digit, as in "flag?.5:0".
@@ -120,7 +119,7 @@ fn Script.get_property(mut s: Script, value: ScriptValue, key: str) -> ScriptVal
 fn Script.set_property(mut s: Script, value: ScriptValue, move key: str, move item: ScriptValue) fails { RenderError } {
     if s.skipping() { return }
     let .Object(id) = value else { fail .UnsupportedScript }
-    check_item(key, item)?
+    check_key(key)?
     if s.objects[id].length is .Some(length) {
         let i = std.num.parse_u64(key) ?? fail .UnsupportedScript
         if i >= 256 { fail .Limit }
@@ -216,7 +215,7 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> S
     let skip = s.skip_effects
     let chain = false
     loop {
-        if value is .Element(_) || value is .Elements(_) || value is .Event {
+        if value is .Element(_) || value is .Elements(_) || value is .Event(_) {
             value = s.dom_tail(doc, move value, false)?
             break
         }
@@ -273,6 +272,8 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> S
 // to account for shared data and to recycle unreferenced cycles between tasks.
 priv struct Retained {
     bytes: u64 = 0,
+    locals: u64 = 0,
+    scopes: Set<i64> = Set.with_capacity(0),
     marked: Set<u64> = Set.with_capacity(0),
     queue: Vec<u64> = [],
 }
@@ -285,49 +286,70 @@ priv fn Retained.visit(mut usage: Retained, value: ScriptValue) {
             usage.bytes += body.len() + self_name.len()
             for param in params { usage.bytes += param.len() }
         },
-        .Object(id) => {
+        .Object(id) | .Event(id) | .Resolver { target: id, .. } => {
             if usage.marked.insert(id) { usage.queue.push(id) }
         },
         _ => {},
     }
 }
 
-fn Script.validate_bindings(mut s: Script, live: Set<i64>) fails { RenderError } {
-    if s.objects.is_empty() && s.bindings.is_empty() && s.captured.is_empty() && s.timers.scopes.is_empty() { return }
+priv fn Retained.visit_scope(mut usage: Retained, scopes: [TimerScope], start: i64) {
+    let id = start
+    let i = scopes.len
+    while id != 0 && i > 0 {
+        i -= 1
+        if scopes[i].id != id { continue }
+        if !usage.scopes.insert(id) { return }
+        usage.locals += scopes[i].bindings.len()
+        for binding in scopes[i].bindings.values_view() { usage.visit(binding.value) }
+        id = scopes[i].parent
+    }
+}
+
+priv fn Retained.visit_timer(mut usage: Retained, timer: Timer, edits: TimerEdits) {
+    if edits.cleared.contains(timer.id) { return }
+    usage.visit_scope(edits.scopes, timer.scope)
+    if timer.action is .Run { handler, value } {
+        usage.visit(value)
+        if handler is .Resolver { target, .. } { usage.visit(.Object(target)) }
+    }
+}
+
+fn Script.validate_bindings(mut s: Script, current: [Timer]) fails { RenderError } {
     let usage = Retained {}
-    let locals = 0u64
     for name in s.globals.keys_view() {
         if s.bindings.contains(name) { continue }
         if s.globals.get_view(name) is .Some(binding) { usage.visit(binding.value) }
     }
     for binding in s.bindings.values_view() { usage.visit(binding.value) }
-    for i in 0..s.scopes.len() {
-        let scope = s.scopes[i]
-        if !live.contains(scope.id) { continue }
-        locals += scope.bindings.len()
-        for name in scope.bindings.keys_view() {
-            if s.captured.get_view(name) is .Some(binding) && capture_index(s.scopes, s.scope, name) == .Some(i) {
-                usage.visit(binding.value)
-            } else if scope.bindings.get_view(name) is .Some(binding) {
-                usage.visit(binding.value)
-            }
-        }
-    }
-    for scope in s.timers.scopes {
-        if !live.contains(scope.id) { continue }
-        locals += scope.bindings.len()
-        for binding in scope.bindings.values_view() { usage.visit(binding.value) }
-    }
+    for timer in current { usage.visit_timer(timer, s.timers) }
+    for timer in s.timers.added { usage.visit_timer(timer, s.timers) }
     let i = 0u64
     while i < usage.queue.len() {
-        if s.objects[usage.queue[i]].boxed is .Some(value) { usage.visit(value) }
-        if s.objects[usage.queue[i]].promise is .Some(.Settled { value, .. }) { usage.visit(value) }
-        let props = s.objects[usage.queue[i]].props
+        let id = usage.queue[i]
+        if s.objects[id].boxed is .Some(value) { usage.visit(value) }
+        if s.objects[id].promise is .Some(.Settled { value, .. }) { usage.visit(value) }
+        // A reachable source owns its subscribers. An unreachable source
+        // cannot be settled, even if a subscriber captured its resolver.
+        for job in s.timers.jobs {
+            let .React { source, target, reaction } = job.kind else { continue }
+            if source != id { continue }
+            usage.visit(.Object(target))
+            usage.visit_scope(s.timers.scopes, job.scope)
+            if reaction is .Collect { output, .. } { usage.visit(.Object(output)) }
+            if reaction is .Chain { success, failure } {
+                if success is .Some(.Resolver { target: other, .. }) { usage.visit(.Object(other)) }
+                if failure is .Some(.Resolver { target: other, .. }) { usage.visit(.Object(other)) }
+            }
+        }
+        let props = s.objects[id].props
         for key in props.keys_view() { usage.bytes += key.len() + 16 }
         for value in props.values_view() { usage.visit(value) }
         i += 1
     }
-    if usage.bytes > OPERAND_BYTES || locals > 256 { fail .Limit }
+    if usage.bytes > OPERAND_BYTES || usage.locals > 256 { fail .Limit }
+    s.timers.scopes.retain { scope => usage.scopes.contains(scope.id) }
+    s.timers.jobs.retain { job => job.kind is .React { source, .. } && usage.marked.contains(source) }
     for id in 0..s.objects.len() {
         if !s.objects[id].free && !usage.marked.contains(id) {
             s.objects[id] = ScriptObject { props: Map.new(), free: true }

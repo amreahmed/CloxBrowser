@@ -8,7 +8,7 @@ fn Script.starts_dom(mut s: Script, name: str) -> bool fails { RenderError } {
     if !dot && !s.source.matches_at(s.at, "[") { return false }
     if !s.skipping() {
         let item = s.binding(name)?.value
-        return item is .Element(_) || item is .Event || item is .Elements(_)
+        return item is .Element(_) || item is .Event(_) || item is .Elements(_)
     }
     if !dot { return false }
     let start = s.at
@@ -32,20 +32,36 @@ fn Script.dom_statement(mut s: Script, doc: Document, first: str) fails { Render
     let _ = s.dom_chain(doc, first, true)?
 }
 
-priv fn Script.event_property(mut s: Script, name: str) -> ScriptValue fails { RenderError } {
+// All listeners see the same event. A saved event keeps its own data and
+// participates in the ordinary object tracing and node remapping passes.
+fn Script.event_value(mut s: Script) -> ScriptValue fails { RenderError } {
+    if s.event.id is .Some(id) { return .Event(id) }
+    let object = ScriptObject { props: Map.new() }
+    object.props.insert("target", .Element(s.event.target))
+    object.props.insert("type", .Text(s.event.kind.name()))
+    object.props.insert("key", .Text(s.event.key.clone()))
+    object.props.insert("defaultPrevented", .Boolean(false))
+    let id = allocate_slot(mut s.objects, move object)?
+    s.event.id = .Some(id)
+    .Event(id)
+}
+
+priv fn Script.event_property(mut s: Script, value: ScriptValue, name: str) -> ScriptValue fails { RenderError } {
+    let method = name == "preventDefault" || name == "stopPropagation"
+    if method && (!s.take('(')? || !s.take(')')?) { fail .UnsupportedScript }
+    if s.skipping() { return .Undefined }
+    let .Event(id) = value else { fail .UnsupportedScript }
+    let active = s.event.id == .Some(id)
     match name {
-        "target" => .Element(s.event.target),
-        "currentTarget" => .Element(s.event.current),
-        "defaultPrevented" => .Boolean(s.event.prevented),
-        "type" => .Text(s.event.kind.name()),
-        "key" => .Text(s.event.key.clone()),
+        "target" | "defaultPrevented" | "type" | "key" => s.get_property(.Object(id), name)?,
+        "currentTarget" => if active { .Element(s.event.current) } else { .Null },
         "preventDefault" | "stopPropagation" => {
-            if !s.take('(')? || !s.take(')')? { fail .UnsupportedScript }
-            if !s.skipping() {
+            if active {
                 if name == "stopPropagation" { s.event.stopped = true }
                 else if s.event.kind != .Focus && s.event.kind != .Blur
                         && s.event.kind != .Input && s.event.kind != .Change {
                     s.event.prevented = true
+                    s.objects[id].props.insert("defaultPrevented", .Boolean(true))
                 }
             }
             .Undefined
@@ -82,8 +98,8 @@ fn Script.dom_tail(mut s: Script, doc: Document, move value: ScriptValue, statem
         let .Some(property) = s.property_key(doc, optional)? else { break }
         depth += 1
         if depth > 64 { fail .Limit }
-        if value is .Event || (s.skipping() && (property == "preventDefault" || property == "stopPropagation")) {
-            value = s.event_property(property)?
+        if value is .Event(_) || (s.skipping() && (property == "preventDefault" || property == "stopPropagation")) {
+            value = s.event_property(value, property)?
             continue
         }
         if value is .Elements(list) {

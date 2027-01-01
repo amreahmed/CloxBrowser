@@ -11,6 +11,9 @@ struct Worker {
     active: bool = true,
     bindings: Map<str, Binding> = Map.new(),
     objects: Vec<ScriptObject> = [],
+    scopes: Vec<TimerScope> = [],
+    next_scope: i64 = 1,
+    jobs: Vec<Microtask> = [],
     handler: Option<MessageHandler> = .None,
     page_handler: Option<MessageHandler> = .None,
 }
@@ -89,8 +92,7 @@ priv fn Script.queue_message(mut s: Script, id: u64, kind: MessageKind, data: Sc
     let message = WorkerMessage { id, kind, data: move snapshot, objects: move objects, bytes: graph.bytes }
     // Negative IDs keep clearTimeout from consuming a worker message.
     let task = Timer {
-        id: -s.timers.next_id, due_ms: s.now_ms, period_ms: 0, body: "",
-        message: .Some(move message),
+        id: -s.timers.next_id, due_ms: s.now_ms, period_ms: 0, action: .Message(move message),
     }
     s.timers.next_id += 1
     s.timers.added.push(move task)
@@ -135,7 +137,7 @@ fn Script.message_handler(mut s: Script, doc: Document) -> MessageHandler fails 
     s.skip()?
     let body = if s.source.matches_at(s.at, "{") {
         s.at = arrow
-        s.callback(doc)?
+        s.callback(doc, param)?
     } else {
         let start = s.at
         s.mode = .CheckBody
@@ -176,7 +178,7 @@ priv fn Script.run_message(mut s: Script, doc: Document, move handler: MessageHa
         let graph = MessageClone {}
         event.props.insert("data", graph.transfer(message.data, message.objects, mut s.objects)?)
         let value = s.allocate_object(move event)?
-        s.locals.insert(move handler.param, Binding { constant: false, value: move value })
+        s.locals.insert(move handler.param, Binding { constant: false, variable: true, value: move value })
     }
     s.source = move handler.body
     s.execute(doc)?
@@ -190,13 +192,16 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
         return s.run_message(doc, callback.clone(), message)?
     }
     let empty: Map<str, Binding> = Map.new()
-    let scopes: Vec<TimerScope> = []
     let blank = Document { nodes: [], css: "", policy: doc.policy }
+    let jobs = std.mem.take(mut s.workers[id].jobs)
     let worker = Script {
-        source: "", worker_id: .Some(id), globals: empty, scopes, locals: Map.new(),
+        source: "", worker_id: .Some(id), globals: empty, locals: Map.new(),
         bindings: std.mem.take(mut s.workers[id].bindings), objects: std.mem.take(mut s.workers[id].objects),
         writes: Map.new(), listeners: [], now_ms: s.now_ms,
-        timers: TimerEdits { next_id: s.timers.next_id },
+        timers: TimerEdits {
+            next_id: s.timers.next_id, next_scope: s.workers[id].next_scope,
+            scopes: std.mem.take(mut s.workers[id].scopes), job_bytes: pending_job_bytes(jobs), jobs: move jobs,
+        },
     }
     if message.kind == .Start {
         let .Text(source) = message.data else { fail .UnsupportedScript }
@@ -208,7 +213,10 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
         worker.run_message(blank, callback.clone(), message)?
     }
     worker.drain_microtasks(blank)?
-    worker.validate_bindings(Set.with_capacity(0))?
+    worker.validate_bindings([])?
+    s.workers[id].jobs = move worker.timers.jobs
+    s.workers[id].next_scope = worker.timers.next_scope
+    s.workers[id].scopes = move worker.timers.scopes
     s.workers[id].objects = move worker.objects
     s.workers[id].bindings = move worker.bindings
     s.timers.next_id = worker.timers.next_id

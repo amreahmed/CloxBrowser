@@ -157,7 +157,7 @@ test "repeated captures are bounded and cancellation releases their storage" {
 
 test "timer syntax, nesting, delay, retained source and queue size are bounded" {
     for bad in [
-        "setTimeout('code', 1)", "setTimeout(x => {}, 1)", "setInterval(() => 1, 1)",
+        "setTimeout('code', 1)", "setTimeout((x, y) => {}, 1)", "setInterval(() => , 1)",
         "setInterval(() => { alert(1) }, 100)", "setTimeout(() => {}, 'late')",
         "clearTimeout()", "clearInterval('id')", "let setTimeout=0",
     ] {

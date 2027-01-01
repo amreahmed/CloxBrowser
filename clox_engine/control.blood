@@ -26,6 +26,7 @@ fn Script.arguments(mut s: Script, doc: Document, consumed: u64 = 0) -> Vec<Scri
 }
 
 fn Script.construct(mut s: Script, doc: Document, name: str, wrap: bool) -> ScriptValue fails { RenderError } {
+    if name == "Promise" && wrap && (try s.binding(name)) is .Err(_) { return s.new_promise(doc)? }
     let args = s.arguments(doc)?
     if s.skipping() { return .Undefined }
     if name == "Worker" && wrap {
@@ -38,7 +39,7 @@ fn Script.construct(mut s: Script, doc: Document, name: str, wrap: bool) -> Scri
         if value.nullish() {
             return s.allocate_object(ScriptObject { props: Map.new() })?
         }
-        if value is .Object(_) || value is .Element(_) || value is .Elements(_) || value is .Function { .. } || value is .Event {
+        if value is .Object(_) || value is .Element(_) || value is .Elements(_) || value.callable() || value is .Event(_) {
             return value
         }
         return s.allocate_object(ScriptObject { props: Map.new(), boxed: .Some(move value) })?
@@ -55,7 +56,15 @@ fn Script.construct(mut s: Script, doc: Document, name: str, wrap: bool) -> Scri
 }
 
 fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails { RenderError } {
-    if name == "queueMicrotask" && (try s.binding(name)) is .Err(_) { return s.queue_microtask(doc)? }
+    if (try s.binding(name)) is .Ok(binding) {
+        // A declared variable may receive a resolver before dispatch.
+        if s.mode == .CheckBody && !binding.value.callable() && !(binding.value is .Undefined) {
+            fail .UnsupportedScript
+        }
+        let callee = if s.skipping() { ScriptValue.Undefined } else { binding.value.clone() }
+        return s.call(doc, move callee)?
+    }
+    if name == "queueMicrotask" { return s.queue_microtask(doc)? }
     if name == "postMessage" && s.worker_id is .Some(id) {
         s.post_message(doc, id, true)?
         return .Undefined
@@ -64,16 +73,23 @@ fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails {
     if name == "Boolean" || name == "String" || name == "Number" || name == "Object" {
         return s.construct(doc, name, false)?
     }
-    if s.mode == .CheckBody {
-        if !(s.binding(name)?.value is .Function { .. }) { fail .UnsupportedScript }
-    }
-    let callee = if s.skipping() { ScriptValue.Undefined } else { s.binding(name)?.value.clone() }
-    s.call(doc, move callee)?
+    if !s.skipping() || s.mode == .CheckBody { fail .UnsupportedScript }
+    s.call(doc, .Undefined)?
 }
 
 fn Script.call(mut s: Script, doc: Document, move callee: ScriptValue) -> ScriptValue fails { RenderError } {
     let args = s.arguments(doc)?
     if s.skipping() { return .Undefined }
+    s.call_with_args(doc, move callee, move args)?
+}
+
+fn Script.call_with_args(mut s: Script, doc: Document, move callee: ScriptValue,
+                         move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
+    if callee is .Resolver { target, reject } {
+        let value = args.try_remove(0) ?? ScriptValue.Undefined
+        s.resolve_once(target, reject, move value)?
+        return .Undefined
+    }
     if s.calls >= 12 { fail .Limit }
     let locals: Map<str, Binding> = Map.new()
     if callee is .Function { self_name, .. } && !self_name.is_empty() {
@@ -82,7 +98,7 @@ fn Script.call(mut s: Script, doc: Document, move callee: ScriptValue) -> Script
     let .Function { params, body, .. } = move callee else { fail .UnsupportedScript }
     for i in 0..params.len() {
         let value = if i < args.len() { args[i].clone() } else { ScriptValue.Undefined }
-        locals.insert(params[i].clone(), Binding { constant: false, value: move value })
+        locals.insert(params[i].clone(), Binding { constant: false, variable: true, value: move value })
     }
     let previous = std.mem.replace(mut s.locals, move locals)
     let source = std.mem.replace(mut s.source, move body)
@@ -136,6 +152,9 @@ fn Script.function_literal(mut s: Script, doc: Document, name: str, declared: bo
     if !name.is_empty() {
         let placeholder = ScriptValue.Function { id, self_name: "", params: [], body: "" }
         s.locals.insert(name.clone(), Binding { constant: true, value: move placeholder })
+    }
+    for param in params {
+        s.locals.insert(param.clone(), Binding { constant: false, variable: true, value: .Undefined })
     }
     s.mode = .CheckBody
     s.execute(doc)?
@@ -201,6 +220,8 @@ fn Script.declare(mut s: Script, doc: Document, keyword: str) fails { RenderErro
             if !s.blocks.is_empty() && !variable {
                 let i = s.blocks.len() - 1
                 declare_binding(mut s.blocks[i], move name, move binding, initialized)?
+            } else if variable && s.var_block is .Some(i) {
+                declare_binding(mut s.blocks[i], move name, move binding, initialized)?
             } else if s.mode != .Load {
                 declare_binding(mut s.locals, move name, move binding, initialized)?
             } else {
@@ -224,7 +245,7 @@ fn Script.assignment(mut s: Script, doc: Document, move first: str) fails { Rend
         ScriptValue.Undefined
     } else { s.binding(first)?.value.clone() }
     loop {
-        if (target is .Element(_) || target is .Elements(_) || target is .Event) &&
+        if (target is .Element(_) || target is .Elements(_) || target is .Event(_)) &&
                 (s.source.matches_at(s.at, ".") || s.source.matches_at(s.at, "[")) {
             let _ = s.dom_tail(doc, move target, true)?
             return
@@ -282,12 +303,10 @@ fn Script.assign_binding(mut s: Script, move first: str, move value: ScriptValue
         s.blocks[i].insert(move first, move binding)
     } else if s.locals.contains(first) {
         s.locals.insert(move first, move binding)
+    } else if s.capture(first) is .Some(i) {
+        s.timers.scopes[i].bindings.insert(move first, move binding)
     } else {
-        match s.capture(first) {
-            .Staged(i) => { s.timers.scopes[i].bindings.insert(move first, move binding) },
-            .Saved(_) => { s.captured.insert(move first, move binding) },
-            .Global => { s.bindings.insert(move first, move binding) },
-        }
+        s.bindings.insert(move first, move binding)
     }
 }
 

@@ -31,6 +31,233 @@ test "promise chains preserve identity, return values and independent subscriber
     assert doc.title == "starta1011" && doc.events is .None
 }
 
+test "Promise executors run synchronously and reactions wait for the checkpoint" {
+    let doc = parse_local(r#"<script>
+        let order = 'a';
+        const first = new Promise((resolve, reject) => {
+            order += 'b';
+            resolve('e');
+            order += 'c';
+        });
+        first.then(value => document.title += value);
+        const second = new Promise(done => done('f'));
+        second.then(value => document.title += value);
+        const third = new Promise(function (ok, fail) { fail('g'); });
+        third.catch(value => document.title += value);
+        document.title = order + 'd';
+    </script>"#)?
+    assert doc.title == "abcdefg" && doc.events is .None
+}
+
+test "Promise resolvers work as timer callbacks, aliases and chained handlers" {
+    let doc = parse_local(r#"<p></p><button>Go</button><script>
+        function start(resolve) {
+            const finish = resolve;
+            setTimeout(() => finish('A'), 1);
+        }
+        new Promise(start).then(value => document.title += value);
+        new Promise(Number => Number('B')).then(value => document.title += value);
+        const button = document.querySelector('button');
+        new Promise(resolve => setTimeout(resolve, 2, button)).then(el => document.title += el.textContent);
+        new Promise((ok, fail) => setTimeout(fail, 3, {reason: 'C'})).catch(e => document.title += e.reason);
+        document.querySelector('p').textContent = 'insert';
+        const source = new Promise(done => setTimeout(done, 4, 'D'));
+        new Promise((resolve, reject) => source.then(resolve, reject)).then(v => document.title += v);
+    </script>"#)?
+    assert doc.title == "B"
+    for i in 1..5 { let _ = run_task(mut doc, .Timer, i)? }
+    assert doc.title == "BAGoCD" && doc.events is .None
+}
+
+test "Promise executor return is ignored and rejected invalid calls leave outer bindings intact" {
+    let doc = parse_local(r#"<script>
+        let name = 'outer';
+        try { new Promise(5); } catch (e) { document.title = e.name; }
+        const pending = new Promise((resolve, reject) => {
+            var name = 'inner';
+            if (resolve !== reject && typeof resolve === 'function') resolve(name);
+            return 'ignored';
+        });
+        const skipped = false && new Promise(() => { name = 'bad'; });
+        pending.then(value => document.title += '/' + value + '/' + name);
+    </script>"#)?
+    assert doc.title == "TypeError/inner/outer"
+}
+
+test "Promise resolvers persist across scripts and reject self resolution and executor throws" {
+    let doc = parse_local(r#"<script>
+        let finish;
+        const pending = new Promise(resolve => { finish = resolve; });
+        pending.catch(error => document.title += error.name);
+    </script><script>
+        finish(pending);
+        const failed = new Promise((resolve, reject) => { throw 'thrown'; });
+        failed.catch(reason => document.title += '/' + reason);
+    </script>"#)?
+    assert doc.title == "TypeError/thrown"
+}
+
+test "Promise resolution locks out later calls and throws during pending adoption" {
+    let doc = parse_local(r#"<script>
+        const slow = new Promise(resolve => { setTimeout(() => { resolve('first'); }, 1); });
+        const outer = new Promise((resolve, reject) => {
+            resolve(slow);
+            reject('second');
+            resolve('third');
+            throw 'fourth';
+        });
+        outer.then(value => document.title += value, error => document.title += error);
+    </script>"#)?
+    assert doc.title.is_empty()
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "first" && doc.events is .None
+}
+
+test "Promise subscribers update distinct saved scopes from the same resolving timer" {
+    let doc = parse_local(r#"<script>
+        const pending = new Promise(resolve => { setTimeout(() => { resolve(5); }, 1); });
+        function watch(n) {
+            pending.then(value => { n += value; });
+            setTimeout(() => { document.title += '/' + n; }, 2);
+        }
+        watch(1);
+        watch(10);
+    </script>"#)?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title.is_empty()
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "/6"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "/6/15" && doc.events is .None
+}
+
+test "Promise.all retains partial results while a pending race settles only once" {
+    let doc = parse_local(r#"<script>
+        const late = new Promise(resolve => { setTimeout(() => { resolve('A'); }, 2); });
+        const early = new Promise(resolve => { setTimeout(() => { resolve({text: 'B'}); }, 1); });
+        Promise.all([late, '/', early]).then(items => {
+            document.title += items[0] + items[1] + items[2].text;
+        });
+        Promise.race([late, early]).then(winner => document.title += winner.text);
+    </script>"#)?
+    assert doc.title.is_empty()
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "B"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "BA/B" && doc.events is .None
+}
+
+test "saved events keep their original target across delayed reactions and a later dispatch" {
+    let doc = parse_local(r#"<p></p><button id="go">Go</button><script>
+        const button = document.getElementById('go');
+        let finish;
+        let saved;
+        const pending = new Promise(resolve => { finish = resolve; });
+        button.addEventListener('click', event => {
+            saved = Promise.resolve(event);
+            event.preventDefault();
+            document.querySelector('p').textContent = 'insert';
+            pending.then(next => {
+                if (next !== event && event.currentTarget === null) {
+                    document.title = event.type + '/' + event.target.id + '/' + next.key;
+                }
+                return event;
+            }).then(old => { if (old.defaultPrevented) document.title += '/cancelled'; });
+        });
+        button.addEventListener('keydown', event => {
+            finish(event);
+            saved.then(old => { old.preventDefault(); });
+            Promise.reject(event).catch(key => { if (key === event) document.title += '/same'; });
+        });
+    </script>"#)?
+    assert run_task(mut doc, .Event { node: 2, event: .Click }, 0)?.prevented
+    assert !run_task(mut doc, .Key { node: 3, key: "Enter" }, 1)?.prevented
+    assert doc.title == "click/go/Enter/same/cancelled"
+}
+
+test "callback parameters can invoke a supplied resolver and share a var declaration" {
+    let doc = parse_local(r#"<script>
+        function start(resolve) {
+            var resolve;
+            Promise.resolve(resolve).then(fn => fn('A'));
+        }
+        new Promise(start).then(value => { var value; document.title += value; });
+        new Promise(done => setTimeout(fn => { fn('B'); }, 1, done)).then(v => document.title += v);
+    </script>"#)?
+    assert doc.title == "A"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "AB"
+}
+
+test "unreachable pending reactions and captured cycles release their slots between tasks" {
+    let doc = parse_local(r#"<button>Go</button><script>
+        document.querySelector('button').addEventListener('click', event => {
+            const never = new Promise(() => {});
+            never.then(() => { document.title = event.type; });
+        });
+    </script>"#)?
+    for i in 0..140 { let _ = dispatch(mut doc, 1, .Click)? }
+    let .Some(state) = doc.events else { assert false; return }
+    assert state.get().scopes.is_empty() && state.get().jobs.is_empty()
+    assert doc.title.is_empty()
+}
+
+test "pending Promise subscribers share the callback source budget across events" {
+    let padding = " ".repeat(9000)
+    let doc = parse_local("<button>Go</button><script>
+        const pending = new Promise(() => {});
+        document.querySelector('button').addEventListener('click', () => {
+            document.title += 'x';
+            pending.then(() => { /*$padding*/ });
+        });
+    </script>")?
+    for i in 0..7 { let _ = dispatch(mut doc, 1, .Click)? }
+    assert (try dispatch(mut doc, 1, .Click)) is .Err(.Limit)
+    assert doc.title == "xxxxxxx"
+}
+
+test "Promise settlement and consumed subscribers roll back with a failed task" {
+    let doc = parse_local(r#"<script>
+        const pending = new Promise(resolve => {
+            setTimeout(() => {
+                resolve('bad');
+                queueMicrotask(() => { throw 'abort'; });
+            }, 1);
+            setTimeout(() => { resolve('retry'); }, 2);
+        });
+        function subscribe(prefix) {
+            pending.then(value => document.title += prefix + value);
+        }
+        subscribe('ok/');
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    assert doc.title.is_empty() && next_deadline(doc) == .Some(2)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "ok/retry" && doc.events is .None
+}
+
+test "worker Promise reactions retain message locals until a later message resolves them" {
+    let doc = parse_local(r#"<script>
+        const w = new Worker("data:text/javascript,let finish;" +
+            "const pending = new Promise(resolve => { finish = resolve; });" +
+            "onmessage = e => {" +
+                "if (e.data === 40) {" +
+                    "let base = e.data;" +
+                    "pending.then(value => { postMessage(base + value); });" +
+                "} else { finish(e.data); }" +
+            "};");
+        w.onmessage = e => { document.title += e.data; };
+        w.postMessage(40);
+        w.postMessage(2);
+    </script>"#)?
+    for i in 0..3 {
+        let _ = run_task(mut doc, .Timer, 0)?
+        assert doc.title.is_empty()
+    }
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == "42" && next_deadline(doc) is .None
+}
+
 test "Promise.all snapshots array entries and preserves order when the first settles last" {
     let doc = parse_local(r#"<script>
         const later = Promise.resolve('A').then(x => Promise.resolve(x));

@@ -21,6 +21,7 @@ pub struct EventState {
     priv text_bytes: u64 = 0,
     priv timers: Vec<Timer> = [],
     priv scopes: Vec<TimerScope> = [],
+    priv jobs: Vec<Microtask> = [],
     priv next_id: i64 = 1,
     priv next_scope: i64 = 1,
 }
@@ -68,8 +69,9 @@ pub fn element_by_id(doc: Document, id: str) -> Option<u64> {
 enum ScriptValue {
     Number(i64), Decimal(f64), NaN, Text(str), Boolean(bool), Null, Undefined,
     ErrorType(str),
-    Element(u64), Elements(Vec<u64>), Event,
+    Element(u64), Elements(Vec<u64>), Event(u64),
     Function { id: u64, self_name: str, params: Vec<str>, body: str },
+    Resolver { target: u64, reject: bool },
     Object(u64),
 }
 
@@ -87,6 +89,7 @@ struct ScriptObject {
 enum ScriptMode { Load, CheckBody, Dispatch }
 
 struct EventContext {
+    id: Option<u64> = .None,
     target: u64 = 0,
     current: u64 = 0,
     kind: DomEvent = .Click,
@@ -106,12 +109,11 @@ struct Script {
     at: u64 = 0,
     mode: ScriptMode = .Load,
     globals: view Map<str, Binding>,
-    scopes: view Vec<TimerScope>,
     scope: i64 = 0,
     bindings: Map<str, Binding>,
     locals: Map<str, Binding>,
     blocks: Vec<Map<str, Binding>> = [],
-    captured: Map<str, Binding> = Map.new(),
+    var_block: Option<u64> = .None,
     objects: Vec<ScriptObject> = [],
     workers: Vec<Worker> = [],
     worker_id: Option<u64> = .None,
@@ -288,14 +290,7 @@ priv fn has_child(doc: Document, node: u64) -> bool {
 fn Script.binding(s: Script, name: str) -> view Binding fails { RenderError } {
     if s.block_index(name) is .Some(i) { return s.blocks[i].get_view(name) ?? fail .UnsupportedScript }
     if s.locals.get_view(name) is .Some(local) { return local }
-    match s.capture(name) {
-        .Staged(i) => return s.timers.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript,
-        .Saved(i) => {
-            if s.captured.get_view(name) is .Some(pending) { return pending }
-            return s.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript
-        },
-        .Global => {},
-    }
+    if s.capture(name) is .Some(i) { return s.timers.scopes[i].bindings.get_view(name) ?? fail .UnsupportedScript }
     if s.bindings.get_view(name) is .Some(pending) { return pending }
     if s.globals.get_view(name) is .Some(global) { return global }
     fail .UnsupportedScript
@@ -341,29 +336,40 @@ fn Script.listen(mut s: Script, doc: Document, node: u64) fails { RenderError } 
         param = s.name()?
         if reserved_name(param) || (parenthesized && !s.take(')')?) { fail .UnsupportedScript }
     }
-    let body = s.callback(doc)?
+    let body = s.callback(doc, param)?
     if !s.take(')')? { fail .UnsupportedScript }
     if !s.skipping() { s.listeners.push(Listener { node, event, param: move param, body: move body }) }
 }
 
-fn Script.callback(mut s: Script, doc: Document) -> str fails { RenderError } {
+fn Script.callback(mut s: Script, doc: Document, param: str) -> str fails { RenderError } {
     s.skip()?
     if !s.source.matches_at(s.at, "=>") { fail .UnsupportedScript }
     s.at += 2
-    s.callback_body(doc)?
+    s.callback_body(doc, param)?
 }
 
-fn Script.callback_body(mut s: Script, doc: Document) -> str fails { RenderError } {
-    if !s.take('{')? { fail .UnsupportedScript }
+fn Script.callback_body(mut s: Script, doc: Document, param: str, concise: bool = false) -> str fails { RenderError } {
+    if !concise && !s.take('{')? { fail .UnsupportedScript }
     // Parse with the same grammar and limits, deferring reads until dispatch.
     let start = s.at
     let mode = s.mode
-    let outer = std.mem.take(mut s.locals)
+    // Keep enclosing bindings visible when checking calls through parameters.
+    // Declarations inside the callback belong to its own function scope.
+    let var_block = s.var_block
+    s.var_block = .Some(s.blocks.len())
+    let bindings: Map<str, Binding> = Map.new()
+    if !param.is_empty() {
+        bindings.insert(param.clone(), Binding { constant: false, variable: true, value: .Undefined })
+    }
+    s.blocks.push(move bindings)
     s.mode = .CheckBody
-    s.execute(doc)?
-    s.locals = move outer
+    if concise { let _ = s.expression(doc)? }
+    else { s.statements_until(doc, true)? }
+    let _ = s.blocks.pop() ?? fail .UnsupportedScript
+    s.var_block = var_block
     s.mode = mode
     let end = s.at
+    if concise { return "return ${s.source[start..end]}" }
     if !s.take('}')? { fail .UnsupportedScript }
     if mode == .CheckBody { "" } else { s.source[start..end].clone() }
 }
@@ -372,12 +378,15 @@ fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue
     if s.worker_id is .Some(_) { fail .UnsupportedScript }
     if s.depth >= 4 { fail .Limit }
     s.depth += 1
-    if !s.take('(')? || !s.take('(')? || !s.take(')')? { fail .UnsupportedScript }
-    let body = s.callback(doc)?
+    if !s.take('(')? { fail .UnsupportedScript }
+    let callback = s.job_handler(doc)?
     let delay = if s.take(',')? { s.expression(doc)? } else { ScriptValue.Number(0) }
+    let value = if s.take(',')? { s.expression(doc)? } else { ScriptValue.Undefined }
     if !s.take(')')? { fail .UnsupportedScript }
     s.depth -= 1
     if s.skipping() { return .Number(0) }
+    let .Some(handler) = move callback else { fail .UnsupportedScript }
+    let scope = if handler is .Callback { global: false, .. } { -1i64 } else { 0i64 }
     let .Number(ms) = delay else { fail .UnsupportedScript }
     let id = s.timers.next_id
     if id > 2147483647 || ms > 2147483647 { fail .Limit }
@@ -385,8 +394,9 @@ fn Script.schedule(mut s: Script, doc: Document, repeating: bool) -> ScriptValue
     let minimum = if repeating { 16i64 } else { 0i64 }
     let duration = std.num.max(ms, minimum).to_u64()
     s.timers.added.push(Timer {
-        id, scope: -1, due_ms: std.u64.saturating_add(s.now_ms, duration),
-        period_ms: if repeating { duration } else { 0 }, body: move body,
+        id, scope, due_ms: std.u64.saturating_add(s.now_ms, duration),
+        period_ms: if repeating { duration } else { 0 },
+        action: .Run { handler: move handler, value: move value },
     })
     .Number(id)
 }
@@ -432,7 +442,7 @@ fn Script.statement(mut s: Script, doc: Document) fails { RenderError } {
         return
     }
     s.skip()?
-    if first == "navigator" || (first == "Promise" && (try s.binding(first)) is .Err(_))
+    if first == "new" || first == "navigator" || (first == "Promise" && (try s.binding(first)) is .Err(_))
             || s.source.matches_at(s.at, "(") || s.source.matches_at(s.at, "==")
             || s.source.matches_at(s.at, "?")
             || s.source.matches_at(s.at, "!=") || s.source.matches_at(s.at, ";")
@@ -449,9 +459,11 @@ fn Script.execute(mut s: Script, doc: Document) fails { RenderError } {
     if s.mode != .CheckBody { s.returned = .None }
     let start = s.timers.capture_start()
     let outer = std.mem.take(mut s.blocks)
+    let var_block = s.var_block.take()
     s.statements_until(doc, s.mode == .CheckBody)?
     if s.mode != .CheckBody && s.calls == 0 && s.thrown is .Some(_) { fail .UnsupportedScript }
     s.blocks = move outer
+    s.var_block = var_block
     let locals = std.mem.take(mut s.locals)
     s.close_scope(start, move locals, s.scope)?
 }
@@ -461,9 +473,8 @@ fn Script.execute(mut s: Script, doc: Document) fails { RenderError } {
 pub fn check_script_syntax(source: str) fails { RenderError } {
     if source.len() > MAX_SCRIPT_BYTES { fail .Limit }
     let empty: Map<str, Binding> = Map.new()
-    let scopes: Vec<TimerScope> = []
     let s = Script {
-        source: source.clone(), globals: empty, scopes, bindings: Map.new(), locals: Map.new(),
+        source: source.clone(), globals: empty, bindings: Map.new(), locals: Map.new(),
         writes: Map.new(), listeners: [], skip_effects: true,
     }
     s.execute(Document { nodes: [], css: "" })?
@@ -572,6 +583,7 @@ priv fn EventState.remap(mut state: EventState, changes: Changes) {
             state.objects[i].promise = .Some(match move promise {
                 .Settled { rejected, value } => .Settled { rejected, value: value.remapped(changes) },
                 .Pending => .Pending,
+                .Adopting => .Adopting,
             })
         }
         let entries = std.mem.take(mut state.objects[i].props).into_entries()
@@ -581,6 +593,12 @@ priv fn EventState.remap(mut state: EventState, changes: Changes) {
     }
     remap_bindings(mut state.bindings, changes)
     for i in 0..state.scopes.len() { remap_bindings(mut state.scopes[i].bindings, changes) }
+    for i in 0..state.timers.len() {
+        if state.timers[i].action is .Run { handler, value } && (value is .Element(_) || value is .Elements(_)) {
+            let remapped = value.clone().remapped(changes)
+            state.timers[i].action = .Run { handler: handler.clone(), value: move remapped }
+        }
+    }
 }
 
 priv fn commit(mut doc: Document, mut state: EventState, move writes: Map<u64, str>, move dom: DomEdits)
@@ -668,9 +686,8 @@ fn Document.remap_languages(mut doc: Document, changes: Changes) {
 // element. Bindings, pending writes and all budgets span the whole document.
 priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError } {
     let empty: Map<str, Binding> = Map.new()
-    let scopes: Vec<TimerScope> = []
     let s = Script {
-        source: "", globals: empty, scopes, bindings: Map.new(), locals: Map.new(),
+        source: "", globals: empty, bindings: Map.new(), locals: Map.new(),
         writes: Map.new(), listeners: [],
     }
     for source in sources {
@@ -682,8 +699,7 @@ priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError 
     let state = EventState {
         bindings: Map.new(), listeners: [], text_bytes: doc.title.len(),
     }
-    let live = live_scopes(state, s.timers)
-    s.validate_bindings(live)?
+    s.validate_bindings(state.timers)?
     state.listeners = move s.listeners
     state.bindings = move s.bindings
     state.objects = move s.objects
@@ -695,7 +711,7 @@ priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError 
     let changes = commit(mut doc, mut state, move s.writes, move s.dom)?
     if !changes.inserted.is_empty() { doc.remap_languages(changes) }
     if move s.storage is .Some(data) { doc.storage = move data }
-    apply_timers(move s.timers, mut state, live, false)
+    apply_timers(move s.timers, mut state, false)
     state.remap(changes)
     if !state.listeners.is_empty() || !state.timers.is_empty() { doc.events = .Some(Box.new(move state)) }
 }
@@ -703,9 +719,12 @@ priv fn run_scripts(mut doc: Document, sources: [view str]) fails { RenderError 
 priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask, now_ms: u64)
         -> Changes fails { RenderError } {
     let s = Script {
-        source: "", mode: .Dispatch, globals: state.bindings, scopes: state.scopes, bindings: Map.new(),
+        source: "", mode: .Dispatch, globals: state.bindings, bindings: Map.new(),
         locals: Map.new(), writes: Map.new(), listeners: [],
-        now_ms, timers: TimerEdits { next_id: state.next_id, next_scope: state.next_scope },
+        now_ms, timers: TimerEdits {
+            next_id: state.next_id, next_scope: state.next_scope, scopes: state.scopes.clone(),
+            jobs: state.jobs.clone(), job_bytes: pending_job_bytes(state.jobs),
+        },
         objects: state.objects.clone(),
         workers: state.workers.clone(),
     }
@@ -716,24 +735,22 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
             let timer = state.timers[0]
             if timer.period_ms == 0 { s.timers.cleared.push(timer.id) }
             s.scope = timer.scope
-            if timer.message is .Some(message) {
-                s.deliver_message(doc, message)?
-            } else {
-                s.source = timer.body.clone()
-                s.execute(doc)?
+            match timer.action {
+                .Message(message) => s.deliver_message(doc, message)?,
+                .Run { handler, value } => {
+                    s.charge(value)?
+                    s.run_handler(doc, handler.clone(), value.clone())?
+                },
             }
             s.drain_microtasks(doc)?
         },
     }
     validate_timers(s.timers, state.timers)?
-    let live = live_scopes(state, s.timers)
-    s.validate_bindings(live)?
-    let scope = s.scope
+    s.validate_bindings(state.timers)?
     let prevented = s.event.prevented
     let dom = move s.dom
     let writes = move s.writes
     let pending = move s.bindings
-    let captured = move s.captured
     let objects = move s.objects
     let timers = move s.timers
     let changes = commit(mut doc, mut state, move writes, move dom)?
@@ -745,17 +762,12 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
     for (name, binding) in move pending.into_entries() {
         state.bindings.insert(move name, move binding)
     }
-    for (name, binding) in move captured.into_entries() {
-        if capture_index(state.scopes, scope, name) is .Some(i) {
-            state.scopes[i].bindings.insert(move name, move binding)
-        }
-    }
     if task is .Timer {
         // Missed periods coalesce into this tick, including after a tab switch.
         let period = state.timers[0].period_ms
         state.timers[0].due_ms = std.u64.saturating_add(now_ms, period)
     }
-    apply_timers(move timers, mut state, live, task is .Timer)
+    apply_timers(move timers, mut state, task is .Timer)
     state.remap(changes)
     changes
 }
@@ -775,7 +787,8 @@ fn Script.dispatch_event(mut s: Script, doc: Document, listeners: [Listener], ta
             s.source = listener.body.clone()
             s.at = 0
             if !listener.param.is_empty() {
-                s.locals.insert(listener.param.clone(), Binding { constant: false, value: .Event })
+                let value = s.event_value()?
+                s.locals.insert(listener.param.clone(), Binding { constant: false, variable: true, value: move value })
             }
             s.execute(doc)?
             s.drain_microtasks(doc)?
@@ -839,12 +852,11 @@ pub fn run_task(mut doc: Document, task: ScriptTask, now_ms: u64) -> Changes fai
     if task is .Timer && result is .Err(_) {
         let removed = state.timers.try_remove(0)
         // A worker that failed to start cannot handle queued or future messages.
-        if removed is .Some(timer) && timer.message is .Some(message) && message.kind == .Start {
+        if removed is .Some(timer) && timer.action is .Message(message) && message.kind == .Start {
             state.workers[message.id] = Worker { active: false }
             state.prune_worker_messages()
         }
-        let live = live_scopes(state, TimerEdits {})
-        state.scopes.retain { scope => live.contains(scope.id) }
+        state.prune_scopes()
     }
     if !state.listeners.is_empty() || !state.timers.is_empty() {
         boxed.set(move state)
