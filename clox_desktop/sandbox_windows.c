@@ -126,13 +126,37 @@ static bool set_limits(HANDLE job) {
         SetInformationJobObject(job, JobObjectBasicUIRestrictions, &ui, sizeof(ui));
 }
 
+// Windows rewrites profile and temporary paths for an AppContainer. Give it
+// those paths while keeping the rest of the broker's environment private.
+static bool renderer_environment(WCHAR *block, DWORD capacity) {
+    static const PCWSTR names[] = {
+        L"APPDATA", L"LOCALAPPDATA", L"SystemRoot", L"TEMP", L"TMP", L"USERPROFILE", L"windir"
+    };
+    DWORD used = 0;
+    for (size_t i = 0; i < ARRAYSIZE(names); ++i) {
+        DWORD length = lstrlenW(names[i]);
+        if (capacity - used <= length + 2) return false;
+        CopyMemory(block + used, names[i], length * sizeof(WCHAR));
+        used += length;
+        block[used++] = L'=';
+        DWORD available = capacity - used - 1;
+        DWORD count = GetEnvironmentVariableW(names[i], block + used, available);
+        if (!count || count >= available) return false;
+        used += count + 1;
+    }
+    block[used] = 0;
+    return true;
+}
+
 static bool launch(Child *child, PCWSTR image, HANDLE client, PSID sid) {
-    WCHAR system[MAX_PATH], env[MAX_PATH + 16] = L"SystemRoot=";
+    WCHAR system[MAX_PATH], env[8192];
     WCHAR args[] = L"clox-browser --clox-renderer";
     DWORD length = GetSystemDirectoryW(system, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
-    length = GetWindowsDirectoryW(env + 11, MAX_PATH);
-    if (!length || length >= MAX_PATH) return false;
+    if (!renderer_environment(env, ARRAYSIZE(env))) {
+        LAUNCH_ERROR("Build renderer environment");
+        return false;
+    }
 
     STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
@@ -255,8 +279,6 @@ static uint64_t spawn_image(PCWSTR image) {
             *slot = child;
         }
         ReleaseSRWLockExclusive(&lock);
-    } else {
-        LAUNCH_ERROR("Start renderer");
     }
     if (!child.id) stop(&child);
     return child.id;
