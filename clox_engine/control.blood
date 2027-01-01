@@ -55,6 +55,7 @@ fn Script.construct(mut s: Script, doc: Document, name: str, wrap: bool) -> Scri
 }
 
 fn Script.invoke(mut s: Script, doc: Document, name: str) -> ScriptValue fails { RenderError } {
+    if name == "queueMicrotask" && (try s.binding(name)) is .Err(_) { return s.queue_microtask(doc)? }
     if name == "postMessage" && s.worker_id is .Some(id) {
         s.post_message(doc, id, true)?
         return .Undefined
@@ -232,6 +233,11 @@ fn Script.assignment(mut s: Script, doc: Document, move first: str) fails { Rend
         if target is .Object(object) && s.objects[object].worker_id is .Some(id) {
             return s.worker_member(doc, id, key)?
         }
+        if s.promise_method(target, key) && s.take('(')? {
+            let child = s.react(doc, target, key)?
+            let _ = s.properties(doc, move child)?
+            return
+        }
         if key == "push" && s.take('(')? {
             let _ = s.push_items(doc, target)?
             return
@@ -276,10 +282,12 @@ fn Script.assign_binding(mut s: Script, move first: str, move value: ScriptValue
         s.blocks[i].insert(move first, move binding)
     } else if s.locals.contains(first) {
         s.locals.insert(move first, move binding)
-    } else if capture_index(s.scopes, s.scope, first) is .Some(_) {
-        s.captured.insert(move first, move binding)
     } else {
-        s.bindings.insert(move first, move binding)
+        match s.capture(first) {
+            .Staged(i) => { s.timers.scopes[i].bindings.insert(move first, move binding) },
+            .Saved(_) => { s.captured.insert(move first, move binding) },
+            .Global => { s.bindings.insert(move first, move binding) },
+        }
     }
 }
 

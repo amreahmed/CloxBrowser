@@ -1,0 +1,229 @@
+namespace clox_engine
+
+// Promises live in the ordinary object arena so identity and settled values
+// survive across tasks. Reactions only live until the current checkpoint.
+enum PromiseState {
+    Pending,
+    Settled { rejected: bool, value: ScriptValue },
+}
+
+priv struct JobHandler {
+    param: str,
+    body: str,
+    global: bool = false,
+}
+
+priv enum Job {
+    Call(JobHandler),
+    React { source: u64, target: u64, success: Option<JobHandler>, failure: Option<JobHandler> },
+    Adopt { source: u64, target: u64 },
+    Done,
+}
+
+struct Microtask {
+    kind: Job,
+    scope: i64 = -1,
+}
+
+// Registration order and run order differ for a chain. Only the reactions
+// of an already settled promise join the ready queue at registration time.
+priv fn Script.enqueue_job(mut s: Script, move kind: Job, scope: i64 = -1) fails { RenderError } {
+    let index = s.timers.jobs.len()
+    if index >= 64 { fail .Limit }
+    let waiting = kind is .React { source, .. } && s.objects[source].promise is .Some(.Pending)
+    if !waiting { s.timers.ready.push(index) }
+    s.timers.jobs.push(Microtask { kind: move kind, scope })
+}
+
+// Look ahead for a zero- or one-parameter callback. A different argument
+// is an ordinary expression, including when checking a user-defined .then().
+priv fn Script.inline_job_param(mut s: Script, function: bool) -> Option<str> fails { RenderError } {
+    let parens = s.take('(')?
+    if function && !parens { fail .UnsupportedScript }
+    let param = ""
+    if !parens || !s.take(')')? {
+        let .Ok(name) = try s.name() else { return .None }
+        if reserved_name(name) || (parens && !s.take(')')?) { return .None }
+        param = move name
+    }
+    if !function {
+        s.skip()?
+        if !s.source.matches_at(s.at, "=>") { return .None }
+        s.at += 2
+        s.skip()?
+    }
+    .Some(move param)
+}
+
+priv fn Script.job_handler(mut s: Script, doc: Document) -> Option<JobHandler> fails { RenderError } {
+    let argument = s.at
+    let function = s.take_keyword("function")?
+    let handler = if s.inline_job_param(function)? is .Some(param) {
+        let body = if function || s.source.matches_at(s.at, "{") {
+            s.callback_body(doc)?
+        } else {
+            let start = s.at
+            let mode = s.mode
+            s.mode = .CheckBody
+            let _ = s.expression(doc)?
+            s.mode = mode
+            "return ${s.source[start..s.at]}"
+        }
+        JobHandler { param: move param, body: move body }
+    } else {
+        s.at = argument
+        let value = s.expression(doc)?
+        if s.skipping() { return .None }
+        // Non-callable arguments pass the outcome through. A named function
+        // uses its defining globals, never the caller's locals.
+        let .Function { params, body, self_name, .. } = move value else { return .None }
+        if params.len() > 1 || !self_name.is_empty() { fail .UnsupportedScript }
+        JobHandler { param: if params.is_empty() { "" } else { params[0].clone() }, body: move body, global: true }
+    }
+    if s.skipping() { return .None }
+    s.timers.job_bytes += handler.param.len() + handler.body.len()
+    if s.timers.job_bytes > 65536 { fail .Limit }
+    .Some(move handler)
+}
+
+fn Script.queue_microtask(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    if s.depth >= 4 { fail .Limit }
+    s.depth += 1
+    let handler = s.job_handler(doc)?
+    if !s.take(')')? { fail .UnsupportedScript }
+    s.depth -= 1
+    if !s.skipping() {
+        let .Some(callback) = move handler else { fail .UnsupportedScript }
+        s.enqueue_job(.Call(move callback))?
+    }
+    .Undefined
+}
+
+priv fn Script.promise_source(s: Script, value: ScriptValue) -> Option<u64> fails { RenderError } {
+    if value is .Object(id) {
+        if s.objects[id].promise is .Some(_) { return .Some(id) }
+        // Assimilating arbitrary user-defined thenables needs callable properties.
+        if s.objects[id].props.get_view("then") is .Some(.Function { .. }) { fail .UnsupportedScript }
+    }
+    .None
+}
+
+fn Script.promise_static(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
+    if !s.take('.')? { fail .UnsupportedScript }
+    let method = s.name()?
+    if (method != "resolve" && method != "reject") || !s.take('(')? { fail .UnsupportedScript }
+    let args = s.arguments(doc)?
+    if s.skipping() { return .Undefined }
+    let rejected = method == "reject"
+    let value = if args.is_empty() { ScriptValue.Undefined } else { args.try_remove(0) ?? fail .UnsupportedScript }
+    if !rejected && s.promise_source(value)? is .Some(id) { return .Object(id) }
+    s.allocate_object(ScriptObject { props: Map.new(), promise: .Some(.Settled { rejected, value: move value }) })?
+}
+
+fn Script.promise_method(s: Script, value: ScriptValue, key: str) -> bool {
+    if key != "then" && key != "catch" { return false }
+    if s.skipping() { return true }
+    value is .Object(id) && s.objects[id].promise is .Some(_) && !s.objects[id].props.contains(key)
+}
+
+fn Script.react(mut s: Script, doc: Document, value: ScriptValue, method: str) -> ScriptValue fails { RenderError } {
+    if s.depth >= 4 { fail .Limit }
+    s.depth += 1
+    let success: Option<JobHandler> = .None
+    let failure: Option<JobHandler> = .None
+    if !s.take(')')? {
+        if method == "catch" {
+            failure = s.job_handler(doc)?
+        } else {
+            success = s.job_handler(doc)?
+            if s.take(',')? { failure = s.job_handler(doc)? }
+        }
+        if !s.take(')')? { fail .UnsupportedScript }
+    }
+    s.depth -= 1
+    if s.skipping() { return .Undefined }
+    let .Object(source) = value else { fail .UnsupportedScript }
+    let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
+    s.enqueue_job(.React { source, target, success: move success, failure: move failure })?
+    .Object(target)
+}
+
+priv fn Script.settle(mut s: Script, target: u64, failed: bool, move value: ScriptValue) fails { RenderError } {
+    let rejected = failed
+    if !rejected && s.promise_source(value)? is .Some(source) {
+        if source != target {
+            // Adopting a returned promise is itself asynchronous.
+            return s.enqueue_job(.Adopt { source, target }, 0)?
+        }
+        let _ = s.raise("TypeError", "TypeError")?
+        value = s.thrown.take() ?? fail .UnsupportedScript
+        rejected = true
+    }
+    s.objects[target].promise = .Some(.Settled { rejected, value: move value })
+    for i in 0..s.timers.jobs.len() {
+        if s.timers.jobs[i].kind is .React { source, .. } && source == target {
+            s.timers.ready.push(i)
+        }
+    }
+}
+
+priv fn Script.run_handler(mut s: Script, doc: Document, move handler: JobHandler, move value: ScriptValue)
+        fails { RenderError } {
+    if handler.global { s.scope = 0 }
+    if !handler.param.is_empty() {
+        s.locals.insert(move handler.param, Binding { constant: false, value: move value })
+    }
+    s.source = move handler.body
+    s.at = 0
+    s.execute(doc)?
+}
+
+priv fn Script.run_job(mut s: Script, doc: Document, move job: Job) fails { RenderError } {
+    match move job {
+        .Call(handler) => s.run_handler(doc, move handler, .Undefined)?,
+        .Adopt { source, target } => {
+            s.enqueue_job(.React { source, target, success: .None, failure: .None }, 0)?
+        },
+        .React { source, target, success, failure } => {
+            let .Some(.Settled { rejected, value }) = s.objects[source].promise else { fail .UnsupportedScript }
+            let failed = rejected
+            let result = value.clone()
+            s.charge(result)?
+            let handler = if rejected { move failure } else { move success }
+            if move handler is .Some(callback) {
+                // A JavaScript throw rejects the child. Engine errors still
+                // abort the transaction, including every staged DOM edit.
+                s.calls += 1
+                s.run_handler(doc, move callback, move result)?
+                s.calls -= 1
+                failed = s.thrown is .Some(_)
+                result = s.thrown.take() ?? s.returned.take() ?? ScriptValue.Undefined
+            }
+            s.settle(target, failed, move result)?
+        },
+        .Done => fail .UnsupportedScript,
+    }
+}
+
+// Checkpoints run only after the outer script or callback has returned.
+// Nested jobs append to the tail and share the enclosing task's budgets.
+fn Script.drain_microtasks(mut s: Script, doc: Document) fails { RenderError } {
+    if s.timers.ready.is_empty() { return }
+    let mode = s.mode
+    let scope = s.scope
+    s.mode = .Dispatch
+    let next = 0u64
+    while next < s.timers.ready.len() {
+        let i = s.timers.ready[next]
+        s.scope = s.timers.jobs[i].scope
+        let job = std.mem.replace(mut s.timers.jobs[i].kind, Job.Done)
+        s.run_job(doc, move job)?
+        s.returned = .None
+        next += 1
+    }
+    if next != s.timers.jobs.len() { fail .UnsupportedScript }
+    s.timers.ready.clear()
+    s.timers.jobs.clear()
+    s.scope = scope
+    s.mode = mode
+}

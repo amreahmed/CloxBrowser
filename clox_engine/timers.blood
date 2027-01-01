@@ -9,7 +9,7 @@ priv struct Timer {
     message: Option<WorkerMessage> = .None,
 }
 
-// Timers created by one invocation share its locals, including changes made
+// Callbacks created by one invocation share locals, including changes made
 // after registration. Each captured lexical block has its own parent link.
 priv struct TimerScope {
     id: i64,
@@ -17,8 +17,7 @@ priv struct TimerScope {
     bindings: Map<str, Binding>,
 }
 
-priv fn capture_index(scopes: Vec<TimerScope>, start: i64, name: str) -> Option<u64> {
-    let id = start
+priv fn find_capture(scopes: Vec<TimerScope>, mut id: i64, name: str) -> Option<u64> {
     let i = scopes.len()
     while id != 0 && i > 0 {
         i -= 1
@@ -29,28 +28,53 @@ priv fn capture_index(scopes: Vec<TimerScope>, start: i64, name: str) -> Option<
     .None
 }
 
+priv fn capture_index(scopes: Vec<TimerScope>, start: i64, name: str) -> Option<u64> {
+    let id = start
+    find_capture(scopes, mut id, name)
+}
+
+@derive(Copy)
+enum Capture { Staged(u64), Saved(u64), Global }
+
+// A microtask can run before the scopes created by this task are committed.
+// Walk those first, then continue along the incoming timer's saved chain.
+fn Script.capture(s: Script, name: str) -> Capture {
+    let id = s.scope
+    if find_capture(s.timers.scopes, mut id, name) is .Some(i) { return .Staged(i) }
+    if find_capture(s.scopes, mut id, name) is .Some(i) { return .Saved(i) }
+    .Global
+}
+
 // Stage edits alongside DOM writes. Executing an interval never needs to
 // clone the other timers, their callback strings or the document's globals.
 struct TimerEdits {
     next_id: i64 = 1,
+    next_scope: i64 = 1,
     added: Vec<Timer> = [],
     cleared: Vec<i64> = [],
     scopes: Vec<TimerScope> = [],
+    jobs: Vec<Microtask> = [],
+    ready: Vec<u64> = [],
+    job_bytes: u64 = 0,
 }
 
 @derive(Copy)
 struct CaptureStart {
     timer: u64,
     scope: u64,
+    job: u64,
 }
 
 fn TimerEdits.capture_start(edits: TimerEdits) -> CaptureStart {
-    CaptureStart { timer: edits.added.len(), scope: edits.scopes.len() }
+    CaptureStart { timer: edits.added.len(), scope: edits.scopes.len(), job: edits.jobs.len() }
 }
 
 fn TimerEdits.needs_capture(edits: TimerEdits, start: CaptureStart) -> bool {
     for i in start.timer..edits.added.len() {
         if edits.added[i].scope == -1 { return true }
+    }
+    for i in start.job..edits.jobs.len() {
+        if edits.jobs[i].scope == -1 { return true }
     }
     for i in start.scope..edits.scopes.len() {
         if edits.scopes[i].parent == -1 { return true }
@@ -58,21 +82,24 @@ fn TimerEdits.needs_capture(edits: TimerEdits, start: CaptureStart) -> bool {
     false
 }
 
-// A new timer's scope is -1 until its innermost nonempty block closes.
-// Functions finish their own chain so a caller cannot capture their timers.
+// A callback's scope is -1 until its innermost nonempty block closes.
+// Functions finish their own chain so a caller cannot capture their callbacks.
 fn Script.close_scope(mut s: Script, start: CaptureStart, move bindings: Map<str, Binding>,
                       parent: i64) fails { RenderError } {
     if bindings.is_empty() && parent == -1 { return }
     if !s.timers.needs_capture(start) { return }
     let id = parent
     if !bindings.is_empty() {
-        // At most 256 nonempty scopes per task. A task that captures a new
-        // scope has advanced next_id, so even cancelled timers cannot alias.
-        if s.timers.scopes.len() >= 256 { fail .Limit }
-        id = s.timers.next_id * 256 + s.timers.scopes.len().to_i64()
+        // Microtasks capture locals without allocating a public timer ID.
+        if s.timers.scopes.len() >= 256 || s.timers.next_scope == std.i64.MAX { fail .Limit }
+        id = s.timers.next_scope
+        s.timers.next_scope += 1
     }
     for i in start.timer..s.timers.added.len() {
         if s.timers.added[i].scope == -1 { s.timers.added[i].scope = id }
+    }
+    for i in start.job..s.timers.jobs.len() {
+        if s.timers.jobs[i].scope == -1 { s.timers.jobs[i].scope = id }
     }
     for i in start.scope..s.timers.scopes.len() {
         if s.timers.scopes[i].parent == -1 { s.timers.scopes[i].parent = id }
@@ -136,6 +163,7 @@ priv fn enqueue(mut timers: Vec<Timer>, move timer: Timer) {
 
 priv fn apply_timers(move edits: TimerEdits, mut state: EventState, live: Set<i64>, reschedule: bool) {
     state.next_id = edits.next_id
+    state.next_scope = edits.next_scope
     let repeat: Option<Timer> = if reschedule && !edits.cleared.contains(state.timers[0].id) {
         state.timers.try_remove(0)
     } else { .None }

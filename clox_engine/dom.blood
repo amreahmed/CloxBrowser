@@ -142,15 +142,19 @@ fn Script.dom_tail(mut s: Script, doc: Document, move value: ScriptValue, statem
             continue
         }
         s.skip()?
-        let assign = statement && !chain && !s.source.matches_at(s.at, ".") &&
-                !s.source.matches_at(s.at, "[") && !s.source.matches_at(s.at, "?.")
+        let assign = !chain && (s.assignment_operator() || (statement && !s.source.matches_at(s.at, ".") &&
+                !s.source.matches_at(s.at, "[") && !s.source.matches_at(s.at, "?.")))
         if assign {
             let old = if s.source.matches_at(s.at, "=") || s.skipping() {
                 ScriptValue.Undefined
             } else { s.read_property(doc, node, property)? }
             let item = s.update_value(doc, move old)?
-            if !s.skipping() { s.write_property(doc, node, property, move item)? }
             value = .Undefined
+            if !s.skipping() {
+                // A concise arrow can return the result of a DOM assignment.
+                if !statement { value = item.clone() }
+                s.write_property(doc, node, property, move item)?
+            }
             break
         }
         value = if s.skipping() { ScriptValue.Undefined } else { s.read_property(doc, node, property)? }

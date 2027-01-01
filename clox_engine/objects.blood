@@ -214,17 +214,28 @@ priv fn Script.predicate(mut s: Script, doc: Document, value: ScriptValue, find:
 
 fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> ScriptValue fails { RenderError } {
     let skip = s.skip_effects
+    let chain = false
     loop {
         if value is .Element(_) || value is .Elements(_) || value is .Event {
             value = s.dom_tail(doc, move value, false)?
             break
         }
         let optional = s.take_optional(value)?
+        if optional { chain = true }
         if s.take('(')? {
             value = s.call(doc, move value)?
             continue
         }
         let .Some(key) = s.property_key(doc, optional)? else { break }
+        s.skip()?
+        if s.assignment_operator() {
+            if chain { fail .ScriptSyntax }
+            let old = if s.source.matches_at(s.at, "=") { ScriptValue.Undefined } else { s.get_property(value, key)? }
+            let item = s.update_value(doc, move old)?
+            s.set_property(value, move key, item.clone())?
+            value = move item
+            break
+        }
         // A missing queried element stored in a binding has no DOM type.
         // Still parse a skipped event callback with the listener grammar.
         if optional && s.skipping() && key == "addEventListener" {
@@ -237,6 +248,8 @@ fn Script.properties(mut s: Script, doc: Document, move value: ScriptValue) -> S
         }
         if value is .Object(id) && s.objects[id].props.contains(key) {
             value = s.get_property(value, key)?
+        } else if s.promise_method(value, key) && s.take('(')? {
+            value = s.react(doc, value, key)?
         } else if key == "push" && s.take('(')? {
             value = s.push_items(doc, value)?
         } else if key == "split" && s.take('(')? {
@@ -308,6 +321,7 @@ fn Script.validate_bindings(mut s: Script, live: Set<i64>) fails { RenderError }
     let i = 0u64
     while i < usage.queue.len() {
         if s.objects[usage.queue[i]].boxed is .Some(value) { usage.visit(value) }
+        if s.objects[usage.queue[i]].promise is .Some(.Settled { value, .. }) { usage.visit(value) }
         let props = s.objects[usage.queue[i]].props
         for key in props.keys_view() { usage.bytes += key.len() + 16 }
         for value in props.values_view() { usage.visit(value) }

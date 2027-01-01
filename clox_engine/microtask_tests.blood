@@ -1,0 +1,192 @@
+namespace clox_engine
+
+test "microtasks drain in FIFO order between scripts and before a zero delay timer" {
+    let doc = parse_local(r#"<script>
+        let order = '';
+        setTimeout(() => { document.title += 'T'; }, 0);
+        Promise.resolve('A').then(x => {
+            order += x;
+            queueMicrotask(() => { order += 'C'; });
+            return 'D';
+        }).then(x => { order += x; });
+        queueMicrotask(() => { order += 'B'; });
+        order += 'S';
+    </script><script>document.title = order + 'E';</script>"#)?
+    assert doc.title == "SABCDE" && next_deadline(doc) == .Some(0)
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == "SABCDET" && doc.events is .None
+}
+
+test "promise chains preserve identity, return values and independent subscribers" {
+    let doc = parse_local(r#"<script>
+        const obj = {value: 4};
+        const p = Promise.resolve(obj);
+        const next = p.then(item => item.value * 2);
+        if (p === Promise.resolve(p) && next !== p) document.title = 'start';
+        next.then(function(value) { document.title += value; });
+        p.then(() => { document.title += 'a'; });
+        next.then(value => { document.title += value + 1; });
+        obj.value = 5;
+    </script>"#)?
+    assert doc.title == "starta1011" && doc.events is .None
+}
+
+test "concise arrows return assignments and named callbacks read their defining scope" {
+    let doc = parse_local(r#"<p>Initial</p><script>
+        const label = document.querySelector('p');
+        let n = 1;
+        function finish(value) { document.title = value + '/' + n; }
+        function schedule() {
+            let n = 4;
+            queueMicrotask(() => n += 2);
+            Promise.resolve().then(() => label.textContent = 'count ' + n).then(finish);
+        }
+        schedule();
+    </script>"#)?
+    assert doc.nodes[2].text == "count 6" && doc.title == "count 6/1"
+}
+
+test "promise rejection propagates through missing handlers and recovers from thrown values" {
+    let doc = parse_local(r#"<script>
+        Promise.reject('bad').then(v => 'wrong').catch(reason => {
+            document.title += reason;
+            throw 'again';
+        }).then(null, e => e + '!').then(v => { document.title += v; });
+        Promise.resolve().then(() => missing).catch(err => { document.title += err.name; });
+    </script>"#)?
+    assert doc.title == "badReferenceErroragain!"
+}
+
+test "concise callbacks can return a property assignment on a plain object" {
+    let doc = parse_local(r#"<script>
+        const item = {value: 1};
+        Promise.resolve(item).then(o => o.value += 3).then(n => document.title = n + '/' + item.value);
+    </script>"#)?
+    assert doc.title == "4/4"
+    assert (try parse_local("<script>let x = {}; Promise.resolve(x).then(o => o?.x.y = 1);</script>")) is .Err(_)
+}
+
+test "then accepts ordinary expressions and respects custom methods" {
+    let doc = parse_local(r#"<script>
+        function log(value) { document.title += value; }
+        const custom = {then: log};
+        let n = 4;
+        queueMicrotask(() => { custom.then(n + 1); });
+        Promise.resolve('ok').then(n * 2).then(custom.then);
+    </script>"#)?
+    assert doc.title == "5ok"
+}
+
+test "a throwing subscriber rejects only its own branch" {
+    let doc = parse_local(r#"<script>
+        const source = Promise.resolve('ready');
+        source.then(() => { throw 'failed'; }).catch(e => document.title += e);
+        source.then(v => document.title += v);
+    </script>"#)?
+    assert doc.title == "readyfailed"
+}
+
+test "promise adoption queues a new reaction and rejects self resolution" {
+    let doc = parse_local(r#"<script>
+        const p = Promise.resolve('A');
+        const child = p.then(() => p);
+        child.then(v => { document.title += v; });
+        const loop = p.then(() => loop);
+        loop.catch(err => { document.title += err.name; });
+        p.then(() => 'B').then(x => x).then(x => { document.title += x; });
+    </script>"#)?
+    assert doc.title == "TypeErrorBA"
+}
+
+test "microtasks share callback and block bindings with timers across dispatches" {
+    let doc = parse_local(r#"<button>Run</button><script>
+        const n = 'global';
+        document.querySelector('button').addEventListener('click', () => {
+            let n = 0;
+            for (let i = 0; i < 3; i++) {
+                queueMicrotask(() => { n += i; });
+            }
+            n = 10;
+            setTimeout(() => {
+                let suffix = '!';
+                queueMicrotask(() => { n += 1; document.title = n + suffix; });
+                setTimeout(() => { document.title += n; }, 1);
+            }, 1);
+        });
+        document.querySelector('button').addEventListener('click', () => {
+            Promise.resolve(n).then(value => { document.title = value; });
+        });
+    </script>"#)?
+    assert dispatch(mut doc, 1, .Click)? && doc.title == "global"
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "14!"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "14!14"
+    let .Some(state) = doc.events else { assert false; return }
+    assert state.get().scopes.is_empty()
+}
+
+test "settled promise payloads keep objects live and DOM references remap between events" {
+    let doc = parse_local(r#"<p></p><button>Run</button><script>
+        const p = Promise.resolve(document.querySelector('button'));
+        const data = Promise.resolve({text:'saved'});
+        document.querySelector('p').textContent = 'insert';
+        document.querySelector('button').addEventListener('click', () => {
+            p.then(button => { document.title += button.textContent; });
+            data.then(item => { document.title += item.text; });
+        });
+    </script>"#)?
+    for i in 0..2 { assert dispatch(mut doc, 3, .Click)? }
+    assert doc.title == "RunsavedRunsaved"
+}
+
+test "microtask failures roll back DOM, storage and timers and leave later tasks runnable" {
+    let page = prepare_web(r#"<title>Safe</title><script>
+        let n = 0;
+        const id = setTimeout(() => { document.title = n + '/' + localStorage.getItem('key'); }, 2);
+        setTimeout(() => {
+            n = 1;
+            queueMicrotask(() => {
+                document.title = 'bad';
+                localStorage.setItem('key', 'changed');
+                clearTimeout(id);
+                throw 'failed';
+            });
+        }, 1);
+    </script>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.UnsupportedScript)
+    assert doc.title == "Safe" && next_deadline(doc) == .Some(2)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "0/null"
+}
+
+test "worker microtasks finish before replies and promise handles cannot cross realms" {
+    let doc = parse_local(r#"<script>
+        const w = new Worker("data:text/javascript,onmessage=e=>{Promise.resolve(e.data).then(v=>{postMessage(v+1);});}");
+        w.onmessage = e => { queueMicrotask(() => { document.title += e.data; }); };
+        try { w.postMessage(Promise.resolve(1)); } catch (err) { document.title = err.name; }
+        w.postMessage(41);
+    </script>"#)?
+    assert doc.title == "DataCloneError"
+    for i in 0..3 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "DataCloneError42" && next_deadline(doc) is .None
+}
+
+test "microtask queue, source size and recursive scheduling are bounded" {
+    let over = "queueMicrotask(() => {});".repeat(65)
+    let padding = " ".repeat(9000)
+    for code in [
+        over,
+        "function repeat() { queueMicrotask(repeat); } repeat();",
+        "for (let i=0; i<8; i++) {queueMicrotask(() => { /*$padding*/ });}",
+    ] {
+        assert (try parse_local("<script>$code</script>")) is .Err(.Limit)
+    }
+    let doc = parse_local(r#"<script>
+        const skipped = false && queueMicrotask(() => {document.title = 'wrong';});
+        if (false) Promise.reject('ignored').catch(x => {document.title = x;});
+        Promise.resolve().then(() => {document.title = 'ok';});
+    </script>"#)?
+    assert doc.title == "ok" && doc.events is .None
+}

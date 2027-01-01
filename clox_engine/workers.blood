@@ -62,7 +62,8 @@ priv fn MessageClone.transfer(mut graph: MessageClone, data: ScriptValue, source
     while i < graph.queue.len() {
         let id = graph.queue[i]
         let object = source[id]
-        if object.worker_id is .Some(_) || object.boxed is .Some(_) || !object.exception.is_empty() {
+        if object.worker_id is .Some(_) || object.boxed is .Some(_) || object.promise is .Some(_)
+                || !object.exception.is_empty() {
             fail .UnsupportedScript
         }
         let slot = graph.slots.get_view(id) ?? fail .UnsupportedScript
@@ -206,6 +207,7 @@ fn Script.deliver_message(mut s: Script, doc: Document, message: WorkerMessage) 
         worker.mode = .Dispatch
         worker.run_message(blank, callback.clone(), message)?
     }
+    worker.drain_microtasks(blank)?
     worker.validate_bindings(Set.with_capacity(0))?
     s.workers[id].objects = move worker.objects
     s.workers[id].bindings = move worker.bindings

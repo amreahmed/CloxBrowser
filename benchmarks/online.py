@@ -38,6 +38,22 @@ STATE = """<p id="result">No storage</p><script>
 document.getElementById('result').textContent =
     'Data ' + localStorage.getItem('port') + ' ' + sessionStorage.getItem('seat');
 </script>"""
+MICROTASKS = """<p id="result">Waiting</p><button>Run</button><script>
+const result = document.getElementById('result');
+let order = '';
+setTimeout(() => { result.textContent = order + ' timer'; }, 0);
+Promise.resolve('first').then(value => {
+    order += ' ' + value;
+    return value + '-chained';
+}).then(value => { order += ' ' + value; });
+queueMicrotask(() => { order += ' queued'; });
+order = 'sync';
+document.querySelector('button').addEventListener('click', () => {
+    let message = 'before';
+    queueMicrotask(() => { result.textContent = message; });
+    message = 'After click';
+});
+</script>"""
 
 
 class Site(BaseHTTPRequestHandler):
@@ -77,6 +93,8 @@ class Site(BaseHTTPRequestHandler):
                 self.respond(SCRIPT, "text/javascript")
         elif self.path == "/state":
             self.respond(STATE)
+        elif self.path == "/microtasks":
+            self.respond(MICROTASKS)
         elif self.path in ("/sections", "/reader-sections"):
             headers = {}
             if self.path == "/reader-sections":
@@ -270,6 +288,14 @@ def check_fragments(ui, server):
     print("Active and Reader section links restored scroll on Back and Forward with one request per page")
 
 
+def check_microtasks(ui, server):
+    ui.visit(server.origin + "/microtasks")
+    ui.expect("sync first queued first-chained timer")
+    ui.keys("-k", "Tab", "-k", "Return")
+    ui.expect("After click")
+    print("Promise chaining, microtask order before timers and click capture passed")
+
+
 def check(env, first, second):
     first.other = second.origin
     url = first.origin
@@ -350,6 +376,7 @@ def check(env, first, second):
         assert first.requests[-1] == ("/state", None)
         check_search(ui, first)
         check_fragments(ui, first)
+        check_microtasks(ui, first)
     assert profile.read_bytes() == saved
     with window(env, url + "/state") as ui:
         ui.expect("Data Cairo null")
@@ -393,6 +420,7 @@ def check_tls(env, certs):
             ], server.submissions
             check_search(ui, server)
             check_fragments(ui, server)
+            check_microtasks(ui, server)
     print("Verified HTTPS form, protected clipboard, Secure cookie and same-origin POST passed")
 
 

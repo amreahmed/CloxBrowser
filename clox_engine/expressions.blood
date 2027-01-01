@@ -254,6 +254,7 @@ priv fn Script.atom(mut s: Script, doc: Document) -> ScriptValue fails { RenderE
         if !s.take('(')? { fail .UnsupportedScript }
         return s.construct(doc, constructor, true)?
     }
+    if name == "Promise" && (try s.binding(name)) is .Err(_) { return s.promise_static(doc)? }
     if name == "Number" && s.take('.')? {
         return match s.name()? {
             "NaN" => .NaN,
@@ -349,6 +350,15 @@ priv fn precedence(op: str) -> u64 {
     }
 }
 
+fn Script.assignment_operator(s: Script) -> bool {
+    if s.at >= s.source.len() { return false }
+    match s.source.byte(s.at) {
+        '=' => !s.source.matches_at(s.at, "==") && !s.source.matches_at(s.at, "=>"),
+        '+' | '-' | '*' | '/' | '%' => s.source.matches_at(s.at + 1, "="),
+        _ => false,
+    }
+}
+
 // Parse both branches, evaluating only the selected one. Recursion follows
 // precedence levels or explicit nesting, never the length of a flat chain.
 priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue fails { RenderError } {
@@ -360,11 +370,15 @@ priv fn Script.binary(mut s: Script, doc: Document, minimum: u64) -> ScriptValue
         if end > start && !std.text.is_ascii_digit(s.source.byte(start)) {
             s.at = end
             s.skip()?
-            if s.source.matches_at(s.at, "=") && !s.source.matches_at(s.at, "==") && !s.source.matches_at(s.at, "=>") {
+            if s.assignment_operator() {
                 let name = s.source[start..end].clone()
                 if reserved_name(name) { fail .UnsupportedScript }
-                s.at += 1
-                let value = s.binary(doc, 0)?
+                let value = if s.take('=')? {
+                    s.binary(doc, 0)?
+                } else {
+                    let old = if s.skipping() { ScriptValue.Undefined } else { s.binding(name)?.value.clone() }
+                    s.update_value(doc, move old)?
+                }
                 if !s.skipping() { s.assign_binding(move name, value.clone())? }
                 s.nesting -= 1
                 return value
