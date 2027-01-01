@@ -109,7 +109,7 @@ priv fn Catalog.named(mut catalog: Catalog, mut fonts: clox_engine.Fonts, face: 
     let plain = if bold { "" } else { stem.clone() }
     for candidate in [key, plain, system] {
         if candidate.is_empty() { continue }
-        let .Some(path) = catalog.paths.get_cloned(candidate) else { continue }
+        let .Some(path) = catalog.paths.get_view(candidate) else { continue }
         if path != direct && load_named(mut fonts, name, face.family, bold, path) {
             return fonts.bind(face, name, face.family, bold)
         }
