@@ -5,6 +5,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef CLOX_SANDBOX_PROBE
+#define LAUNCH_ERROR(stage) fprintf(stderr, "%s failed (Win32 %lu)\n", stage, GetLastError())
+#else
+#define LAUNCH_ERROR(stage) ((void)0)
+#endif
+
 // Each navigation gets a fresh low-privilege AppContainer SID without a
 // profile, filesystem grants or network capabilities. If the system or
 // installation cannot load this way, the broker only offers reader mode.
@@ -34,7 +40,7 @@ static bool restricted(HANDLE process, PSID expected) {
     HANDLE token;
     if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
     DWORD contained = 0, low = 0, size;
-    TOKEN_GROUPS caps;
+    TOKEN_GROUPS caps = {0};
     union {
         TOKEN_APPCONTAINER_INFORMATION info;
         BYTE bytes[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE];
@@ -45,6 +51,11 @@ static bool restricted(HANDLE process, PSID expected) {
         caps.GroupCount == 0 &&
         GetTokenInformation(token, TokenAppContainerSid, &identity, sizeof(identity), &size) &&
         identity.info.TokenAppContainer && (!expected || EqualSid(identity.info.TokenAppContainer, expected));
+#ifdef CLOX_SANDBOX_PROBE
+    if (!valid && expected)
+        fprintf(stderr, "Verify token failed (Win32 %lu, container %lu, LPAC %lu, capabilities %lu)\n",
+                GetLastError(), contained, low, caps.GroupCount);
+#endif
     CloseHandle(token);
     return valid;
 }
@@ -162,6 +173,7 @@ static bool launch(Child *child, PCWSTR image, HANDLE client, PSID sid) {
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
                                   &mitigation, sizeof(mitigation), NULL, NULL) &&
         CreateProcessW(image, args, NULL, NULL, TRUE, flags, env, system, &startup.StartupInfo, &process);
+    if (!started) LAUNCH_ERROR("Create suspended AppContainer process");
     if (initialized) DeleteProcThreadAttributeList(list);
     HeapFree(GetProcessHeap(), 0, list);
     if (!started) return false;
@@ -171,7 +183,10 @@ static bool launch(Child *child, PCWSTR image, HANDLE client, PSID sid) {
     BOOL assigned = FALSE;
     bool active = IsProcessInJob(child->process, child->job, &assigned) && assigned &&
         restricted(child->process, sid) && ResumeThread(process.hThread) == 1;
-    if (!active) TerminateProcess(child->process, 1);
+    if (!active) {
+        LAUNCH_ERROR("Verify and resume renderer");
+        TerminateProcess(child->process, 1);
+    }
     CloseHandle(process.hThread);
     return active;
 }
@@ -197,8 +212,15 @@ static bool start_child(Child *child, PCWSTR image, PCWSTR pipe, PSID sid) {
     if (client == INVALID_HANDLE_VALUE) return false;
     bool active = launch(child, image, client, sid);
     CloseHandle(client);
+    if (!active) return false;
     char ready;
-    return active && transfer(server, &ready, 1, false) && ready == 'R';
+    if (transfer(server, &ready, 1, false) && ready == 'R') return true;
+#ifdef CLOX_SANDBOX_PROBE
+    DWORD code;
+    if (GetExitCodeProcess(child->process, &code))
+        fprintf(stderr, "Renderer handshake failed (exit status 0x%08lx)\n", code);
+#endif
+    return false;
 }
 
 static uint64_t spawn_image(PCWSTR image) {
@@ -210,7 +232,10 @@ static uint64_t spawn_image(PCWSTR image) {
     name[0] = L'C';
     name[37] = 0;
     PSID sid = derive_sid(name);
-    if (!sid) return 0;
+    if (!sid) {
+        LAUNCH_ERROR("Derive AppContainer SID");
+        return 0;
+    }
     Child child = {0};
     if (start_child(&child, image, pipe, sid)) {
         AcquireSRWLockExclusive(&lock);
@@ -220,6 +245,8 @@ static uint64_t spawn_image(PCWSTR image) {
             *slot = child;
         }
         ReleaseSRWLockExclusive(&lock);
+    } else {
+        LAUNCH_ERROR("Start renderer");
     }
     FreeSid(sid);
     if (!child.id) stop(&child);

@@ -105,11 +105,14 @@ jobs:
             Copy-Item fixtures\*.html "$desktop\fixtures"
             cl.exe /nologo /std:c11 /Fobuild\windows-sandbox.obj /Febuild\windows-sandbox.exe packaging\windows-sandbox.c advapi32.lib ole32.lib
             icacls.exe $desktop /grant '*S-1-15-2-2:(OI)(CI)(RX)' /T
-            & ./build/windows-sandbox.exe "$desktop\clox-browser.exe"
+            # Collect both the sandbox and local UI results when a probe fails.
+            try { & ./build/windows-sandbox.exe "$desktop\clox-browser.exe" }
+            catch { $sandboxError = $_ }
             cl.exe /nologo /std:c11 /Fobuild\windows-smoke.obj /Febuild\windows-smoke.exe packaging\windows-smoke.c user32.lib shcore.lib oleacc.lib oleaut32.lib ole32.lib uuid.lib
             $probe = (Resolve-Path build\windows-smoke.exe).Path
             Push-Location $desktop
             try { & $probe } finally { Pop-Location }
+            if ($sandboxError) { throw $sandboxError }
             node packaging/windows-online.mjs $probe $desktop
             Compress-Archive "$desktop\*" build\clox-windows-x64.zip
           }
@@ -122,21 +125,21 @@ jobs:
             & "./build/clox-bench$suffix" $count > "build/render-$count.jsonl"
           }
           node packaging/check.mjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.os }}
           path: |
             build/clox-linux-x64.tar.gz
             build/clox-windows-x64.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: renderer-${{ matrix.os }}
           path: |
             build/first-light.png
             build/render-*.jsonl
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rank-${{ matrix.os }}
           path: build/rank.json

@@ -1,9 +1,10 @@
 // Native Windows CI passes the staged browser executable. Use the same
 // private launcher as the desktop, with the test harness as the IPC peer.
-#include "../clox_desktop/sandbox_windows.c"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define CLOX_SANDBOX_PROBE
+#include "../clox_desktop/sandbox_windows.c"
 
 static bool send_frame(uint64_t id, const char *text) {
     unsigned long length = (unsigned long)strlen(text);
