@@ -28,9 +28,7 @@ priv fn static_image(mut reader: Reader, tag: WebTag, images: bool) fails { Rend
         }
     }
     let href = tag.value("src").trim()
-    let end = std.num.min(href.find("?") ?? href.len(), href.find("#") ?? href.len())
-    if !images || href.is_empty() || href.len() > 8192 || href.starts_with("data:")
-            || href[..end].ends_with(".svg") || tag.has("crossorigin") {
+    if !images || href.is_empty() || href.len() > 8192 || href.starts_with("data:") || tag.has("crossorigin") {
         reader.text(tag.alt)?
         return
     }
@@ -106,6 +104,7 @@ pub fn prepare_static_web(source: str, policy: clox_core.WebPolicy, viewport: u6
     page.doc.policy = policy.clone()
     page.doc.viewport = viewport
     let at = 0u64
+    let icon: Option<InlineSvg> = .None
     loop {
         let .Some(tag) = reader.next_tag(source, mut at, .Static)? else { break }
         if tag.name == "meta" && tag.keyword("http-equiv") == "content-security-policy" {
@@ -114,6 +113,18 @@ pub fn prepare_static_web(source: str, policy: clox_core.WebPolicy, viewport: u6
         if tag.name == "base" && (tag.has("href") || tag.has("target")) { fail .UnsupportedHtml }
         if tag.name == "html" && !tag.closing && reader.skip_depth == 0 {
             page.doc.root_attributes(tag, mut reader.tree.nodes[0])
+        }
+        // Continue through Reader's normal skip and policy checks inside SVG.
+        // Only collect path geometry, ignoring references inside the icon.
+        if tag.name == "svg" && !tag.closing && !tag.hidden && !tag.single
+                && !reader.in_head && reader.skip_depth == 0 && page.doc.icons.len() < 256 {
+            icon = inline_svg(tag)
+        } else if icon.take() is .Some(current) {
+            if tag.name == "svg" && tag.closing && reader.skip_depth == 1 {
+                page.doc.finish_svg(mut reader, move current)?
+            } else if current.include(tag) {
+                icon = .Some(move current)
+            }
         }
         match tag.name {
             "script" | "iframe" | "textarea" | "noembed" | "xmp" => {
@@ -137,6 +148,9 @@ pub fn prepare_static_web(source: str, policy: clox_core.WebPolicy, viewport: u6
             },
             _ => {
                 if tag.name == "dialog" && !tag.has("open") { tag.hidden = true }
+                // A visible label may be redundant for a screen reader when
+                // another element provides the control's accessible name.
+                if tag.name == "label" { tag.aria_hidden = false }
                 if !reader.omit(tag, false) { page.static_element(mut reader, tag)? }
             },
         }

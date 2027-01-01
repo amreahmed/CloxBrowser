@@ -1,7 +1,7 @@
 namespace clox_engine
 
 @derive(Copy, Eq, Hash, std.Json)
-enum Display { Block, Flex, Grid, Hidden }
+enum Display { Block, Flex, Grid, Hidden, FocusLink }
 @derive(Copy, Eq, Hash, std.Json)
 enum Axis { Row, Reverse, Column }
 @derive(Copy, Eq, Hash, std.Json)
@@ -15,7 +15,7 @@ enum FloatSide { Left, Right, Both }
 @derive(Copy, Eq, Hash, std.Json)
 enum Leading { Normal, Pixels(u16), Hundredths(u16) }
 @derive(Copy, Eq, Hash, std.Json)
-enum Track { Pixels(u16), Fraction(u16) }
+enum Track { Pixels(u16), Fraction(u16), MinContent, MaxContent, Auto }
 
 // Retain a container description only on nodes which establish one.
 @derive(Eq, Hash, std.Json)
@@ -28,19 +28,27 @@ struct Container {
     row_gap: u16 = 0,
     column_gap: u16 = 0,
     tracks: Vec<Track> = [],
+    @std.Json(omit_empty)
+    rows: Option<u8> = .None,
 }
 
 pub fn Style.valid_flow(style: Style) -> bool {
+    if style.top_padding() > 16384 || style.bottom_padding() > 16384 { return false }
     if style.tab_size > 32 { return false }
     if style.float_side == .Some(.Both) { return false }
     if style.width_percent is .Some(n) && (n == 0 || n > 10000 || style.width != 0) { return false }
+    if style.min_width is .Some(n) && n > 16384 { return false }
     if style.max_width is .Some(n) && (n == 0 || n > 16384) { return false }
     if style.border_spacing is .Some(n) && n > 16384 { return false }
     if style.border_radius is .Some(n) && n > 16384 { return false }
+    if style.radius_percent is .Some(n) && (n > 5000 || style.border_radius is .Some(_)) { return false }
     if style.basis is .Some(n) && n > 16384 { return false }
     if style.leading is .Pixels(n) && (n == 0 || n > 16384) { return false }
     if style.leading is .Hundredths(n) && (n == 0 || n > 1000) { return false }
+    if style.area is .Some(area) && !area.fits(64, 64) { return false }
     let .Some(container) = style.container else { return true }
+    if container.rows is .Some(n) && (container.display != .Grid || n == 0 ||
+            container.tracks.is_empty() || container.tracks.len() * n.to_u64() > 64) { return false }
     if container.row_gap > 16384 || container.column_gap > 16384 ||
             container.tracks.len() > 64 || container.display == .Block { return false }
     for track in container.tracks {
@@ -60,28 +68,18 @@ priv fn css_number(raw: str) -> u16 fails { RenderError } {
     n.to_u16()
 }
 
-priv fn css_leading(value: str) -> Leading fails { RenderError } {
-    if value == "normal" { return .Normal }
-    if value.ends_with("px") {
-        let px = css_pixels(value)?
-        if px == 0 { fail .UnsupportedCss }
-        return .Pixels(px)
-    }
-    let dot = value.find(".") ?? value.len()
-    let whole = if dot == 0 { 0u64 } else { css_number(value[..dot])?.to_u64() }
-    let ratio = whole * 100
-    if dot < value.len() {
-        let fraction: view str = value[dot + 1..]
-        if fraction.len() > 2 { fail .UnsupportedCss }
-        ratio += css_number(fraction)?.to_u64() * (if fraction.len() == 1 { 10u64 } else { 1u64 })
-    }
-    if ratio == 0 || ratio > 1000 { fail .UnsupportedCss }
-    .Hundredths(ratio.to_u16())
-}
-
 priv fn css_track(value: str) -> Track fails { RenderError } {
-    if value.ends_with("fr") {
-        let n = css_number(value[..value.len() - 2])?
+    if value == "min-content" { return .MinContent }
+    if value == "max-content" { return .MaxContent }
+    let maximum: view str = value
+    if value.starts_with("minmax(") && value.ends_with(")") {
+        let comma = value.find(",") ?? fail .InvalidCss
+        if value[7..comma].trim_view() != "0" { fail .UnsupportedCss }
+        maximum = value[comma + 1..value.len() - 1].trim_view()
+    }
+    if maximum == "auto" { return .Auto }
+    if maximum.ends_with("fr") {
+        let n = css_number(maximum[..maximum.len() - 2])?
         if n == 0 { fail .UnsupportedCss }
         return .Fraction(n)
     }
@@ -101,7 +99,7 @@ priv fn css_tracks(value: str) -> Vec<Track> fails { RenderError } {
     let at = 0u64
     while at < value.len() {
         if tracks.len() == 64 { fail .Limit }
-        let end = value.skip_bytes(at) { b => !std.text.is_ascii_space(b) }
+        let end = web_css_delimiter(value, at, value.len(), " \n\t\r")
         tracks.push(css_track(value[at..end])?)
         at = value.skip_bytes(end, std.text.is_ascii_space)
     }
@@ -120,6 +118,11 @@ priv fn css_flex(value: str, mut d: Declarations) fails { RenderError } {
     d.basis = .Some(.None)
     if value == "none" || value == "initial" { return }
     if value == "auto" { d.grow = .Some(1); return }
+    if value.ends_with("px") && !value.contains(" ") {
+        d.basis = .Some(css_basis(value)?)
+        d.grow = .Some(1)
+        return
+    }
     let end = value.skip_bytes(0, std.text.is_ascii_digit)
     d.grow = .Some(css_number(value[..end])?)
     d.basis = .Some(.Some(0))
@@ -148,10 +151,17 @@ priv fn flow_declaration(key: str, value: str, mut d: Declarations) fails { Rend
             else { d.clear_side = .Some(side) }
         },
         "display" => d.display = .Some(match value {
-            "block" => .Block, "grid" => .Grid, "flex" => .Flex, "none" => .Hidden,
+            // Table layout uses the element tags. Restore the default flow
+            // when a media query reveals rows or cells previously hidden.
+            "block" | "table-row" | "table-cell" => .Block,
+            "grid" | "inline-grid" => .Grid,
+            "flex" | "inline-flex" => .Flex,
+            "none" => .Hidden,
             _ => fail .UnsupportedCss,
         }),
         "grid-template-columns" => d.tracks = .Some(css_tracks(value)?),
+        "grid-template-areas" => d.areas = .Some(css_areas(value)?),
+        "grid-area" => d.area_name = .Some(grid_area_name(value)?),
         "gap" => {
             let end = value.skip_bytes(0) { b => !std.text.is_ascii_space(b) }
             d.row_gap = .Some(css_length(value[..end])?)
@@ -185,10 +195,14 @@ priv fn flow_declaration(key: str, value: str, mut d: Declarations) fails { Rend
             "left" => .Left, "right" => .Right, "start" => .Start, "end" => .End, "center" => .Center,
             _ => fail .UnsupportedCss,
         }),
-        "line-height" => d.leading = .Some(css_leading(value)?),
-        "white-space" => d.preformatted = .Some(match value {
-            "normal" => false, "pre-wrap" | "break-spaces" => true, _ => fail .UnsupportedCss,
-        }),
+        "white-space" => {
+            d.preformatted = .Some(match value {
+                "normal" | "nowrap" => false,
+                "pre-wrap" | "break-spaces" => true,
+                _ => fail .UnsupportedCss,
+            })
+            d.nowrap = .Some(value == "nowrap")
+        },
         "tab-size" => {
             let tabs = css_number(value)?
             if tabs > 32 { fail .UnsupportedCss }

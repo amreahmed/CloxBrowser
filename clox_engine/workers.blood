@@ -49,7 +49,7 @@ priv fn MessageClone.value(mut graph: MessageClone, item: ScriptValue, mut targe
             if graph.slots.get_view(id) is .Some(slot) { return .Object(slot) }
             graph.bytes += 32
             if graph.bytes > MAX_SCRIPT_BYTES { fail .Limit }
-            let slot = allocate_slot(mut target, ScriptObject { props: Map.new() })?
+            let slot = arena_slot(mut target, ScriptObject { props: Map.new() })?
             graph.slots.insert(id, slot)
             graph.queue.push(id)
             return .Object(slot)
@@ -69,8 +69,8 @@ priv fn MessageClone.transfer(mut graph: MessageClone, data: ScriptValue, source
     while i < graph.queue.len() {
         let id = graph.queue[i]
         let object = source[id]
-        if object.worker_id is .Some(_) || object.boxed is .Some(_) || object.promise is .Some(_) || object.performance
-                || !object.exception.is_empty() {
+        if object.worker_id is .Some(_) || object.boxed is .Some(_) || object.promise is .Some(_)
+                || object.host != .Ordinary || !object.exception.is_empty() {
             fail .UnsupportedScript
         }
         let slot = graph.slots.get_view(id) ?? fail .UnsupportedScript

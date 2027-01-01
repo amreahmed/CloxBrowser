@@ -111,6 +111,43 @@ test "paint rounded backgrounds preserve curvature through scaled scrolling and 
     assert std.bytes.load_u32_be(scrolled.pixels, 2 * stride + 13 * 4) == 0xffffffff
 }
 
+test "paint web badge radii resolve em and rem after the font cascade" {
+    let doc = active_document(r#"<style>
+        :root { --rounded: .375rem; font-size:16px }
+        .badge { border-radius:2em; height:20px; width:60px; background:#def }
+        .badge { font-size:12px }
+        .action { border-radius:var(--rounded) }
+        .reset { border-radius:50%; border-radius:0 }
+    </style><div class="badge"></div><div class="badge action"></div><div class="badge reset"></div>"#)?
+    let styles = std.json.decode<Vec<Style>>(std.json.encode(web_styles(doc)?))?
+    assert styles[2].border_radius == .Some(24)
+    assert styles[3].border_radius == .Some(6)
+    assert styles[4].border_radius == .Some(0) && styles[4].radius_percent is .None
+    let page = layout(doc, styles, 96, 90)?
+    let pixels = paint(page.items, 96, 90)?
+    assert std.bytes.load_u32_be(pixels, (8 * 96 + 8) * 4) == 0xffffffff
+    assert std.bytes.load_u32_be(pixels, (8 * 96 + 38) * 4) == 0xddeeffff
+}
+
+test "paint percentage corners clip image and background to the same ellipse" {
+    let doc = parse_local("<img src='${STRIP}' style='width:32px;height:12px;border-radius:50%'>")?
+    let styles = std.json.decode<Vec<Style>>(std.json.encode(compute_styles(doc)?))?
+    assert styles[1].valid_flow() && styles[1].radius_percent == .Some(5000)
+    assert !Style { radius_percent: .Some(5001) }.valid_flow()
+    let page = layout(doc, styles, 32, 12)?
+    let canvas = Canvas.new(32, 12)?
+    let fonts = Fonts.new()
+    canvas.page(page.items, mut fonts, 0, 0, Selection {}, doc.media)?
+    let ellipse = Draw.Rect { x: 0, y: 0, width: 32, height: 12, radius_percent: 5000, color: 0xff0000ff }
+    let rect = paint([ellipse], 32, 12)?
+    for row in 0..12 {
+        let start = row * 32 * 4
+        assert canvas.pixels[start..start + 64] == rect[start..start + 64]
+    }
+    assert std.bytes.load_u32_be(rect, 6 * 4) == 0xffffffff
+    assert std.bytes.load_u32_be(rect, 15 * 4) == 0xff0000ff
+}
+
 test "paint scales an A over its background and clips a resized frame" {
     let items = [
         Draw.Rect { x: 0, y: 0, width: 13, height: 17, color: 0xEFFAFFFF },

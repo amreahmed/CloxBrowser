@@ -73,6 +73,10 @@ test "only supported raster image documents become inert image payloads" {
     for kind in ["image/svg+xml", "image/unknown", "audio/wav", "video/x-msvideo"] {
         reply.headers.set("Content-Type", kind)?
         assert (try decode_payload(reply.clone(), .Document)) is .Err(.UnsupportedType)
+        if kind == "image/svg+xml" {
+            assert decode(reply.clone(), .Image)? == "data:image/svg+xml;base64,/wAB"
+            assert (try decode(reply.clone(), .Script)) is .Err(.UnsupportedType)
+        } else { assert (try decode(reply.clone(), .Image)) is .Err(.UnsupportedType) }
     }
     reply.headers.set("Content-Type", "text/html")?
     reply.body = [65]

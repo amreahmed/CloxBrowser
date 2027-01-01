@@ -210,7 +210,7 @@ Linux has passed stages 1 through 5 for the documented workloads. Windows Server
 
 ## Phase 6. Everyday browsing
 
-**Progress on 1 January 2027.** The Linux package renders DuckDuckGo Lite’s styled search form and results in English and Arabic. Back restores the results after following an article link. Static mode renders GitHub’s repository table and Wikipedia’s article images with text flowing alongside them in both directions. Scripts and form controls are inactive in this mode. Opening `workspace.blood` and going Back restored the exact file listing and scroll position. [Screenshots](docs/images/clox-browsing.png) · [Implementation and live checks](REPORT.md#verification)
+**Progress on 1 January 2027.** The Linux package renders GitHub’s icons, file table and About sidebar and Wikipedia’s wordmark, article images and right-to-left text. Media queries update the layout during resize. Both pages returned to the same pixels after a 960 → 480 → 1280 → 960 px resize. GitHub and Wikipedia currently use Static mode with scripts and forms disabled. [Screenshots](docs/images/clox-browsing.png) · [Implementation and live checks](REPORT.md#verification)
 
 Use a fresh profile and a matching viewport, language, fonts and network for each comparison. Record the date, platform, build, final URL, time to first useful content, screenshots and actions that succeeded. Count a flow as passing when the user can finish it on the live site. Record visual differences, inactive controls, Reader text, metadata, JavaScript prompts and failed loads separately. Use small reproducible test pages for each fix and rerun the live flow.
 
@@ -225,13 +225,13 @@ Use a fresh profile and a matching viewport, language, fonts and network for eac
 
 ### Live browsing checks
 
-All five Google Search scripts ran together in a Linux replay, including generated code using `Object.create`, prototypes and symbols. Two subsequent timers failed. Both English and Arabic searches still showed a fallback link. [Replay and limits](REPORT.md#live-site-requirements)
+All five Google Search scripts run together in a Linux replay. The first timer exceeds the execution budget. The second reveals Google’s retry and feedback links, which appeared on live results pages in both languages. [Replay and limits](REPORT.md#live-site-requirements)
 
-1. Replay Google’s callbacks with bounded expression depth and array storage. Keep hidden elements addressable through the DOM and support their style updates. Verify script-driven navigation with origin and policy checks, then repeat both searches.
-2. Compare the same URLs with Chrome at multiple widths. Reevaluate media queries on resize, render SVG icons and improve header spacing, column layout and font metrics. Verify file listings and article text at each width.
+1. Profile repeated JavaScript execution and array and string operations. Reclaim temporary objects safely during long tasks and yield between batches so input remains responsive. Retest Google’s first callback with the same CPU and memory measurements. Verify navigation, opening results and Back in English and Arabic.
+2. Compare the same URLs with Chrome at desktop and phone widths. Improve narrow navigation and breadcrumb spacing, web fonts, CSS backgrounds and icons, positioning, borders and table layout. Support more SVG groups, strokes and transforms. Recheck file listings, article links and keyboard navigation at each width.
 3. Complete `var` hoisting and iterators, then extend regular expression support for repeated captures and unmatched backreferences. Build `async`/`await` on the Promise queue and load modules with origin and policy checks. GitHub’s repository page used an import map and six cross-origin modules. YouTube’s watch page sent two policies and over 1.3 MiB of inline scripts.
 
-- **DuckDuckGo Lite** — passed the same-tab search, result and Back checks for `web browser` and `القاهرة` on Linux. Repeat on Windows.
+- **DuckDuckGo Lite** — earlier Linux tests completed English and Arabic searches, opened results and restored the list on Back. Both latest searches asked for human verification. Repeat the full flow in an interactive session and on Windows.
 - **Google** — submit a query with Enter and the button, see actual results, open one and return. Repeat with Arabic and English.
 - **GitHub** — Static passed the file listing, source and Back checks. Load commit details, then verify interactive search, issues, pull requests and diff expansion.
 - **YouTube** — search for a video, play it with sound, pause, seek, change size and return to search.

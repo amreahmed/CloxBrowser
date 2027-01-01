@@ -47,12 +47,15 @@ pub struct Label {
 pub struct Document {
     policy: clox_core.WebPolicy = clox_core.WebPolicy {},
     languages: Map<u64, str> = Map.new(),
-    // RDFa type tokens are sparse and only needed in the renderer.
-    typeof_values: Map<u64, str> = Map.new(),
+    // Keep selector metadata sparse and out of the node snapshots.
+    selector_data: Map<u64, Map<str, str>> = Map.new(),
+    selector_bytes_left: u64 = 524288,
     root_data: Map<str, str> = Map.new(),
     viewport: u64 = 960,
+    media_sheets: Vec<MediaSheet> = [],
     pub nodes: Vec<Node>,
     pub media: Vec<Media> = [],
+    icons: Vec<InlineSvg> = [],
     pub labels: Vec<Label> = [],
     pub fields: Vec<FormControl> = [],
     pub css: str,
@@ -256,7 +259,7 @@ fn phrasing_tag(name: str) -> bool {
     match name {
         "a" | "abbr" | "b" | "bdi" | "bdo" | "cite" | "code" | "del" | "dfn" | "em" |
         "i" | "ins" | "kbd" | "mark" | "q" | "s" | "samp" | "small" | "span" | "strong" |
-        "sub" | "sup" | "time" | "u" | "var" => true,
+        "sub" | "sup" | "svg" | "time" | "tt" | "u" | "var" => true,
         _ => false,
     }
 }

@@ -1,16 +1,25 @@
 namespace clox_engine
 
+const MAX_OBJECT_ENTRIES: u64 = 256
+
 fn Script.literal(mut s: Script, doc: Document, array: bool) -> ScriptValue fails { RenderError } {
     s.at += 1
     let object = ScriptObject { props: Map.new() }
     let end = if array { ']' } else { '}' }
+    let length = 0u64
     while !s.take(end)? {
-        if object.props.len() >= 256 { fail .Limit }
+        if array {
+            if length >= MAX_ARRAY_LENGTH { fail .Limit }
+            if s.take(',')? {
+                length += 1
+                continue
+            }
+            if object.props.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
+        } else if object.props.len() >= MAX_OBJECT_ENTRIES { fail .Limit }
         if s.at == s.source.len() { fail .UnsupportedScript }
         let c = s.source.byte(s.at)
         let key = if array {
-            let i = object.props.len()
-            "$i"
+            "$length"
         } else if c == '"' || c == '\'' {
             encode_key(s.quoted()?)
         } else if c == '[' {
@@ -29,14 +38,17 @@ fn Script.literal(mut s: Script, doc: Document, array: bool) -> ScriptValue fail
         let value = s.expression(doc)?
         if !s.skipping() && spread {
             let .Elements(nodes) = value else { fail .UnsupportedScript }
-            if object.props.len() + nodes.len() > 256 { fail .Limit }
+            if object.props.len() + nodes.len() > MAX_ARRAY_ENTRIES || length + nodes.len() > MAX_ARRAY_LENGTH {
+                fail .Limit
+            }
             for node in nodes {
-                let index = object.props.len()
-                object.props.insert("$index", .Element(node))
+                object.props.insert("$length", .Element(node))
+                length += 1
             }
         } else if !s.skipping() {
             check_key(key)?
             object.props.insert(move key, move value)
+            if array { length += 1 }
         }
         if !s.take(',')? {
             if !s.take(end)? { fail .UnsupportedScript }
@@ -44,27 +56,49 @@ fn Script.literal(mut s: Script, doc: Document, array: bool) -> ScriptValue fail
         }
     }
     if s.skipping() { return .Undefined }
-    if array { object.length = .Some(object.props.len()) }
+    if array { object.length = .Some(length) }
     s.allocate_object(move object)?
 }
 
-fn allocate_slot(mut objects: Vec<ScriptObject>, move object: ScriptObject) -> u64 fails { RenderError } {
+const MAX_OBJECTS: u64 = 128
+const MAX_TIMER_OBJECTS: u64 = 384
+
+// A timer can leave a larger arena for a subsequent ordinary event. Count
+// occupied slots so holes from that timer never expand the event's budget.
+fn arena_slot(mut objects: Vec<ScriptObject>, move object: ScriptObject, limit: u64 = MAX_OBJECTS)
+        -> u64 fails { RenderError } {
     if object.length is .Some(_) { object.prototype = .Array }
     if object.regexp is .Some(_) { object.prototype = .RegExp }
+    let id = objects.len()
+    let used = 0u64
     for i in 0..objects.len() {
         if objects[i].free {
-            objects[i] = move object
-            return i
+            if id == objects.len() { id = i }
+        } else {
+            used += 1
+            if used >= limit { fail .Limit }
         }
     }
-    let id = objects.len()
-    if id >= 128 { fail .Limit }
-    objects.push(move object)
+    if id == objects.len() { objects.push(move object) }
+    else { objects[id] = move object }
     id
 }
 
+fn Script.allocate_slot(mut s: Script, move object: ScriptObject) -> u64 fails { RenderError } {
+    let limit = if s.expanded_timer { MAX_TIMER_OBJECTS } else { MAX_OBJECTS }
+    arena_slot(mut s.objects, move object, limit)?
+}
+
 fn Script.allocate_object(mut s: Script, move object: ScriptObject) -> ScriptValue fails { RenderError } {
-    .Object(allocate_slot(mut s.objects, move object)?)
+    if object.length is .Some(_) { s.charge_array_entries(object.props.len())? }
+    .Object(s.allocate_slot(move object)?)
+}
+
+// Charge new slots independently of the values they contain. In particular,
+// copying an array of empty strings still occupies space in the task arena.
+priv fn Script.charge_array_entries(mut s: Script, count: u64) fails { RenderError } {
+    if count > MAX_ARRAY_ENTRIES || count * 16 > s.bytes_left { fail .Limit }
+    s.bytes_left -= count * 16
 }
 
 fn Script.construct_array(mut s: Script, move args: Vec<ScriptValue>) -> ScriptValue fails { RenderError } {
@@ -73,7 +107,7 @@ fn Script.construct_array(mut s: Script, move args: Vec<ScriptValue>) -> ScriptV
         if !length.is_finite() || length < 0.0 || length > 4294967295.0 || length.trunc() != length {
             return s.raise("RangeError", "RangeError")?
         }
-        if length > 16384.0 { fail .Limit }
+        if length > MAX_ARRAY_LENGTH.to_f64() { fail .Limit }
         return s.allocate_object(ScriptObject { props: Map.new(), length: .Some(length.to_u64()) })?
     }
     let object = ScriptObject { props: Map.new(), length: .Some(args.len()) }
@@ -128,16 +162,18 @@ fn host_object(name: str) -> bool {
 // same object across scripts and callbacks.
 fn Script.load_host_object(mut s: Script, name: str) -> ScriptValue fails { RenderError } {
     let object = ScriptObject { props: Map.new() }
+    let prototype = ScriptObject { props: Map.new() }
     if name == "navigator" {
         let languages = s.construct_array([ScriptValue.Text("en-US")])?
         object.props.insert("language", .Text("en-US"))
         object.props.insert("languages", move languages)
+        if s.worker_id is .None { prototype.props.insert("sendBeacon", .SendBeacon) }
+        object.host = .Navigator
     } else {
-        let prototype = ScriptObject { props: Map.new() }
         prototype.props.insert("now", .PerformanceNow)
-        object.prototype = .Parent(allocate_slot(mut s.objects, move prototype)?)
-        object.performance = true
+        object.host = .Performance
     }
+    object.prototype = .Parent(s.allocate_slot(move prototype)?)
     let value = s.allocate_object(move object)?
     s.assign_binding(name.clone(), value.clone(), true)?
     value
@@ -208,12 +244,15 @@ fn Script.store_property(mut s: Script, id: u64, move key: str, move item: Scrip
     if s.objects[id].string_key(key) { return }
     if s.objects[id].length is .Some(length) {
         if key == "length" { return s.resize_array(id, move item)? }
+        if !s.objects[id].props.contains(key) {
+            if s.objects[id].props.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
+            s.charge_array_entries(1)?
+        }
         if array_index(key) is .Some(i) && i >= length {
-            if i >= 256 { fail .Limit }
+            if i >= MAX_ARRAY_LENGTH { fail .Limit }
             s.objects[id].length = .Some(i + 1)
         }
-    }
-    if s.objects[id].props.len() >= 256 && !s.objects[id].props.contains(key) { fail .Limit }
+    } else if s.objects[id].props.len() >= MAX_OBJECT_ENTRIES && !s.objects[id].props.contains(key) { fail .Limit }
     s.objects[id].props.insert(move key, move item)
 }
 
@@ -221,7 +260,7 @@ fn Script.push_items(mut s: Script, doc: Document, value: ScriptValue) -> Script
     let items: Vec<ScriptValue> = []
     if !s.take(')')? {
         loop {
-            if items.len() >= 256 { fail .Limit }
+            if items.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
             items.push(s.expression(doc)?)
             if s.take(')')? { break }
             if !s.take(',')? { fail .UnsupportedScript }
@@ -255,19 +294,19 @@ fn Script.array_concat(mut s: Script, doc: Document, move receiver: ScriptValue,
     for item in move args {
         if item is .ArrayPrototype { continue }
         if item is .Object(id) && s.objects[id].length is .Some(size) {
-            if length + size > 16384 || size > s.bytes_left { fail .Limit }
+            if length + size > MAX_ARRAY_LENGTH || size > s.bytes_left { fail .Limit }
             s.bytes_left -= size
             for i in 0..size {
                 let key = "$i"
                 if s.property_owner(id, key) is .None { continue }
-                if output.props.len() >= 256 { fail .Limit }
+                if output.props.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
                 let at = length + i
                 output.props.insert("$at", s.get_property(doc, item, key)?)
                 if s.skipping() { return .Undefined }
             }
             length += size
         } else {
-            if length >= 16384 || output.props.len() >= 256 { fail .Limit }
+            if length >= MAX_ARRAY_LENGTH || output.props.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
             output.props.insert("$length", move item)
             length += 1
         }

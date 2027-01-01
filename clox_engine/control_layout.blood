@@ -138,10 +138,10 @@ priv fn ControlBox.multiline(box: ControlBox, mut items: Vec<Draw>, text: str, s
                              fonts: Fonts, caret: u64) {
     let width = box.width - style.padding * 2
     let height = text_height(fonts, style)
-    let visible = (box.height - 2 * style.padding) / height
+    let visible = (box.height - style.top_padding() - style.bottom_padding()) / height
     let starts = field_rows(fonts, style, text, width)
     let first = std.u64.saturating_sub(caret_row(starts, caret) + 1, visible)
-    let line = Line { left: box.x + style.padding, width, height, top: box.y + style.padding, rtl: style.rtl, align: style.text_align }
+    let line = Line { left: box.x + style.padding, width, height, top: box.y + style.top_padding(), rtl: style.rtl, align: style.text_align }
     for i in first..std.num.min(starts.len(), first + visible) {
         let at = starts[i]
         let end = if i + 1 < starts.len() { starts[i + 1] } else { text.len() }

@@ -17,6 +17,7 @@ priv struct Listener {
 pub struct EventState {
     priv bindings: Map<str, Binding>,
     priv retained_local_limit: u64,
+    priv expanded_timers: bool,
     priv symbols: u64 = 0,
     priv random_seed: u64,
     priv random: std.rand.Rng,
@@ -84,8 +85,11 @@ enum ScriptValue {
     Object(u64), Window, Eval, RegExp, RegExpPrototype, RegExpFn(PatternMethod),
     ObjectCtor, ObjectPrototype, ObjectFn(ObjectMethod),
     Math, MathFn(str), ArrayCtor, ArrayPrototype, ArrayFn(str),
-    StringCtor, FromCharCode, PerformanceNow,
+    StringCtor, FromCharCode, Base64Fn(str), PerformanceNow, SendBeacon,
 }
+
+@derive(Copy, Eq)
+enum HostObject { Ordinary, Performance, Navigator }
 
 struct ScriptObject {
     props: Map<str, ScriptValue>,
@@ -94,7 +98,7 @@ struct ScriptObject {
     prototype: ObjectParent = .Standard,
     function: Option<ScriptValue> = .None,
     hidden_constructor: bool = false,
-    performance: bool = false,
+    host: HostObject = .Ordinary,
     worker_id: Option<u64> = .None,
     exception: str = "",
     boxed: Option<ScriptValue> = .None,
@@ -147,6 +151,8 @@ struct Script {
     math: Binding = Binding { constant: false, value: .Math },
     array_constructor: Binding = Binding { constant: false, value: .ArrayCtor },
     string_constructor: Binding = Binding { constant: false, value: .StringCtor },
+    atob: Binding = Binding { constant: false, value: .Base64Fn("atob") },
+    btoa: Binding = Binding { constant: false, value: .Base64Fn("btoa") },
     scope: i64 = 0,
     bindings: Map<str, Binding>,
     locals: Map<str, Binding>,
@@ -175,6 +181,7 @@ struct Script {
     depth: u64 = 0,
     steps_left: u64 = 256,
     retained_local_limit: u64 = 256,
+    expanded_timer: bool = false,
     bytes_left: u64 = OPERAND_BYTES,
     web_eval_left: Option<u64> = .None,
     web_checks_left: Option<u64> = .None,
@@ -184,6 +191,10 @@ struct Script {
 
 fn Script.skipping(s: Script) -> bool {
     s.skip_effects || s.mode.checking() || s.returned is .Some(_) || s.thrown is .Some(_) || s.break_at is .Some(_)
+}
+
+fn Script.call_limit(s: Script) -> u64 {
+    if s.expanded_timer { 24 } else { 12 }
 }
 
 fn Script.skip(mut s: Script) fails { RenderError } {
@@ -381,6 +392,8 @@ fn Script.binding(s: Script, name: str, property: bool = false) -> view Binding 
     if name == "Math" { return s.math }
     if name == "Array" { return s.array_constructor }
     if name == "String" { return s.string_constructor }
+    if name == "atob" { return s.atob }
+    if name == "btoa" { return s.btoa }
     if s.worker_id is .None && (name == "window" || name == "globalThis" || name == "self") { return s.window }
     fail .UnsupportedScript
 }
@@ -764,7 +777,7 @@ priv fn commit(mut doc: Document, mut state: EventState, move writes: Map<u64, s
     changes
 }
 
-priv fn remap_values(mut values: Map<u64, str>, changes: Changes) {
+priv fn remap_values<T: std.Storable>(mut values: Map<u64, T>, changes: Changes) {
     if values.is_empty() { return }
     let entries = std.mem.take(mut values).into_entries()
     for (id, value) in move entries {
@@ -775,7 +788,7 @@ priv fn remap_values(mut values: Map<u64, str>, changes: Changes) {
 
 priv fn Document.remap_attributes(mut doc: Document, changes: Changes) {
     remap_values(mut doc.languages, changes)
-    remap_values(mut doc.typeof_values, changes)
+    remap_values(mut doc.selector_data, changes)
 }
 
 // Independent source ranges keep comments and tokens inside their script
@@ -789,10 +802,11 @@ priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0
     }
     // A web load can copy source into a closure, assemble strings and read
     // them back. All tags share the same operand and dynamic source budgets.
+    let expanded = web_limit == MAX_WEB_SCRIPT_TOTAL
     if web_limit != 0 {
         s.web_eval_left = .Some(web_limit)
         s.web_checks_left = .Some(web_limit / 16)
-        if web_limit == MAX_WEB_SCRIPT_TOTAL {
+        if expanded {
             s.steps_left = 8192
             s.bytes_left = 8 * web_limit
             s.retained_local_limit = 512
@@ -806,7 +820,7 @@ priv fn run_scripts(mut doc: Document, sources: [view str], random_seed: u64 = 0
     }
     let state = EventState {
         bindings: Map.new(), listeners: [], text_bytes: doc.title.len(), functions: s.functions,
-        retained_local_limit: s.retained_local_limit,
+        retained_local_limit: s.retained_local_limit, expanded_timers: expanded,
         random_seed, random: s.random.clone(), symbols: s.symbols,
     }
     s.validate_bindings(doc, state.timers)?
@@ -848,6 +862,14 @@ priv fn dispatch_task(mut doc: Document, mut state: EventState, task: ScriptTask
             match timer.action {
                 .Message(message) => s.deliver_message(doc, message)?,
                 .Run { handler, value } => {
+                    // A formless web page can defer initialization to a timer.
+                    // Its arguments, handler and queued jobs share one budget.
+                    if state.expanded_timers {
+                        s.expanded_timer = true
+                        s.steps_left = 24576
+                        s.bytes_left = 16 * MAX_WEB_SCRIPT_TOTAL
+                        s.web_checks_left = .Some(MAX_WEB_SCRIPT_TOTAL / 16)
+                    }
                     s.charge(value)?
                     s.run_handler(doc, handler.clone(), value.clone())?
                 },

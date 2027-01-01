@@ -69,7 +69,7 @@ fn Script.function_slot(mut s: Script, value: ScriptValue) -> u64 fails { Render
         if s.objects[i].function is .Some(owner) && equal_values(owner, value, true) { return i }
     }
     s.charge(value)?
-    allocate_slot(mut s.objects, ScriptObject { props: Map.new(), function: .Some(value.clone()) })?
+    s.allocate_slot(ScriptObject { props: Map.new(), function: .Some(value.clone()) })?
 }
 
 fn Script.object_slot(mut s: Script, value: ScriptValue) -> u64 fails { RenderError } {
@@ -116,7 +116,7 @@ fn Script.constructor_parent(mut s: Script, value: ScriptValue) -> ObjectParent 
 
 priv fn Script.default_prototype(mut s: Script, id: u64) -> ScriptValue fails { RenderError } {
     let owner = s.objects[id].function ?? fail .UnsupportedScript
-    if s.objects[id].props.len() >= 256 { fail .Limit }
+    if s.objects[id].props.len() >= MAX_OBJECT_ENTRIES { fail .Limit }
     s.charge(owner)?
     let object = ScriptObject { props: Map.new(), hidden_constructor: true }
     object.props.insert("constructor", owner.clone())
@@ -273,12 +273,12 @@ priv fn Script.own_keys(mut s: Script, value: ScriptValue) -> ScriptValue fails 
     let keys: Vec<ScriptValue> = []
     if value is .Text(text) {
         let size = utf16_length(text)
-        if size > 256 { fail .Limit }
+        if size > MAX_ARRAY_ENTRIES { fail .Limit }
         for i in 0..size { keys.push(.Text("$i")) }
     } else if value is .Object(_) || value is .Bound(_) || value is .Function { .. } || value is .ErrorType(_) {
         let id = s.object_slot(value)?
         let names = s.objects[id].enumeration_keys(mut s.bytes_left)?
-        if names.len() > 256 { fail .Limit }
+        if names.len() > MAX_ARRAY_ENTRIES { fail .Limit }
         for (_, key) in move names { keys.push(.Text(visible_key(move key))) }
     }
     s.construct_array(move keys)?
@@ -299,7 +299,8 @@ priv fn Script.object_tag(s: Script, value: ScriptValue) -> str {
         if object.length is .Some(_) { return "Array" }
         if object.regexp is .Some(_) { return "RegExp" }
         if object.promise is .Some(_) { return "Promise" }
-        if object.performance { return "Performance" }
+        if object.host == .Performance { return "Performance" }
+        if object.host == .Navigator { return "Navigator" }
         if !object.exception.is_empty() { return "Error" }
         if object.boxed is .Some(primitive) { return s.object_tag(primitive) }
     }

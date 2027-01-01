@@ -91,7 +91,9 @@ fn ScriptValue.as_text(move value: ScriptValue) -> str {
         .ArrayFn(name) => "function $name() { [native code] }",
         .StringCtor => "function String() { [native code] }",
         .FromCharCode => "function fromCharCode() { [native code] }",
+        .Base64Fn(name) => "function $name() { [native code] }",
         .PerformanceNow => "function now() { [native code] }",
+        .SendBeacon => "function sendBeacon() { [native code] }",
         .Resolver { .. } => "function () { [native code] }",
         .Object(_) => "[object Object]",
         .Window => "[object Window]",
@@ -110,7 +112,8 @@ fn ScriptValue.callable(value: ScriptValue) -> bool {
         || value is .RegExp || value is .RegExpFn(_)
         || value is .ObjectCtor || value is .ObjectFn(_)
         || value is .MathFn(_) || value is .ArrayCtor || value is .ArrayFn(_)
-        || value is .StringCtor || value is .FromCharCode || value is .PerformanceNow
+        || value is .StringCtor || value is .FromCharCode || value is .Base64Fn(_)
+        || value is .PerformanceNow || value is .SendBeacon
 }
 
 fn ScriptValue.truthy(value: ScriptValue) -> bool {
@@ -187,7 +190,9 @@ fn equal_values(a: ScriptValue, b: ScriptValue, strict: bool) -> bool {
     if a is .ArrayFn(x) && b is .ArrayFn(y) { return x == y }
     if a is .StringCtor && b is .StringCtor { return true }
     if a is .FromCharCode && b is .FromCharCode { return true }
+    if a is .Base64Fn(x) && b is .Base64Fn(y) { return x == y }
     if a is .PerformanceNow && b is .PerformanceNow { return true }
+    if a is .SendBeacon && b is .SendBeacon { return true }
     if a is .Function { id: x, .. } && b is .Function { id: y, .. } { return x == y }
     if a is .Resolver { target: x, reject: p } && b is .Resolver { target: y, reject: q } {
         return x == y && p == q
@@ -318,11 +323,13 @@ fn Script.operate(mut s: Script, op: str, move left: ScriptValue, move right: Sc
     }
 }
 
+priv fn Script.nesting_limit(s: Script) -> u64 {
+    if s.expanded_timer { return 144 }
+    if s.web_checks_left is .Some(_) { 128 } else { 48 }
+}
+
 fn Script.enter(mut s: Script) fails { RenderError } {
-    // Initial web scripts can nest many expressions inside a single
-    // minified function. Keep a smaller stack bound for event tasks.
-    let limit = if s.web_checks_left is .Some(_) { 128u64 } else { 48u64 }
-    if s.nesting >= limit { fail .Limit }
+    if s.nesting >= s.nesting_limit() { fail .Limit }
     s.nesting += 1
 }
 
@@ -579,7 +586,7 @@ priv fn Script.unresolved_operand(mut s: Script) -> bool fails { RenderError } {
     let depth = 0u64
     while s.take('(')? {
         depth += 1
-        if depth + s.nesting >= 48 { fail .Limit }
+        if depth + s.nesting >= s.nesting_limit() { fail .Limit }
     }
     if !s.starts_name() { return false }
     let name = s.name()?

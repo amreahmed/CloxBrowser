@@ -57,6 +57,9 @@ enum CssLength { Pixels(u16), Em(f64), Rem(f64) }
 @derive(Copy)
 enum CssWidth { Length(CssLength), Percent(u16) }
 
+@derive(Copy)
+enum CssLeading { Inherit, Normal, Ratio(u16), Length(CssLength) }
+
 fn CssLength.resolve(unit: CssLength, em: u16, root: u16) -> u64 {
     let pixels = match unit {
         .Pixels(n) => return n.to_u64(),
@@ -91,6 +94,14 @@ fn css_width(value: str) -> CssWidth fails { RenderError } {
     let amount = css_decimal(value[..value.len() - 1])?
     if amount < 0.01 || amount > 100.0 { fail .UnsupportedCss }
     .Percent((amount * 100.0).round().to_u16())
+}
+
+fn css_radius(value: str) -> CssWidth fails { RenderError } {
+    if !value.ends_with("%") { return .Length(css_length(value)?) }
+    let amount = css_decimal(value[..value.len() - 1])?
+    if amount < 0.0 { fail .UnsupportedCss }
+    // All four corners share this radius, so adjacent arcs meet at 50%.
+    .Percent((amount.clamp(0.0, 50.0) * 100.0).round().to_u16())
 }
 
 struct CssEdges {
@@ -135,12 +146,17 @@ fn css_spacing(mut edges: CssEdges, key: str, value: str) fails { RenderError } 
 // Percent font sizes are relative to the parent even when several rules match.
 struct FontBases {
     parent: u16,
+    parent_color: u32,
     root: u16,
+    leading: CssLeading = .Inherit,
     row_gap: Option<CssLength> = .None,
     column_gap: Option<CssLength> = .None,
+    areas: Option<GridTemplate> = .None,
+    area_name: Option<str> = .None,
     margin: CssEdges = CssEdges {},
     padding: CssEdges = CssEdges {},
     width: Option<CssWidth> = .None,
+    border_radius: Option<CssWidth> = .None,
     height: Option<CssLength> = .None,
 }
 
@@ -148,8 +164,16 @@ priv fn FontBases.edge(sizes: FontBases, unit: Option<CssLength>, em: u16, fallb
     if unit is .Some(n) { n.resolve(em, sizes.root) } else { fallback }
 }
 
-fn FontBases.spacing(sizes: FontBases, mut style: Style, single_line: bool) {
+fn FontBases.spacing(sizes: FontBases, mut style: Style) {
     let em = style.face.size
+    // Descendants inherit the multiplier for unitless line heights, but the
+    // computed pixel height for lengths and percentages.
+    style.leading = match sizes.leading {
+        .Inherit => style.leading,
+        .Normal => .Normal,
+        .Ratio(n) => .Hundredths(n),
+        .Length(n) => .Pixels(std.num.max(1u64, n.resolve(em, sizes.root)).to_u16()),
+    }
     if sizes.width is .Some(width) {
         style.width = 0
         style.width_percent = .None
@@ -159,18 +183,24 @@ fn FontBases.spacing(sizes: FontBases, mut style: Style, single_line: bool) {
         }
     }
     if sizes.height is .Some(height) { style.height = height.resolve(em, sizes.root) }
+    if sizes.border_radius is .Some(radius) {
+        match radius {
+            .Length(n) => style.border_radius = .Some(n.resolve(em, sizes.root).to_u16()),
+            .Percent(n) => style.radius_percent = .Some(n),
+        }
+    }
     style.margin_top = sizes.edge(sizes.margin.top, em, style.margin_top)
     style.margin_bottom = sizes.edge(sizes.margin.bottom, em, style.margin_bottom)
-    // Layout uses a single horizontal margin and a uniform inset.
+    // Layout uses symmetric horizontal margins and padding.
     let left = sizes.edge(sizes.margin.left, em, style.margin)
     let right = sizes.edge(sizes.margin.right, em, style.margin)
     style.margin = (left + right + 1) / 2
     let horizontal = sizes.edge(sizes.padding.left, em, style.padding) + sizes.edge(sizes.padding.right, em, style.padding)
-    let vertical = sizes.edge(sizes.padding.top, em, style.padding) + sizes.edge(sizes.padding.bottom, em, style.padding)
-    // Fixed-height border boxes center single-line control text vertically.
-    // Keep their full horizontal inset, even when the top and bottom are zero.
-    style.padding = if single_line && style.border_box && style.height != 0 { (horizontal + 1) / 2 }
-        else { (horizontal + vertical + 2) / 4 }
+    let top = sizes.edge(sizes.padding.top, em, style.padding)
+    let bottom = sizes.edge(sizes.padding.bottom, em, style.padding)
+    style.padding = (horizontal + 1) / 2
+    if top != style.padding { style.padding_top = .Some(top.to_u16()) }
+    if bottom != style.padding { style.padding_bottom = .Some(bottom.to_u16()) }
 }
 
 fn css_font_size(value: str) -> CssLength fails { RenderError } {
@@ -194,14 +224,22 @@ fn css_font_size(value: str) -> CssLength fails { RenderError } {
     unit
 }
 
-fn css_line_height(value: str) -> Leading fails { RenderError } {
-    let relative = value.ends_with("em") && !value.ends_with("rem")
-    if !relative && !value.ends_with("%") { return css_leading(value)? }
-    let suffix = if relative { 2u64 } else { 1u64 }
-    let factor = if relative { 100.0 } else { 1.0 }
-    let amount = (css_decimal(value[..value.len() - suffix])? * factor).round()
-    if amount < 1.0 || amount > 1000.0 { fail .UnsupportedCss }
-    .Hundredths(amount.to_u16())
+fn css_line_height(value: str) -> CssLeading fails { RenderError } {
+    if value == "normal" || value == "initial" { return .Normal }
+    if value == "inherit" || value == "unset" { return .Inherit }
+    if value.ends_with("px") || value.ends_with("em") {
+        let length = css_length(value)?
+        match length {
+            .Pixels(px) => { if px == 0 { fail .UnsupportedCss } },
+            .Em(n) | .Rem(n) => { if n < 0.01 || n > 10.0 { fail .UnsupportedCss } },
+        }
+        return .Length(length)
+    }
+    let percent = value.ends_with("%")
+    let ratio = if percent { css_decimal(value[..value.len() - 1])? / 100.0 } else { css_decimal(value)? }
+    if ratio < 0.01 || ratio > 10.0 { fail .UnsupportedCss }
+    if percent { return .Length(.Em(ratio)) }
+    .Ratio((ratio * 100.0).round().to_u16())
 }
 
 fn css_font_family(mut d: Declarations, value: str, node: u64, offset: u64) fails { RenderError } {
@@ -222,7 +260,7 @@ fn css_font(mut d: Declarations, value: str, node: u64, offset: u64) fails { Ren
     }
     let size = css_font_size(value[at..end])?
     at = value.skip_bytes(end, std.text.is_ascii_space)
-    let leading = Leading.Normal
+    let leading = CssLeading.Normal
     if value.matches_at(at, "/") {
         at = value.skip_bytes(at + 1, std.text.is_ascii_space)
         end = value.skip_bytes(at) { c => !std.text.is_ascii_space(c) }

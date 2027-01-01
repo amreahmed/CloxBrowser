@@ -131,7 +131,7 @@ fn Browser.sync_focus(mut b: Browser, reveal: bool) fails { clox_engine.RenderEr
     if current == 0 { return }
     for link in b.layout.links {
         if link.node != current { continue }
-        if !reveal { return }
+        if !reveal || b.tabs[b.active].page.styles[current].focus_link() { return }
         let view = b.view_height()
         let scroll = b.scroll()
         let pad = std.num.min(8u64, view / 4)

@@ -24,13 +24,35 @@ priv struct Cell {
 }
 
 pub fn Style.hidden(style: Style) -> bool {
-    style.container is .Some(box) && box.display == .Hidden
+    style.container is .Some(box) && (box.display == .Hidden || box.display == .FocusLink)
 }
 
-priv fn intrinsic_leaf(doc: Document, styles: [Style], fonts: Fonts, index: u64) -> Option<u64> {
+pub fn Style.focus_link(style: Style) -> bool {
+    style.container is .Some(box) && box.display == .FocusLink
+}
+
+priv fn Style.minimum_content(style: Style) -> u64 {
+    let minimum = (style.min_width ?? 0).to_u64()
+    if style.border_box { return std.u64.saturating_sub(minimum, 2 * style.padding) }
+    minimum
+}
+
+priv fn intrinsic_leaf(doc: Document, styles: [Style], fonts: Fonts, index: u64, minimum: bool) -> Option<u64> {
     let style = styles[index]
     if style.width != 0 { return .Some(style.content_width(style.width)) }
-    if doc.nodes[index].tag == "#text" { return .Some(button_width(doc.nodes[index].text, fonts, style)) }
+    if doc.nodes[index].tag == "#text" {
+        let text = doc.nodes[index].text
+        if !minimum || style.preformatted || style.nowrap { return .Some(button_width(text, fonts, style)) }
+        let longest = 0u64
+        let pos = 0u64
+        while pos < text.len() {
+            pos = text.skip_bytes(pos, collapsible)
+            let end = text.skip_bytes(pos) { b => !collapsible(b) }
+            longest = std.num.max(longest, button_width(text[pos..end], fonts, style))
+            pos = end
+        }
+        return .Some(longest)
+    }
     if doc.nodes[index].media_element() && doc.media_for(index) is .Some(slot) {
         let item = doc.media[slot]
         if item.height != 0 {
@@ -47,25 +69,31 @@ priv fn intrinsic_leaf(doc: Document, styles: [Style], fonts: Fonts, index: u64)
 
 // Walk once in preorder. A nested row needs the widths of all its items,
 // including their insets, whereas stacked blocks share the widest line.
-priv fn measure_item(doc: Document, styles: [Style], fonts: Fonts, mut at: u64, depth: u64) -> u64 {
+priv fn measure_item(doc: Document, styles: [Style], fonts: Fonts, mut at: u64, depth: u64,
+                     minimum: bool = false) -> u64 {
     let index = at
     if depth > 128 {
         at = after_subtree(doc, index)
         return 0
     }
-    if intrinsic_leaf(doc, styles, fonts, index) is .Some(size) {
+    if intrinsic_leaf(doc, styles, fonts, index, minimum) is .Some(size) {
         at = after_subtree(doc, index)
         return size
     }
     let row = false
     let gap = 0u64
+    let width = 0u64
     if styles[index].container is .Some(box) {
         row = box.display == .Flex && box.axis != .Column
         gap = box.column_gap.to_u64()
+        if box.display == .Grid && !box.tracks.is_empty() {
+            let columns = measure_columns(doc, styles, fonts, mut at, depth, box, true)
+            width = (columns.len() - 1) * gap
+            for size in columns { width += size }
+        }
     }
-    let width = 0u64
     let line = 0u64
-    at += 1
+    if at == index { at += 1 }
     while at < doc.nodes.len() && doc.nodes[at].parent == index {
         if styles[at].hidden() {
             at = after_subtree(doc, at)
@@ -73,7 +101,7 @@ priv fn measure_item(doc: Document, styles: [Style], fonts: Fonts, mut at: u64, 
         }
         let child = at
         let style = styles[child]
-        let size = measure_item(doc, styles, fonts, mut at, depth + 1)
+        let size = measure_item(doc, styles, fonts, mut at, depth + 1, minimum)
         size += 2 * (style.padding + style.margin)
         if row {
             if line != 0 { line += gap }
@@ -91,7 +119,7 @@ priv fn measure_item(doc: Document, styles: [Style], fonts: Fonts, mut at: u64, 
         let inset = if styles[index].border_box { 2 * styles[index].padding } else { 0u64 }
         width = std.num.min(width, std.u64.saturating_sub(maximum.to_u64(), inset))
     }
-    width
+    std.num.max(width, styles[index].minimum_content())
 }
 
 fn intrinsic_width(doc: Document, styles: [Style], fonts: Fonts, index: u64) -> u64 {
@@ -110,29 +138,80 @@ priv fn justify_offset(justify: Justify, spare: u64, current: u64, count: u64) -
     }
 }
 
-// Use the running remainder, so fractional tracks collectively use every
-// available pixel without rounding errors accumulating between columns.
-priv fn grid_widths(box: Container, width: u64) -> Vec<u64> {
+// Each column takes the largest contribution across its visible cells.
+// When measuring a whole grid for its parent, include fractional tracks too.
+priv fn measure_columns(doc: Document, styles: [Style], fonts: Fonts, mut at: u64, depth: u64,
+                        box: Container, intrinsic: bool) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    for track in box.tracks {
+        widths.push(if track is .Pixels(n) { n.to_u64() } else { 0u64 })
+    }
+    let parent = at
+    at += 1
+    let column = 0u64
+    while at < doc.nodes.len() && doc.nodes[at].parent == parent {
+        let node = doc.nodes[at]
+        let style = styles[at]
+        if style.hidden() || (node.tag == "#text" && node.text.trim_view().is_empty()) {
+            at = after_subtree(doc, at)
+            continue
+        }
+        let spanning = false
+        if box.rows is .Some(rows) && style.area is .Some(area) && area.fits(rows.to_u64(), widths.len()) {
+            column = area.left.to_u64()
+            spanning = area.right.to_u64() > column + 1
+        }
+        let track = box.tracks[column]
+        if spanning || track is .Pixels(_) || (!intrinsic && track is .Fraction(_)) {
+            at = after_subtree(doc, at)
+        } else {
+            let size = measure_item(doc, styles, fonts, mut at, depth + 1, track is .MinContent)
+            widths[column] = std.num.max(widths[column], size + 2 * (style.margin + style.padding))
+        }
+        column = (column + 1) % widths.len()
+    }
+    widths
+}
+
+// Stretch auto tracks when no fractional tracks claim the remaining space.
+priv fn grid_widths(doc: Document, styles: [Style], fonts: Fonts, parent: u64,
+                    box: Container, width: u64) -> Vec<u64> {
     if box.tracks.is_empty() { return [width] }
+    let at = parent
+    let widths = measure_columns(doc, styles, fonts, mut at, 0, box, false)
     let fixed = (box.tracks.len() - 1) * box.column_gap.to_u64()
     let weight = 0u64
-    for track in box.tracks {
-        match track {
-            .Pixels(n) => fixed += n.to_u64(),
-            .Fraction(n) => weight += n.to_u64(),
+    let automatic = 0u64
+    let count = 0u64
+    for i in 0..box.tracks.len() {
+        let track = box.tracks[i]
+        if track is .Fraction(n) { weight += n.to_u64() }
+        if track is .Auto {
+            automatic += widths[i]
+            count += 1
+        } else {
+            fixed += widths[i]
         }
     }
     let free = std.u64.saturating_sub(width, fixed)
-    let widths: Vec<u64> = []
-    for track in box.tracks {
-        match track {
-            .Pixels(n) => widths.push(n.to_u64()),
-            .Fraction(n) => {
-                let pixels = if weight == 0 { 0u64 } else { free * n.to_u64() / weight }
-                free -= pixels
-                weight -= n.to_u64()
-                widths.push(pixels)
-            },
+    let stretch = weight == 0 && box.justify == .Start
+    let extra = if stretch { std.u64.saturating_sub(free, automatic) } else { 0u64 }
+    let room = std.num.min(automatic, free)
+    free -= room + extra
+    for i in 0..box.tracks.len() {
+        let track = box.tracks[i]
+        if track is .Fraction(n) {
+            widths[i] = free * n.to_u64() / weight
+            free -= widths[i]
+            weight -= n.to_u64()
+        } else if track is .Auto {
+            let base = if automatic == 0 { 0u64 } else { room * widths[i] / automatic }
+            room -= base
+            automatic -= widths[i]
+            let share = extra / count
+            extra -= share
+            count -= 1
+            widths[i] = base + share
         }
     }
     widths
@@ -180,7 +259,7 @@ priv fn place_row(mut row: Vec<Cell>, box: Container, styles: [Style], tracks: [
     }
 }
 
-priv fn Flow.cell(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts,
+fn Flow.cell(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts,
                   cell: Cell, left: u64, top: u64, depth: u64, link: u32, assigned: Allocation)
         -> u64 fails { RenderError } {
     let index = cell.node
@@ -240,7 +319,11 @@ fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, 
     let style = styles[parent]
     let .Some(box) = style.container else { fail .InvalidCss }
     let grid = box.display == .Grid
-    let tracks = if grid { grid_widths(box, width) } else { [] }
+    let tracks = if grid { grid_widths(doc, styles, fonts, parent, box, width) } else { [] }
+    if grid && box.rows is .Some(rows) {
+        let height = flow.named_grid(doc, styles, fonts, parent, left, top, width, depth, link, box, tracks, rows.to_u64())?
+        if height is .Some(h) { return h }
+    }
     let column = !grid && box.axis == .Column
     let gap = box.column_gap.to_u64()
     let row: Vec<Cell> = []
@@ -260,7 +343,9 @@ fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, 
             let basis = if !column && child.basis is .Some(n) { n.to_u64() }
                 else if child.width_percent is .Some(_) || (column && box.align == .Stretch) { child.content_width(width) }
                 else { intrinsic_width(doc, styles, fonts, index) }
-            cell.width = basis + cell.inset
+            let minimum = child.minimum_content()
+            cell.width = std.num.max(minimum, basis) + cell.inset
+            cell.inset += minimum
             if column {
                 cell.width = std.num.min(width, cell.width)
                 let free = width - cell.width
@@ -271,10 +356,9 @@ fn Flow.container(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, 
                 }
             }
         }
-        // A growing item with zero basis still needs room for its contents.
-        // Count it while collecting lines so a full-width sibling wraps
-        // instead of leaving the growing item a zero-width box.
-        let occupied = if box.wrap && child.basis == .Some(0) && child.grow > 0 {
+        // An explicit min-width lets a zero-basis item shrink below its
+        // content width. Only use the intrinsic fallback for an auto minimum.
+        let occupied = if box.wrap && child.basis == .Some(0) && child.grow > 0 && child.min_width is .None {
             std.num.min(width, intrinsic_width(doc, styles, fonts, index) + cell.inset)
         } else { cell.width }
         let full = if grid { row.len() == tracks.len() } else { column || (box.wrap && used + gap + occupied > width) }

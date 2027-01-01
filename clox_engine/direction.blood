@@ -116,18 +116,14 @@ fn Line.arrange(line: Line, mut items: Vec<Draw>) {
     }
     if !line.rtl && !line.mixed && shift == 0 { return }
     let start = items.len() - line.count
-    if items[start] is .Glyph {
+    if (!line.rtl && !line.mixed) || items[start] is .Glyph {
         for i in start..items.len() {
             if items[i] is .Glyph { x, y, code, scale, color, underline, background } {
                 items[i] = .Glyph { x: x + shift, y, code, scale, color, underline, background }
-            }
-        }
-        return
-    }
-    if !line.rtl && !line.mixed {
-        for i in start..items.len() {
-            if items[i] is .Letter(letter) {
+            } else if items[i] is .Letter(letter) {
                 items[i] = .Letter(Letter { x: letter.x + shift, ..letter })
+            } else if items[i] is .Image { x, y, width, height, index, link, radius, radius_percent } {
+                items[i] = .Image { x: x + shift, y, width, height, index, link, radius, radius_percent }
             }
         }
         return
@@ -144,6 +140,11 @@ fn Line.arrange(line: Line, mut items: Vec<Draw>) {
     reverse_runs(mut items, start, order, 1)
     let x = line.left + shift
     for i in start..items.len() {
+        if items[i] is .Image { y, width, height, index, link, radius, radius_percent, .. } {
+            items[i] = .Image { x, y, width, height, index, link, radius, radius_percent }
+            x += width
+            continue
+        }
         let .Letter(letter) = items[i] else { continue }
         items[i] = .Letter(Letter { x, ..letter })
         x += letter.width.to_u64()

@@ -76,8 +76,7 @@ fn Browser.restore_tabs(mut b: Browser, paths: [str]) needs { Sandbox, std.sys.F
     if !b.tabs.is_empty() { b.activate(b.tabs.len() - 1)? }
 }
 
-// Only inert pages with no live renderer can be released. The window thread
-// owns their full state, so no IPC or asynchronous approval is needed.
+// A renderer kept solely for media queries can be released with the page.
 fn Browser.sleep_blocker(b: Browser, index: u64) -> str {
     if b.private_mode { return "Private window" }
     if index == b.active { return "Selected tab" }
@@ -102,7 +101,7 @@ fn Browser.reload_blocker(b: Browser, index: u64) -> str {
     if tab.history[tab.cursor].submitted { return "Form submission" }
     if tab.memory.changed || tab.edited { return "Page changes" }
     let page = tab.page
-    if page.renderer != 0 || !page.events.is_empty() || page.deadline is .Some(_) ||
+    if (page.renderer != 0 && !page.widths.responsive()) || !page.events.is_empty() || page.deadline is .Some(_) ||
             (page.active_web && !page.doc.fields.is_empty()) ||
             clox_engine.next_deadline(page.doc) is .Some(_) || !clox_engine.event_types(page.doc).is_empty() {
         return "Interactive page"
@@ -113,10 +112,11 @@ fn Browser.reload_blocker(b: Browser, index: u64) -> str {
     ""
 }
 
-fn Browser.sleep_tab(mut b: Browser, index: u64, automatic: bool) -> bool {
+fn Browser.sleep_tab(mut b: Browser, index: u64, automatic: bool) -> bool needs { Sandbox } {
     if !b.sleep_blocker(index).is_empty() { return false }
     let path = b.tabs[index].page.path.clone()
     let title = b.tabs[index].page.title.clone()
+    b.tabs[index].page.disconnect()
     b.tabs[index].page = unloaded_page(move path, move title)
     b.tabs[index].focused_link = 0
     b.tabs[index].fragment_start = 0
@@ -128,7 +128,7 @@ fn Browser.sleep_tab(mut b: Browser, index: u64, automatic: bool) -> bool {
     true
 }
 
-fn Browser.sleep_background(mut b: Browser) {
+fn Browser.sleep_background(mut b: Browser) needs { Sandbox } {
     let count = 0u64
     for index in 0..b.tabs.len() {
         if b.sleep_tab(index, false) { count += 1 }
@@ -229,7 +229,7 @@ priv fn Browser.recent_cutoff(b: Browser) -> u64 {
     second
 }
 
-fn Browser.automatic_sleep(mut b: Browser) -> bool {
+fn Browser.automatic_sleep(mut b: Browser) -> bool needs { Sandbox } {
     if b.saver.minutes == 0 || b.now_ms < b.saver.next_check_ms { return false }
     b.saver.next_check_ms = b.now_ms + 30_000
     if b.private_mode || b.tabs.len() <= 3 { return false }

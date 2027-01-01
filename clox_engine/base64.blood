@@ -1,0 +1,52 @@
+namespace clox_engine
+
+// The DOM uses binary strings: each scalar U+0000..U+00FF is one byte.
+priv fn encode_binary_string(input: str) -> Option<str> {
+    let bytes = Vec.with_capacity<u8>(input.len())
+    for code in input.chars() {
+        if code > 255 { return .None }
+        bytes.push(code.to_u8())
+    }
+    .Some(std.enc.base64_str(bytes, .Standard))
+}
+
+// Forgiving base64 ignores ASCII whitespace and unused tail bits. Blood's
+// lenient decoder stops at the first '=', so check padding before decoding.
+priv fn decode_binary_string(input: str) -> Option<str> {
+    let bytes = Vec.with_capacity<u8>(input.len())
+    let padding = 0u64
+    for i in 0..input.len() {
+        let byte = input.byte(i)
+        if std.text.is_ascii_space(byte) { continue }
+        if byte == '=' {
+            padding += 1
+            if padding > 2 { return .None }
+        } else {
+            if padding != 0 { return .None }
+            bytes.push(byte)
+        }
+    }
+    if padding != 0 && (bytes.len() + padding) % 4 != 0 { return .None }
+    let decoded = std.enc.base64_decode_vec_with(bytes, .Standard, .Lenient) ?? return .None
+    let text = ""
+    for byte in decoded { text.push_scalar(byte.to_u32()) }
+    .Some(move text)
+}
+
+fn Script.base64_call(mut s: Script, doc: Document, name: str, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    let argument = args.try_remove(0) ?? return s.raise("TypeError", "TypeError")?
+    let primitive = if argument is .Object(id) && s.objects[id].length is .Some(_) {
+        s.join_array(doc, argument, [])?
+    } else { s.primitive(move argument) }
+    if s.skipping() { return .Undefined }
+    if primitive is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+    let input = primitive.as_text()
+    if input.len() > s.bytes_left { fail .Limit }
+    s.bytes_left -= input.len()
+    let result = if name == "atob" { decode_binary_string(input) } else { encode_binary_string(input) }
+    let .Some(text) = move result else { return s.raise("DOMException", "InvalidCharacterError")? }
+    if text.len() > s.bytes_left { fail .Limit }
+    s.bytes_left -= text.len()
+    .Text(move text)
+}

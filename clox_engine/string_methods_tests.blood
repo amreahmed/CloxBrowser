@@ -70,9 +70,9 @@ test "string methods evaluate extra arguments, preserve user methods and skip in
 }
 
 test "string methods bound split output and reject lone surrogate strings" {
-    let many = "a".repeat(257)
-    let doc = parse_local("<script>document.title = '$many'.split('', 256).length;</script>")?
-    assert doc.title == "256"
+    let many = "a".repeat(MAX_ARRAY_ENTRIES + 1)
+    let doc = parse_local("<script>document.title = '$many'.split('', 309).length;</script>")?
+    assert doc.title == "309"
     assert (try parse_local("<script>'$many'.split('');</script>")) is .Err(.Limit)
     for operation in ["slice(1)", "charAt(0)", "split('')"] {
         assert (try parse_local("<script>'🌐'.$operation;</script>")) is .Err(.UnsupportedScript)

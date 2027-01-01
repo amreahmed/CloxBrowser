@@ -73,10 +73,13 @@ priv fn Browser.down(mut b: Browser, x: u64, y: u64) needs { Sandbox, std.sys.Fs
     }
 }
 
-priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool, ctrl: bool) -> bool
+@derive(Copy)
+enum DragEvent { Motion, Release { ctrl: bool } }
+
+priv fn Browser.drag(mut b: Browser, x: u64, y: u64, event: DragEvent) -> bool
         needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     if !b.dragging { return false }
-    if b.tabs[b.active].focused_link != 0 { return b.drag_control(x, y, released)? }
+    if b.tabs[b.active].focused_link != 0 { return b.drag_control(x, y, event)? }
     let hit = b.hit(x, y)
     let current = b.tabs[b.active].selection
     let moved = x + 3 < b.press_x || x > b.press_x + 3 || y + 3 < b.press_y || y > b.press_y + 3
@@ -85,7 +88,7 @@ priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool, ctrl: bool)
     if changed {
         b.tabs[b.active].selection.focus = hit.position
     }
-    if !released { return changed }
+    let .Release { ctrl } = event else { return changed }
     b.dragging = false
     if hit.target == 0 || b.pressed_link != hit.target || y < TOOLBAR_BOTTOM { return changed }
     let _ = b.dispatch_event(hit.target, .Mouseup)?
@@ -98,6 +101,13 @@ priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool, ctrl: bool)
         if target != 0 && !doc.nodes[target].href.is_empty() { b.follow(target, ctrl)? }
     }
     true
+}
+
+fn Browser.follow_focused(mut b: Browser, ctrl: bool) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let link = b.tabs[b.active].focused_link
+    if !b.dispatch_event(link, .Click)? && b.tabs[b.active].focused_link != 0 {
+        b.follow(b.tabs[b.active].focused_link, ctrl)?
+    }
 }
 
 fn Browser.follow(mut b: Browser, link: u64, new_tab: bool = false)
@@ -280,9 +290,7 @@ priv fn Browser.key(mut b: Browser, key: u32, ctrl: bool, shift: bool, alt: bool
         if enter { return false }
     }
     if enter && link != 0 && !alt {
-        if !b.dispatch_event(link, .Click)? && b.tabs[b.active].focused_link != 0 {
-            b.follow(b.tabs[b.active].focused_link, ctrl)?
-        }
+        b.follow_focused(ctrl)?
         return true
     }
     let page = b.view_height().to_i64()
@@ -311,7 +319,7 @@ fn Browser.handle(mut b: Browser, event: Event) -> bool needs { Sandbox, std.sys
             if (b.chrome == .Memory || b.chrome == .MemoryPanel) && !b.saver_button() {
                 b.focus_chrome(.None)
             }
-            b.reflow()?
+            b.reflow_viewport()?
             b.sync_focus(true)?
         },
         .Redraw => {},
@@ -323,8 +331,8 @@ fn Browser.handle(mut b: Browser, event: Event) -> bool needs { Sandbox, std.sys
             b.cancel_text = false
             b.down(x, y)?
         },
-        .Motion { x, y } => return b.drag(x, y, false, false)?,
-        .Up { x, y } => return b.drag(x, y, true, (Sdl.modifiers() & 0xc0) != 0)?,
+        .Motion { x, y } => return b.drag(x, y, .Motion)?,
+        .Up { x, y } => return b.drag(x, y, .Release { ctrl: (Sdl.modifiers() & 0xc0) != 0 })?,
         .Text { value } => {
             if b.cancel_text {
                 b.cancel_text = false

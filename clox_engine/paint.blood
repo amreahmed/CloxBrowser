@@ -65,12 +65,22 @@ pub fn Canvas.rect(mut canvas: Canvas, x: u64, y: u64, width: u64, height: u64, 
     fill_rect(mut canvas, left, top, right - left, bottom - top, color)?
 }
 
-// Scan a circular corner at the pixel center. Limiting the radius to half
-// the smaller dimension turns large CSS radii into pill-shaped controls.
-priv fn corner_inset(radius: f32, depth: f32) -> f32 {
-    if depth >= radius { return 0.0 }
-    let dy = radius - depth
-    radius - std.f32.sqrt(radius * radius - dy * dy)
+// A uniform percentage describes an ellipse. A uniform length stays
+// circular and shrinks to fit the shorter edge of a pill-shaped control.
+priv fn Canvas.corner_radii(c: Canvas, width: u64, height: u64, radius: u16, percent: u16) -> (f32, f32) {
+    if percent != 0 {
+        let ratio = std.num.min(0.5f32, percent.to_f32() / 10000.0)
+        return (width.to_f32() * ratio, height.to_f32() * ratio)
+    }
+    let r = std.num.min(radius.to_f32() * c.density, std.num.min(width, height).to_f32() * 0.5)
+    (r, r)
+}
+
+priv fn corner_inset(rx: f32, ry: f32, depth: f32) -> f32 {
+    if depth >= ry || rx <= 0.0 { return 0.0 }
+    let dy = ry - depth
+    let inset = ry - std.f32.sqrt(ry * ry - dy * dy)
+    if rx == ry { inset } else { inset * rx / ry }
 }
 
 priv fn covered_color(color: u32, coverage: f32) -> u32 {
@@ -97,14 +107,15 @@ priv fn Canvas.span(mut c: Canvas, row: u64, left: f32, right: f32, color: u32) 
 }
 
 pub fn Canvas.rounded_rect(mut c: Canvas, x: u64, y: u64, width: u64, height: u64,
-                           radius: u16, color: u32, border: u32, top: u64 = 0, scroll: u64 = 0)
+                           radius: u16, color: u32, border: u32, top: u64 = 0, scroll: u64 = 0,
+                           radius_percent: u16 = 0)
         fails { RenderError } {
     if scroll > 0xffffffff || top >= c.height { fail .InvalidSize }
     if x >= c.width || y >= scroll + c.height || width == 0 || height == 0 || ((color | border) & 255) == 0 {
         return
     }
     // Keep enough of each offscreen edge to preserve the original curvature.
-    let extra = 2 * radius.to_u64() + 2
+    let extra = if radius_percent != 0 { 32768u64 } else { 2 * radius.to_u64() + 2 }
     let left = c.pixel(x)
     let right = c.pixel(x + std.num.min(width, c.width + extra))
     let start = top.to_i64() + y.to_i64() - scroll.to_i64()
@@ -115,11 +126,11 @@ pub fn Canvas.rounded_rect(mut c: Canvas, x: u64, y: u64, width: u64, height: u6
     let end = std.num.min(bottom, c.clip_bottom.to_i64())
     if left >= c.width || first >= end { return }
     let limit = std.num.min(right - left, (bottom - origin).to_u64()).to_f32() * 0.5
-    let r = std.num.min(radius.to_f32() * c.density, limit)
+    let (rx, ry) = c.corner_radii(right - left, (bottom - origin).to_u64(), radius, radius_percent)
     let stroke = c.pixel(1).to_f32()
     for row in first..end {
         let depth = std.num.min(row - origin, bottom - 1 - row).to_f32() + 0.5
-        let cut = corner_inset(r, depth)
+        let cut = corner_inset(rx, ry, depth)
         let a = left.to_f32() + cut
         let b = right.to_f32() - cut
         if (border & 255) == 255 {
@@ -131,7 +142,7 @@ pub fn Canvas.rounded_rect(mut c: Canvas, x: u64, y: u64, width: u64, height: u6
         if depth < stroke || limit <= stroke {
             c.span(row.to_u64(), a, b, border)?
         } else {
-            let inner = stroke + corner_inset(std.num.max(0.0f32, r - stroke), depth - stroke)
+            let inner = stroke + corner_inset(rx - stroke, ry - stroke, depth - stroke)
             c.span(row.to_u64(), a, left.to_f32() + inner, border)?
             c.span(row.to_u64(), right.to_f32() - inner, b, border)?
         }
@@ -191,7 +202,7 @@ pub fn Canvas.label(mut canvas: Canvas, mut fonts: Fonts, face: Typeface, text: 
 }
 
 priv fn Canvas.picture(mut canvas: Canvas, item: Media, x: u64, y: u64, width: u64,
-                       height: u64, top: u64, scroll: u64) fails { RenderError } {
+                       height: u64, top: u64, scroll: u64, radius: u16, radius_percent: u16) fails { RenderError } {
     if x >= canvas.width || y >= scroll + canvas.height || width == 0 || height == 0 { return }
     if width > 16384 || height > 16384 || !item.valid("img") { fail .InvalidSize }
     let left = canvas.pixel(x)
@@ -207,13 +218,22 @@ priv fn Canvas.picture(mut canvas: Canvas, item: Media, x: u64, y: u64, width: u
     let area = (right - left) * (end - start)
     if area > canvas.remaining_pixels { fail .Limit }
     canvas.remaining_pixels -= area
+    let (rx, ry) = canvas.corner_radii(w, h, radius, radius_percent)
     for row in start..end {
         let src = (item.frame * item.height + (row - origin) * item.height / h) * item.width
         let dst = (row - shift) * canvas.width
-        for col in left..right {
+        let depth = std.num.min(row - origin, origin + h - 1 - row).to_f32() + 0.5
+        let cut = corner_inset(rx, ry, depth)
+        let first_col = left + cut.to_u64()
+        let last_col = left + w - cut.to_u64()
+        let coverage = 1.0f32 - (cut - cut.floor())
+        for col in first_col..std.num.min(right, last_col) {
             let offset = (src + (col - left) * item.width / w) * 4
             let out = (dst + col) * 4
             let alpha = item.bytes[offset + 3].to_u32()
+            if coverage < 1.0 && (col == first_col || col + 1 == last_col) {
+                alpha = (alpha.to_f32() * coverage).round().to_u32()
+            }
             if alpha == 255 {
                 canvas.pixels.copy_from_slice(out, item.bytes, offset, 4)
             } else if alpha > 0 {
@@ -234,12 +254,14 @@ pub fn Canvas.page(mut canvas: Canvas, items: [Draw], mut fonts: Fonts, top: u64
     let high = std.num.max(selection.anchor, selection.focus)
     for item in items {
         match item {
-            .Image { x, y, width, height, index, .. } => {
-                if index < media.len() { canvas.picture(media[index], x, y, width, height, top, scroll)? }
+            .Image { x, y, width, height, index, radius, radius_percent, .. } => {
+                if index < media.len() {
+                    canvas.picture(media[index], x, y, width, height, top, scroll, radius, radius_percent)?
+                }
             },
-            .Rect { x, y, width, height, color, radius, border } => {
-                if radius != 0 || (border & 255) != 0 {
-                    canvas.rounded_rect(x, y, width, height, radius, color, border, top, scroll)?
+            .Rect { x, y, width, height, color, radius, border, radius_percent } => {
+                if radius != 0 || radius_percent != 0 || (border & 255) != 0 {
+                    canvas.rounded_rect(x, y, width, height, radius, color, border, top, scroll, radius_percent)?
                     continue
                 }
                 let cut = scroll - std.num.min(scroll, y)

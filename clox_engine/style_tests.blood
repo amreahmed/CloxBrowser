@@ -266,3 +266,49 @@ test "web CSS matches negated class tokens on menus and their ancestors" {
     assert !opened.hidden() && opened.color == 0xff0000ff
     assert doc.title == "closed"
 }
+
+test "web CSS matches component attributes and zeroes only where specificity" {
+    let html = r#"<html data-theme="day"><style>
+        [data-theme=day] [data-overflow=menu] > ol { display:flex }
+        .btn:where([data-size=small]) { height:28px; color:red }
+        .btn { color:blue }
+        .btn:is([data-state=on]) { color:white }
+        .btn:where(#selected) { color:red }
+        [role=tab]:where([aria-selected=true]) { background:green }
+        [data-muted] { display:none }
+    </style><p id="before"></p><nav data-overflow="menu"><ol id="list">
+       <li class="btn" data-size="small" id="first">One</li>
+       <li class="btn" id="selected" role="tab" aria-selected="true" data-state="on">Two</li>
+       <li data-muted id="last">Three</li></ol></nav>
+       <script>
+          document.getElementById('before').textContent = 'New';
+          document.title = document.querySelector(':where([data-state=on])').getAttribute('role');
+       </script>"#
+    let active = active_document(html)?
+    assert active.title == "tab"
+    let passive = finish_web(prepare_static_web(html, clox_core.WebPolicy {})?, [], WebStorage {})?
+    for doc in [move active, move passive] {
+        let styles = web_styles(doc)?
+        let .Some(list) = styles[element_by_id(doc, "list") ?? 0].container else { fail RenderError.InvalidCss }
+        assert list.display == .Flex
+        let first = styles[element_by_id(doc, "first") ?? 0]
+        let selected = styles[element_by_id(doc, "selected") ?? 0]
+        assert first.height == 28 && first.color == 0x0000ffff
+        assert selected.height == 0 && selected.color == 0xffffffff && selected.background == 0x008000ff
+        assert styles[element_by_id(doc, "last") ?? 0].hidden()
+    }
+}
+
+test "web CSS allows author overrides for emphasis and inline code defaults" {
+    let html = r#"<style>body{font-family:sans-serif}strong{font-weight:lighter}
+        kbd{font-family:serif;font-weight:bolder}</style>
+        <p><b id=bold>Term</b> <strong id=regular>Text</strong>
+        <code id=mono>sample</code> <kbd id=key>Enter</kbd></p>"#
+    let doc = finish_web(prepare_static_web(html, clox_core.WebPolicy {})?, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    assert styles[element_by_id(doc, "bold") ?? 0].face.bold
+    assert !styles[element_by_id(doc, "regular") ?? 0].face.bold
+    assert styles[element_by_id(doc, "mono") ?? 0].face.family == .Mono
+    let key = styles[element_by_id(doc, "key") ?? 0].face
+    assert key.family == .Serif && key.bold
+}

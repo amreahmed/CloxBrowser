@@ -32,6 +32,8 @@ fn Browser.blur_page(mut b: Browser) {
 
 fn Browser.control_at(b: Browser, x: u64, y: u64) -> u64 {
     if y < TOOLBAR_BOTTOM || y >= b.height { return 0 }
+    if b.focus_overlay() is .Some((link, _)) && x >= link.x && x < link.x + link.width
+            && y >= link.y && y < link.y + link.height { return link.node }
     let row = y - TOOLBAR_BOTTOM + b.scroll()
     // The last painted control is on top when fixed-height boxes overlap.
     let index = b.layout.controls.len()
@@ -93,7 +95,7 @@ fn Browser.press_control(mut b: Browser, node: u64, x: u64, y: u64)
     if changed { let _ = b.dispatch_event(b.tabs[b.active].focused_link, .Focus)? }
 }
 
-fn Browser.drag_control(mut b: Browser, x: u64, y: u64, released: bool) -> bool
+fn Browser.drag_control(mut b: Browser, x: u64, y: u64, event: DragEvent) -> bool
         needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     let node = b.tabs[b.active].focused_link
     let changed = false
@@ -105,11 +107,15 @@ fn Browser.drag_control(mut b: Browser, x: u64, y: u64, released: bool) -> bool
             changed = true
         }
     }
-    if !released { return changed }
+    let .Release { ctrl } = event else { return changed }
     b.dragging = false
     if b.control_at(x, y) != node { return changed }
     let _ = b.dispatch_event(node, .Mouseup)?
-    if b.tabs[b.active].focused_link != 0 { b.activate_control(false)? }
+    let current = b.tabs[b.active].focused_link
+    if current != 0 {
+        if b.tabs[b.active].page.doc.nodes[current].tag == "a" { b.follow_focused(ctrl)? }
+        else { b.activate_control(false)? }
+    }
     true
 }
 

@@ -73,22 +73,26 @@ priv fn web_href(raw: str) -> str {
     let decoded = ""
     web_text(mut decoded, raw)
     let value = decoded.trim_view()
+    if web_reference_allowed(value) { value.to_owned() } else { "" }
+}
+
+fn web_reference_allowed(value: view str) -> bool {
     let scheme = true
     for i in 0..value.len() {
         let ch = value.byte(i)
-        if ch < 32 || ch == 127 || ch == '\\' { return "" }
+        if ch < 32 || ch == 127 || ch == '\\' { return false }
         if ch == '/' || ch == '?' || ch == '#' { scheme = false }
         if scheme && ch == ':' {
             if !std.text.eq_ignore_ascii_case(value[..i], "http")
-                    && !std.text.eq_ignore_ascii_case(value[..i], "https") { return "" }
+                    && !std.text.eq_ignore_ascii_case(value[..i], "https") { return false }
             scheme = false
         }
     }
-    value.to_owned()
+    true
 }
 
 // Honor common inline hiding declarations without applying page-provided styles.
-priv fn hidden_style(style: str) -> bool {
+priv fn hidden_style(style: str, check_display: bool = true) -> bool {
     let at = 0u64
     while at < style.len() {
         let end = std.bytes.find_byte(style, at, style.len(), ';')
@@ -97,7 +101,7 @@ priv fn hidden_style(style: str) -> bool {
             let key = style[at..colon].trim_view()
             let stop = std.bytes.find_byte(style, colon + 1, end, '!')
             let value = style[colon + 1..stop].trim_view()
-            if std.text.eq_ignore_ascii_case(key, "display") && std.text.eq_ignore_ascii_case(value, "none") {
+            if check_display && std.text.eq_ignore_ascii_case(key, "display") && std.text.eq_ignore_ascii_case(value, "none") {
                 return true
             }
             if std.text.eq_ignore_ascii_case(key, "visibility") && std.text.eq_ignore_ascii_case(value, "hidden") {
@@ -340,6 +344,11 @@ fn Reader.finish_link(mut reader: Reader) fails { RenderError } {
         if child.tag == "#text" && !child.text.trim_view().is_empty() { return }
     }
     HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: move label })?
+    // Keep the accessible name as fallback text under an icon-only link.
+    // Layout skips it when pixels are available, as it does for image alt text.
+    if reader.tree.nodes.len() == anchor + 3 && reader.tree.nodes[anchor + 1].tag == "svg" {
+        reader.tree.nodes[anchor + 2].parent = anchor + 1
+    }
 }
 
 // A linked image with no text still needs a keyboard and pointer target.

@@ -1,0 +1,173 @@
+namespace clox_engine
+
+// Store only resolved, zero-based half-open bounds on the rendered item.
+// Template strings need to live only for the cascade of the grid's children.
+@derive(Copy, Eq, Hash, std.Json)
+struct GridArea {
+    top: u8,
+    bottom: u8,
+    left: u8,
+    right: u8,
+}
+
+fn GridArea.fits(area: GridArea, rows: u64, columns: u64) -> bool {
+    area.top < area.bottom && area.bottom.to_u64() <= rows &&
+        area.left < area.right && area.right.to_u64() <= columns
+}
+
+struct GridTemplate {
+    columns: u64 = 0,
+    cells: Vec<str> = [],
+}
+
+fn GridTemplate.find(grid: GridTemplate, name: str) -> Option<GridArea> {
+    let count = 0u64
+    let top = 64u64
+    let left = 64u64
+    let bottom = 0u64
+    let right = 0u64
+    for i in 0..grid.cells.len() {
+        if grid.cells[i] != name { continue }
+        count += 1
+        let row = i / grid.columns
+        let col = i % grid.columns
+        top = std.num.min(top, row)
+        left = std.num.min(left, col)
+        bottom = row + 1
+        right = std.num.max(right, col + 1)
+    }
+    if count == 0 || count != (bottom - top) * (right - left) { return .None }
+    .Some(GridArea { top: top.to_u8(), bottom: bottom.to_u8(), left: left.to_u8(), right: right.to_u8() })
+}
+
+fn grid_area_name(value: str) -> str fails { RenderError } {
+    if value.is_empty() || value.len() > 64 || std.text.is_ascii_digit(value.byte(0))
+            || value.skip_bytes(0, css_name_byte) != value.len() { fail .UnsupportedCss }
+    value.clone()
+}
+
+fn css_areas(value: str) -> GridTemplate fails { RenderError } {
+    let grid = GridTemplate {}
+    if value == "none" { return grid }
+    let at = 0u64
+    while at < value.len() {
+        let quote = value.byte(at)
+        if quote != '"' && quote != '\'' { fail .UnsupportedCss }
+        let end = std.bytes.find_byte(value, at + 1, value.len(), quote)
+        if end == value.len() { fail .InvalidCss }
+        let row = value[at + 1..end]
+        let before = grid.cells.len()
+        let pos = 0u64
+        while pos < row.len() {
+            let (start, stop) = std.text.next_word(row, pos)
+            if start == stop { break }
+            if grid.cells.len() == 64 { fail .Limit }
+            let name = row[start..stop].clone()
+            grid.cells.push(if name == "." { "." } else { grid_area_name(name)? })
+            pos = stop
+        }
+        let columns = grid.cells.len() - before
+        if columns == 0 || (before > 0 && columns != grid.columns) { fail .InvalidCss }
+        grid.columns = columns
+        at = value.skip_bytes(end + 1, std.text.is_ascii_space)
+    }
+    for name in grid.cells {
+        if name != "." && grid.find(name) is .None { fail .InvalidCss }
+    }
+    grid
+}
+
+struct GridScope {
+    node: u64,
+    template: GridTemplate,
+}
+
+// Node IDs are in preorder, so a grid can leave scope as soon as the next
+// item's parent precedes it. Nested grids may reuse an outer area's name.
+fn place_grid_item(mut scopes: Vec<GridScope>, parent: u64, id: u64, mut style: Style,
+                   mut box: Container, mut sizes: FontBases) {
+    while !scopes.is_empty() && scopes[scopes.len() - 1].node > parent { scopes.truncate(scopes.len() - 1) }
+    if sizes.area_name is .Some(name) && !scopes.is_empty() {
+        let scope = scopes[scopes.len() - 1]
+        if scope.node == parent && name != "auto" { style.area = scope.template.find(name) }
+    }
+    if box.display != .Grid { return }
+    let .Some(template) = sizes.areas.take() else { return }
+    if template.columns == 0 || template.columns < box.tracks.len() { return }
+    box.tracks.reserve(template.columns - box.tracks.len())
+    while box.tracks.len() < template.columns { box.tracks.push(.Auto) }
+    box.rows = .Some((template.cells.len() / template.columns).to_u8())
+    scopes.push(GridScope { node: id, template })
+}
+
+@derive(Copy)
+priv struct AreaCell {
+    cell: Cell,
+    area: GridArea,
+}
+
+priv fn track_size(tracks: [u64], start: u64, end: u64, gap: u64) -> u64 {
+    let size = 0u64
+    for i in start..end {
+        if i > start { size += gap }
+        size += tracks[i]
+    }
+    size
+}
+
+// Keep cells in document order for links, selection and keyboard navigation.
+// Mixed auto-placement falls back to ordinary grid flow before painting.
+fn Flow.named_grid(mut flow: Flow, doc: Document, styles: [Style], fonts: Fonts, parent: u64,
+                   left: u64, top: u64, width: u64, depth: u64, link: u32, box: Container,
+                   tracks: [u64], rows: u64) -> Option<u64> fails { RenderError } {
+    let cells: Vec<AreaCell> = []
+    let gap = box.column_gap.to_u64()
+    let spare = std.u64.saturating_sub(width, track_size(tracks, 0, tracks.len, gap))
+    let at = parent + 1
+    while at < doc.nodes.len() && doc.nodes[at].parent == parent {
+        let index = at
+        at = after_subtree(doc, at)
+        if styles[index].hidden() || (doc.nodes[index].tag == "#text" && doc.nodes[index].text.trim_view().is_empty()) {
+            continue
+        }
+        let .Some(area) = styles[index].area else { return .None }
+        if !area.fits(rows, tracks.len) || cells.len() == 64 { return .None }
+        let column = area.left.to_u64()
+        let x = track_size(tracks, 0, column, gap) + (if column > 0 { gap } else { 0u64 })
+        x += justify_offset(box.justify, spare, column, tracks.len)
+        let size = track_size(tracks, column, area.right.to_u64(), gap)
+        if styles[parent].rtl { x = std.u64.saturating_sub(width, x + size) }
+        cells.push(AreaCell { area, cell: Cell { node: index, x, width: size } })
+    }
+    let heights = Vec.filled(rows, 0u64)
+    let probe = Flow { width: flow.width, height: 0, scroll: 0, measuring: true }
+    for i in 0..cells.len() {
+        let entry = cells[i]
+        let h = probe.cell(doc, styles, fonts, entry.cell, left, 0, depth, link, Allocation {})?
+        cells[i].cell.height = h
+        let row = entry.area.top.to_u64()
+        if entry.area.bottom.to_u64() == row + 1 { heights[row] = std.num.max(heights[row], h) }
+    }
+    // Spanning content grows the last covered row only by any shortfall.
+    gap = box.row_gap.to_u64()
+    for entry in cells {
+        let row = entry.area.top.to_u64()
+        let end = entry.area.bottom.to_u64()
+        if end == row + 1 { continue }
+        let available = track_size(heights, row, end, gap)
+        heights[end - 1] += std.u64.saturating_sub(entry.cell.height, available)
+    }
+    if !flow.measuring {
+        for entry in cells {
+            let row = entry.area.top.to_u64()
+            let y = top + track_size(heights, 0, row, gap) + (if row > 0 { gap } else { 0u64 })
+            let h = track_size(heights, row, entry.area.bottom.to_u64(), gap)
+            let spare = std.u64.saturating_sub(h, entry.cell.height)
+            let offset = match box.align { .Center => spare / 2, .End => spare, _ => 0u64 }
+            let assigned = Allocation { minimum: if box.align == .Stretch { h } else { 0u64 } }
+            let _ = flow.cell(doc, styles, fonts, entry.cell, left, y + offset, depth, link, assigned)?
+        }
+    }
+    flow.next = at
+    .Some(track_size(heights, 0, rows, gap))
+}

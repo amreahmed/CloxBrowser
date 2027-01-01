@@ -1,0 +1,80 @@
+namespace clox_engine
+
+test "hidden web links stay out of layout until a timer reveals their container" {
+    let doc = active_document(r#"<noscript><a href="/help">Help</a></noscript>
+        <div id="later" style="DISPLAY: none !important">
+            <span class="details">Read <a href="/more">more</a></span>
+        </div>
+        <script>setTimeout(function () {
+            document.getElementById('later').setAttribute('style','');
+            if (navigator.sendBeacon('/report', '')) throw 'unexpected enqueue';
+        }, 2);</script>"#)?
+    let container = element_by_id(doc, "later") ?? fail RenderError.InvalidHtml
+    let initial = web_styles(doc)?
+    assert initial[container].hidden() && !doc.has_body_content() && !doc.has_body_content(initial)
+    let hidden = layout(doc, initial, 320, 200)?
+    assert hidden.items.is_empty() && hidden.links.is_empty()
+    assert run_task(mut doc, .Timer, 2)?.restyle
+    let visible = web_styles(doc)?
+    assert !visible[container].hidden() && doc.has_body_content()
+    let page = layout(doc, visible, 320, 200)?
+    assert !page.items.is_empty() && page.links.len() == 1 && doc.nodes[page.links[0].node].href == "/more"
+    // The browser snapshot keeps computed styles but drops author attributes.
+    assert !doc.has_body_content(initial) && doc.has_body_content(visible)
+}
+
+test "navigator sendBeacon declines after evaluating arguments and checking its receiver" {
+    let doc = active_document(r#"<script>
+        let log = '';
+        function arg(x) { log += x; return x; }
+        const send = navigator.sendBeacon;
+        if (typeof send !== 'function' || send !== window.navigator.sendBeacon) throw 'identity';
+        let queued = send.call(navigator, arg('/r'), arg('A'), arg('B'));
+        document.title = log + '/' + queued;
+        try { send.call({}, '/r'); } catch (e) { document.title += '/' + e.name; }
+        try { navigator.sendBeacon(); } catch (e) { document.title += '/' + e.name; }
+        try { navigator.sendBeacon('file:///x'); } catch (e) { document.title += '/' + e.name; }
+        try { navigator.sendBeacon('/r', Symbol()); } catch (e) { document.title += '/' + e.name; }
+    </script>"#)?
+    assert doc.title == "/rAB/false/TypeError/TypeError/TypeError/TypeError"
+    assert next_deadline(doc) is .None
+}
+
+test "navigator sendBeacon is available only in a window" {
+    let doc = active_document(r#"<script>
+        const w = new Worker("data:text/javascript,postMessage(typeof navigator.sendBeacon)");
+        w.onmessage = e => { document.title = e.data; };
+    </script>"#)?
+    for i in 0..2 { let _ = run_task(mut doc, .Timer, 0)? }
+    assert doc.title == "undefined"
+}
+
+test "hidden web content permits noscript fallback after a failed script or timer" {
+    let html = "<noscript>Help</noscript><div style='display:none' id='later'><a href='/x'>X</a></div>"
+    let reveal = "document.getElementById('later').setAttribute('style',''); throw 'bad';"
+    assert (try active_document("$html<script>$reveal</script>")) is .Err(.UnsupportedScript)
+    let doc = active_document("$html<script>setTimeout(() => { $reveal }, 0);</script>")?
+    assert (try run_task(mut doc, .Timer, 0)) is .Err(.UnsupportedScript)
+    assert !doc.has_body_content()
+    assert active_document("$html<p>Visible</p>")?.has_body_content()
+}
+
+test "hidden web containers keep controls and resource discovery inert" {
+    let source = r#"<div style="display:none" id="menu">
+        <div class="nested" style="display:none">Nested</div>
+        <script src="/code"></script><script>document.title="Changed"</script>
+        <link rel="stylesheet" href="/sheet"><img src="/image"><video src="/media"></video>
+        <form><input type="password"><button>Submit</button></form>
+        <textarea>secret</textarea><select><option>secret</option></select>
+        <a href="/more">More</a></div>
+        <div id="permanent" hidden style="display:none">Never</div>
+        <div id="invisible" style="visibility:hidden;display:none">Never</div>
+        <p>Visible</p>"#
+    let doc = active_document(source)?
+    assert doc.fields.is_empty() && doc.web_forms.is_empty() && doc.title.is_empty()
+    assert element_by_id(doc, "menu") is .Some(_)
+    assert element_by_id(doc, "permanent") is .None && element_by_id(doc, "invisible") is .None
+    assert doc.has_body_content() && doc.nodes[doc.nodes.len() - 1].text == "Visible"
+    assert read_web(source)?.nodes.len() == 4
+    assert prepare_static_web(source, clox_core.WebPolicy {})?.doc.nodes.len() == 4
+}

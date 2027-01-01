@@ -1,5 +1,23 @@
 namespace clox_render
 
+test "empty blocks collapse their margins with adjacent text blocks" {
+    provide { std.sys.Host } {
+        let doc = clox_engine.parse(r#"<style>
+            header { line-height:20px; margin-bottom:12px }
+            div { margin:24px 0 18px }
+            section { line-height:20px; margin-top:16px }
+        </style><header>A</header><div></div><section id="next">B</section>"#)?
+        let styles = clox_engine.compute_page_styles(doc)?
+        let fonts = clox_engine.Fonts.new()
+        clox_local.load_fonts(mut fonts, doc, styles)?
+        let page = clox_engine.layout_editable(doc, styles, fonts, 200, 50, 0, 0, 0)?
+        assert page.fragment_top(doc, "next") == .Some(44)
+        assert page.content_height == 64
+        page.scroll_to(doc, styles, fonts, 30, 34, 0, 0)?
+        assert page.items == clox_engine.layout_page(doc, styles, fonts, 200, 30, 34)?.items
+    }
+}
+
 test "installed TrueType family names follow authored order and reuse loaded faces" {
     provide { std.sys.Host } {
         let family = if std.path.host_flavor() is .Windows { "Segoe UI" } else { "Liberation Mono" }

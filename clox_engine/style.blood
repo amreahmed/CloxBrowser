@@ -7,9 +7,17 @@ pub struct Style {
     pub background: u32 = 0,
     @std.Json(omit_empty)
     pub border_radius: Option<u16> = .None,
+    // Hundredths of a percent, applied to each border-box axis at paint.
+    @std.Json(omit_empty)
+    pub radius_percent: Option<u16> = .None,
     @std.Json(omit_empty)
     border_color: Option<u32> = .None,
+    // A uniform inset needs no extra data in a renderer snapshot.
     pub padding: u64 = 0,
+    @std.Json(omit_empty)
+    padding_top: Option<u16> = .None,
+    @std.Json(omit_empty)
+    padding_bottom: Option<u16> = .None,
     pub margin: u64 = 0,
     pub margin_top: u64 = 0,
     pub margin_bottom: u64 = 0,
@@ -27,11 +35,14 @@ pub struct Style {
     @std.Json(omit_empty)
     pub width_percent: Option<u16> = .None,
     @std.Json(omit_empty)
+    pub min_width: Option<u16> = .None,
+    @std.Json(omit_empty)
     pub max_width: Option<u16> = .None,
     pub height: u64 = 0,
     pub face: Typeface = Typeface {},
     pub rtl: bool = false,
     pub preformatted: bool = false,
+    nowrap: bool = false,
     pub underline: bool = false,
     tab_size: u8 = 8,
     text_align: TextAlign = .Start,
@@ -42,6 +53,8 @@ pub struct Style {
     basis: Option<u16> = .None,
     @std.Json(omit_empty)
     container: Option<Container> = .None,
+    @std.Json(omit_empty)
+    area: Option<GridArea> = .None,
     names: FamilySource = FamilySource {},
     // Fixed test face, kept for deterministic bitmap fixtures.
     pub scale: u64 = 1,
@@ -58,6 +71,14 @@ struct FamilySource {
 
 pub fn Style.generic_font(style: Style) -> bool {
     style.face.stack == 0 && style.names.node == 0 && style.names.start == 0 && style.names.length == 0
+}
+
+fn Style.top_padding(style: Style) -> u64 {
+    if style.padding_top is .Some(n) { n.to_u64() } else { style.padding }
+}
+
+fn Style.bottom_padding(style: Style) -> u64 {
+    if style.padding_bottom is .Some(n) { n.to_u64() } else { style.padding }
 }
 
 pub fn Style.families(style: Style, doc: Document) -> view str from { doc } {
@@ -78,26 +99,30 @@ priv struct Declarations {
     row_gap: Option<CssLength> = .None,
     column_gap: Option<CssLength> = .None,
     tracks: Option<Vec<Track>> = .None,
+    areas: Option<GridTemplate> = .None,
+    area_name: Option<str> = .None,
     axis: Option<Axis> = .None,
     wrap: Option<bool> = .None,
     align: Option<Align> = .None,
     justify: Option<Justify> = .None,
     text_align: Option<TextAlign> = .None,
     preformatted: Option<bool> = .None,
+    nowrap: Option<bool> = .None,
     underline: Option<bool> = .None,
     tab_size: Option<u8> = .None,
-    leading: Option<Leading> = .None,
+    leading: Option<CssLeading> = .None,
     grow: Option<u16> = .None,
     shrink: Option<bool> = .None,
     basis: Option<Option<u16>> = .None,
-    color: Option<u32> = .None,
+    color: Option<Option<u32>> = .None,
     background: Option<u32> = .None,
-    border_radius: Option<u16> = .None,
+    border_radius: Option<CssWidth> = .None,
     border_color: Option<u32> = .None,
     padding: CssEdges = CssEdges {},
     margin: CssEdges = CssEdges {},
     width: Option<CssWidth> = .None,
     border_box: Option<bool> = .None,
+    min_width: Option<Option<u16>> = .None,
     max_width: Option<Option<u16>> = .None,
     height: Option<CssLength> = .None,
     size: Option<CssLength> = .None,
@@ -123,26 +148,30 @@ priv fn Declarations.apply(d: Declarations, mut style: Style, mut container: Con
     if d.row_gap is .Some(v) { sizes.row_gap = .Some(v) }
     if d.column_gap is .Some(v) { sizes.column_gap = .Some(v) }
     if d.tracks is .Some(v) { container.tracks = v.clone() }
+    if d.areas is .Some(v) { sizes.areas = .Some(v.clone()) }
+    if d.area_name is .Some(v) { sizes.area_name = .Some(v.clone()) }
     if d.axis is .Some(v) { container.axis = v }
     if d.wrap is .Some(v) { container.wrap = v }
     if d.align is .Some(v) { container.align = v }
     if d.justify is .Some(v) { container.justify = v }
     if d.text_align is .Some(v) { style.text_align = v }
     if d.preformatted is .Some(v) { style.preformatted = v }
+    if d.nowrap is .Some(v) { style.nowrap = v }
     if d.underline is .Some(v) { style.underline = v }
     if d.tab_size is .Some(v) { style.tab_size = v }
-    if d.leading is .Some(v) { style.leading = v }
+    if d.leading is .Some(v) { sizes.leading = v }
     if d.grow is .Some(v) { style.grow = v }
     if d.shrink is .Some(v) { style.shrink = v }
     if d.basis is .Some(v) { style.basis = v }
-    if d.color is .Some(v) { style.color = v }
+    if d.color is .Some(v) { style.color = v ?? sizes.parent_color }
     if d.background is .Some(v) { style.background = v }
-    if d.border_radius is .Some(v) { style.border_radius = .Some(v) }
+    if d.border_radius is .Some(v) { sizes.border_radius = .Some(v) }
     if d.border_color is .Some(v) { style.border_color = .Some(v) }
     sizes.padding.merge(d.padding)
     sizes.margin.merge(d.margin)
     if d.width is .Some(v) { sizes.width = .Some(v) }
     if d.border_box is .Some(v) { style.border_box = v }
+    if d.min_width is .Some(v) { style.min_width = v }
     if d.max_width is .Some(v) { style.max_width = v }
     if d.height is .Some(v) { sizes.height = .Some(v) }
     if d.size is .Some(v) {
@@ -269,8 +298,8 @@ priv fn css_family(value: str) -> Family fails { RenderError } {
 }
 
 priv fn css_bold(value: str) -> bool fails { RenderError } {
-    if value == "normal" { return false }
-    if value == "bold" { return true }
+    if value == "normal" || value == "lighter" { return false }
+    if value == "bold" || value == "bolder" { return true }
     let weight = std.num.parse_u64(value) ?? fail .UnsupportedCss
     if weight < 100 || weight > 900 { fail .UnsupportedCss }
     weight >= 600
@@ -279,9 +308,12 @@ priv fn css_bold(value: str) -> bool fails { RenderError } {
 fn css_property(mut d: Declarations, key: str, value: str, node: u64, offset: u64) fails { RenderError } {
     if key.is_empty() || value.is_empty() { fail .InvalidCss }
     match key {
-        "color" => d.color = .Some(css_color(value)?),
+        "color" => d.color = .Some(match value {
+            "inherit" | "unset" | "currentcolor" => .None,
+            _ => .Some(css_color(value)?),
+        }),
         "background" | "background-color" => d.background = .Some(css_color(value)?),
-        "border-radius" => d.border_radius = .Some(css_pixels(value)?),
+        "border-radius" => d.border_radius = .Some(css_radius(value)?),
         "border-color" => d.border_color = .Some(css_color(value)?),
         "border-spacing" => d.border_spacing = .Some(css_pixels(value)?),
         "border-collapse" => d.border_collapse = .Some(match value {
@@ -296,6 +328,10 @@ fn css_property(mut d: Declarations, key: str, value: str, node: u64, offset: u6
             "border-box" => true, "content-box" => false, _ => fail .UnsupportedCss,
         }),
         "height" => d.height = .Some(css_dimension(value)?),
+        "min-width" => {
+            if value == "auto" { d.min_width = .Some(.None) }
+            else { d.min_width = .Some(.Some(css_pixels(value)?)) }
+        },
         "max-width" => {
             if value == "none" { d.max_width = .Some(.None) }
             else {
@@ -424,6 +460,16 @@ priv fn page_defaults(node: Node, mut style: Style, mode: StyleMode) -> u64 {
         "h4" => (100u64, 133u64),
         "h5" => (83u64, 167u64),
         "h6" => (67u64, 233u64),
+        "b" | "strong" => {
+            style.face.bold = true
+            return 0
+        },
+        "code" | "kbd" | "samp" | "tt" => {
+            style.face.family = .Mono
+            style.face.stack = 0
+            style.names = FamilySource {}
+            return 0
+        },
         "th" => {
             style.face.bold = true
             if node.align_hint is .None { style.text_align = .Center }
@@ -470,13 +516,14 @@ priv fn page_defaults(node: Node, mut style: Style, mode: StyleMode) -> u64 {
 @derive(Copy)
 priv enum StyleMode { Fixture, Page, Web }
 
-priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { RenderError } {
+priv fn resolve_styles(doc: Document, mode: StyleMode) -> (Vec<Style>, MediaRange) fails { RenderError } {
     let sheet = if mode is .Web { Sheet {} } else { parse_sheet(doc.css)? }
     let html = if doc.nodes.len() > 1 && doc.nodes[1].tag == "html" { 1u64 } else { 0u64 }
     let rules = if mode is .Web && !doc.nodes.is_empty() {
-        web_sheet(doc.css, doc.nodes[html], doc.root_data, doc.viewport)
+        web_sheet(doc.css, doc.viewport, doc.media_sheets)
     } else { WebSheet {} }
     let budget = StyleBudget {}
+    let grids: Vec<GridScope> = []
     let styles: Vec<Style> = Vec.with_capacity(doc.nodes.len())
     for node in doc.nodes {
         let style = Style {}
@@ -488,6 +535,7 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
             style.names = styles[node.parent].names
             style.rtl = styles[node.parent].rtl
             style.preformatted = styles[node.parent].preformatted
+            style.nowrap = styles[node.parent].nowrap
             style.tab_size = styles[node.parent].tab_size
             style.text_align = styles[node.parent].text_align
             style.leading = styles[node.parent].leading
@@ -496,10 +544,12 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
             let container = Container {}
             let sizes = FontBases {
                 parent: style.face.size,
+                parent_color: style.color,
                 root: if styles.len() > html { styles[html].face.size } else { 16u16 },
             }
             if node.tag == "pre" || node.code_tabs is .Some(_) {
                 style.preformatted = true
+                style.nowrap = false
                 style.face.family = .Mono
                 style.face.stack = 0
                 style.names = FamilySource {}
@@ -522,6 +572,9 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
             } else if !node.inline_style.is_empty() {
                 declarations(node.inline_style, styles.len(), 0)?.apply(mut style, mut container, mut sizes)
             }
+            // Only font-size itself uses the initial rem on the root.
+            if styles.len() == html { sizes.root = style.face.size }
+            place_grid_item(mut grids, node.parent, styles.len(), mut style, mut container, mut sizes)
             if container.display != .Block {
                 if sizes.row_gap is .Some(v) { container.row_gap = v.resolve(style.face.size, sizes.root).to_u16() }
                 if sizes.column_gap is .Some(v) { container.column_gap = v.resolve(style.face.size, sizes.root).to_u16() }
@@ -534,8 +587,7 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
                 style.margin_top = (margin + 50) / 100
                 style.margin_bottom = (2 * margin + 50) / 100 - style.margin_top
             }
-            let single_line = node.tag == "input" || node.tag == "select" || node.tag == "button"
-            sizes.spacing(mut style, single_line)
+            sizes.spacing(mut style)
             if !(mode is .Web) && style.float_side is .Some(_) && node.tag != "figure"
                     && node.tag != "img" && node.tag != "table" { fail .UnsupportedCss }
             // Measure a broken image's alternative as text. A small icon's
@@ -559,16 +611,18 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
         }
         styles.push(style)
     }
-    styles
+    (move styles, rules.viewport.range)
 }
 
 /// Fixed test fixtures use the original unstyled block defaults.
 pub fn compute_styles(doc: Document) -> Vec<Style> fails { RenderError } {
-    resolve_styles(doc, .Fixture)?
+    let (styles, _) = resolve_styles(doc, .Fixture)?
+    styles
 }
 
 pub fn compute_page_styles(doc: Document) -> Vec<Style> fails { RenderError } {
-    resolve_styles(doc, .Page)?
+    let (styles, _) = resolve_styles(doc, .Page)?
+    styles
 }
 
 priv const MAX_WEB_RULES: u64 = 16384
@@ -577,6 +631,8 @@ priv const MAX_WEB_TERMS: u64 = 65536
 priv struct WebDeclarations {
     normal: Option<WebProperties> = .None,
     important: Option<WebProperties> = .None,
+    custom: Vec<CssPropertyValue> = [],
+    deferred: Vec<CssPropertyValue> = [],
 }
 
 // Off-screen labels often use a fully clipped rectangle. Empty overlays
@@ -585,6 +641,9 @@ priv struct WebDeclarations {
 @derive(Copy)
 priv struct WebVisibility {
     positioned: Option<bool> = .None,
+    unfocused: bool = false,
+    rect_unfocused: bool = false,
+    path_unfocused: bool = false,
     empty_rect: Option<bool> = .None,
     empty_path: Option<bool> = .None,
     invisible: Option<bool> = .None,
@@ -618,8 +677,14 @@ priv fn WebProperties.apply(values: WebProperties, mut style: Style, mut contain
     values.declarations.apply(mut style, mut container, mut sizes)
     let v = values.visibility
     if v.positioned is .Some(_) { visibility.positioned = v.positioned }
-    if v.empty_rect is .Some(_) { visibility.empty_rect = v.empty_rect }
-    if v.empty_path is .Some(_) { visibility.empty_path = v.empty_path }
+    if v.empty_rect is .Some(_) {
+        visibility.empty_rect = v.empty_rect
+        visibility.rect_unfocused = visibility.unfocused
+    }
+    if v.empty_path is .Some(_) {
+        visibility.empty_path = v.empty_path
+        visibility.path_unfocused = visibility.unfocused
+    }
     if v.invisible is .Some(_) { visibility.invisible = v.invisible }
     if v.transparent is .Some(_) { visibility.transparent = v.transparent }
 }
@@ -671,17 +736,49 @@ priv fn web_declarations(raw: str) -> WebDeclarations {
         let colon = std.bytes.find_byte(raw, start, end, ':')
         if colon == end { continue }
         let name = raw[start..colon].trim_view()
-        if name.starts_with("--") || name.len() > 64 { continue }
-        let key = std.text.ascii_lower_str(name.to_owned())
         let bang = web_css_delimiter(raw, colon + 1, end, "!")
-        let value = std.text.ascii_lower_str(raw[colon + 1..bang].trim())
-        if bang == end {
-            web_property(mut result.normal, key, value)
-        } else if std.text.eq_ignore_ascii_case(raw[bang + 1..end].trim_view(), "important") {
-            web_property(mut result.important, key, value)
+        let important = bang != end
+        if important && !std.text.eq_ignore_ascii_case(raw[bang + 1..end].trim_view(), "important") { continue }
+        let value = raw[colon + 1..bang].trim_view()
+        if css_variable_name(name) {
+            result.custom.push(CssPropertyValue { name: name.to_owned(), value: value.to_owned(), important })
+            continue
+        }
+        if name.len() > 64 { continue }
+        let key = std.text.ascii_lower_str(name.to_owned())
+        let dynamic = css_variable_start(value, 0) < value.len()
+        // Replay later declarations too: a static longhand can override a
+        // variable shorthand. Keep static values if the work limit is hit.
+        if dynamic || !result.deferred.is_empty() {
+            result.deferred.push(CssPropertyValue { name: key.clone(), value: value.to_owned(), important })
+        }
+        if !dynamic {
+            let lower = std.text.ascii_lower_str(value.to_owned())
+            if important { web_property(mut result.important, key, lower) }
+            else { web_property(mut result.normal, key, lower) }
         }
     }
     result
+}
+
+priv fn WebDeclarations.apply(block: WebDeclarations, important: bool, mut vars: CssVariables,
+                              mut style: Style, mut container: Container, mut sizes: FontBases,
+                              mut visibility: WebVisibility) {
+    let values = if important { block.important } else { block.normal }
+    // Each walk visits declarations of both priorities, including those
+    // skipped because their value exceeds the remaining substitution budget.
+    let cost = block.deferred.len() * 8
+    if cost > 0 && cost <= vars.work {
+        vars.work -= cost
+        let resolved = values.clone()
+        for property in block.deferred {
+            if property.important != important { continue }
+            if vars.work == 0 { break }
+            let value = vars.substitute(property.value) ?? continue
+            web_property(mut resolved, property.name, std.text.ascii_lower_str(value))
+        }
+        if resolved is .Some(d) { d.apply(mut style, mut container, mut sizes, mut visibility) }
+    } else if values is .Some(d) { d.apply(mut style, mut container, mut sizes, mut visibility) }
 }
 
 // A comma list has one declaration block, regardless of how many selectors
@@ -695,6 +792,8 @@ priv struct WebRule {
 }
 
 priv struct WebSheet {
+    variables: CssVariables = CssVariables {},
+    viewport: MediaViewport = MediaViewport { width: 960 },
     heads: Map<str, u64> = Map.new(),
     rules: Vec<WebRule> = [],
     blocks: Vec<WebDeclarations> = [],
@@ -709,15 +808,13 @@ priv fn web_key(group: SelectorGroup) -> str {
             .Id(name) => return "#$name",
             .Class { name, negated } => if !negated { class_name = ".$name" },
             .Tag(name) => tag = std.text.ascii_lower_str(name),
-            .Attr { name, .. } if name.starts_with("data-") => tag = "html",
+            .Attr { name, .. } if selector_attribute(name) => tag = "[$name",
             .Attr { .. } => {},
         }
     }
     if class_name.is_empty() { tag } else { class_name }
 }
 
-// Reserve the low 16 bits for source order. Each specificity component
-// fits in one byte since parse_selectors accepts at most 64 tests.
 fn web_selector(selector: view str) -> Option<(SelectorGroup, u64)> {
     if selector.len() > 4096 || selector.is_empty() { return .None }
     let root = if selector.starts_with(":root") { 5u64 }
@@ -730,19 +827,11 @@ fn web_selector(selector: view str) -> Option<(SelectorGroup, u64)> {
         }
         text.push(selector[root..])
     }
-    let .Ok(groups) = try parse_selectors(text) else { return .None }
+    let .Ok(groups) = try parse_selectors(text, true) else { return .None }
     if groups.len() != 1 { return .None }
     let group = groups.pop() ?? return .None
     let order = 0u64
-    for step in group.steps {
-        for term in step.tests {
-            match term {
-                .Id(_) => order += 1u64 << 32,
-                .Class { .. } | .Attr { .. } => order += 1u64 << 24,
-                .Tag(_) => order += 1u64 << 16,
-            }
-        }
-    }
+    for step in group.steps { order += step.specificity }
     if root != 0 { order += 1u64 << 24 }
     if root == 5 { order -= 1u64 << 16 }
     .Some((move group, order))
@@ -763,7 +852,7 @@ priv fn WebSheet.add(mut sheet: WebSheet, selector: view str) {
     sheet.heads.insert(move key, head)
 }
 
-priv fn WebSheet.parse(mut sheet: WebSheet, css: str, start: u64, end: u64, depth: u64, viewport: u64) {
+priv fn WebSheet.parse(mut sheet: WebSheet, css: str, start: u64, end: u64, depth: u64) {
     let pos = start
     while pos < end && sheet.rules.len() < MAX_WEB_RULES && sheet.terms < MAX_WEB_TERMS {
         let open = web_css_delimiter(css, pos, end, ";{}")
@@ -776,11 +865,13 @@ priv fn WebSheet.parse(mut sheet: WebSheet, css: str, start: u64, end: u64, dept
         pos = close + 1
         let header = css[cursor..open].trim_view()
         if header.starts_with("@") {
-            if depth < 8 && web_css_group(header, viewport) { sheet.parse(css, open + 1, close, depth + 1, viewport) }
+            if depth < 8 && web_css_group(header, mut sheet.viewport) { sheet.parse(css, open + 1, close, depth + 1) }
             continue
         }
         let block = web_declarations(css[open + 1..close])
-        if block.normal is .None && block.important is .None { continue }
+        if block.normal is .None && block.important is .None && block.custom.is_empty() && block.deferred.is_empty() {
+            continue
+        }
         let before = sheet.rules.len()
         while cursor < open && sheet.rules.len() < MAX_WEB_RULES {
             let stop = selector_end(css, cursor, open)
@@ -791,12 +882,24 @@ priv fn WebSheet.parse(mut sheet: WebSheet, css: str, start: u64, end: u64, dept
     }
 }
 
-priv fn web_sheet(raw: str, html: Node = Node { parent: 0, tag: "#document" },
-                  root_data: Map<str, str> = Map.new(), viewport: u64 = 960) -> WebSheet {
-    let sheet = WebSheet {}
+priv fn selected_css(raw: str, sheets: Vec<MediaSheet>, mut viewport: MediaViewport) -> str {
+    if sheets.is_empty() { return css_without_comments(raw) }
+    let active = ""
+    let cursor = 0u64
+    for sheet in sheets {
+        if viewport.matches(sheet.condition) { continue }
+        active.push(raw[cursor..sheet.start])
+        cursor = sheet.end
+    }
+    active.push(raw[cursor..])
+    css_without_comments(active)
+}
+
+priv fn web_sheet(raw: str, viewport: u64 = 960, media_sheets: Vec<MediaSheet> = []) -> WebSheet {
+    let sheet = WebSheet { viewport: MediaViewport { width: viewport } }
     if raw.is_empty() || raw.len() > MAX_WEB_CSS_BYTES { return sheet }
-    let css = expand_css_variables(css_without_comments(raw), html, root_data, viewport)
-    sheet.parse(css, 0, css.len(), 0, viewport)
+    let css = selected_css(raw, media_sheets, mut sheet.viewport)
+    sheet.parse(css, 0, css.len(), 0)
     sheet
 }
 
@@ -816,8 +919,15 @@ priv fn web_tag_name(node: Node) -> view str {
     node.tag
 }
 
-fn StyleBudget.test(mut budget: StyleBudget, node: Node, step: SelectorStep, root_data: Map<str, str>,
-                    types: Option<view str> = .None) -> bool {
+priv fn Document.style_attributes(doc: Document, id: u64) -> Option<view Map<str, str>> {
+    let tag = doc.nodes[id].tag
+    if tag == "#document" || tag == "html" { return .Some(doc.root_data) }
+    doc.selector_data.get_view(id)
+}
+
+priv fn StyleBudget.test(mut budget: StyleBudget, doc: Document, id: u64, step: SelectorStep) -> bool {
+    let node = doc.nodes[id]
+    if step.unfocused && (node.tag != "a" || node.href.is_empty()) { return false }
     for term in step.tests {
         match term {
             .Tag(tag) => { if !std.text.eq_ignore_ascii_case(web_tag_name(node), tag) { return false } },
@@ -838,11 +948,12 @@ fn StyleBudget.test(mut budget: StyleBudget, node: Node, step: SelectorStep, roo
                     "href" => node.href,
                     "style" => node.inline_style,
                     "type" => node.input_kind,
-                    "typeof" => types ?? return false,
-                    _ if node.tag == "#document" || node.tag == "html" => root_data.get_view(name) ?? return false,
-                    _ => return false,
+                    _ => {
+                        let values = doc.style_attributes(id) ?? return false
+                        values.get_view(name) ?? return false
+                    },
                 }
-                if raw.is_empty() && name != "typeof" && !name.starts_with("data-") { return false }
+                if raw.is_empty() && !selector_attribute(name) { return false }
                 if kind == .Exists { continue }
                 if raw.len() > budget.class_bytes { return false }
                 budget.class_bytes -= raw.len()
@@ -872,7 +983,7 @@ priv fn matches_web_rule(mut budget: StyleBudget, doc: Document, id: u64, group:
             return false
         }
         budget.tests -= cost
-        if !budget.test(doc.nodes[current], step, doc.root_data, doc.typeof_values.get_view(current)) {
+        if !budget.test(doc, current, step) {
             if end == group.steps.len() - 1 || current == 0 { return false }
             candidate = doc.nodes[candidate].parent
             current = candidate
@@ -913,6 +1024,11 @@ priv fn WebSheet.cascade(mut sheet: WebSheet, mut budget: StyleBudget, doc: Docu
         if id != 0 { sheet.collect(mut budget, doc, id, "*", mut matches) }
         let name = node.id
         if !name.is_empty() { sheet.collect(mut budget, doc, id, "#$name", mut matches) }
+        if doc.style_attributes(id) is .Some(values) {
+            for attr in values.keys_view() {
+                sheet.collect(mut budget, doc, id, "[$attr", mut matches)
+            }
+        }
         let at = node.classes.skip_bytes(0, std.text.is_ascii_space)
         while at < node.classes.len() {
             let end = node.classes.skip_bytes(at) { b => !std.text.is_ascii_space(b) }
@@ -924,31 +1040,55 @@ priv fn WebSheet.cascade(mut sheet: WebSheet, mut budget: StyleBudget, doc: Docu
     }
     let inline = if node.inline_style.is_empty() { WebDeclarations {} }
         else { web_declarations(css_without_comments(node.inline_style)) }
+    // Compute custom properties before any ordinary property can read them.
+    for order in matches {
+        let block = sheet.blocks[sheet.rules[order & 0xffff].block]
+        CssVariables.add(mut sheet.variables, block.custom)
+    }
+    CssVariables.add(mut sheet.variables, inline.custom)
+    CssVariables.compute(mut sheet.variables, id, node.parent, doc.nodes.len())
     let visibility = WebVisibility {}
     // Author !important rules override normal inline declarations.
     for important in [false, true] {
         for order in matches {
-            let block = sheet.blocks[sheet.rules[order & 0xffff].block]
-            let values = if important { block.important } else { block.normal }
-            if values is .Some(d) { d.apply(mut style, mut container, mut sizes, mut visibility) }
+            let rule = sheet.rules[order & 0xffff]
+            let steps = rule.group.steps
+            visibility.unfocused = steps[steps.len() - 1].unfocused
+            let block = sheet.blocks[rule.block]
+            block.apply(important, mut sheet.variables, mut style, mut container, mut sizes, mut visibility)
         }
-        let values = if important { inline.important } else { inline.normal }
-        if values is .Some(d) { d.apply(mut style, mut container, mut sizes, mut visibility) }
+        visibility.unfocused = false
+        inline.apply(important, mut sheet.variables, mut style, mut container, mut sizes, mut visibility)
     }
-    let hidden = visibility.invisible == .Some(true) || visibility.transparent == .Some(true)
-        || visibility.empty_rect == .Some(true)
-    if visibility.empty_path == .Some(true) || (visibility.positioned == .Some(true) && hidden) {
-        container.display = .Hidden
+    let invisible = visibility.invisible == .Some(true) || visibility.transparent == .Some(true)
+    let rect = visibility.positioned == .Some(true) && visibility.empty_rect == .Some(true)
+    let path = visibility.empty_path == .Some(true)
+    if rect || path || (visibility.positioned == .Some(true) && invisible) {
+        // Only a clip supplied by :not(:focus) disappears on keyboard focus.
+        // A permanent clip or display:none must still remove the target.
+        let reveal = !invisible && container.display != .Hidden
+            && (!rect || visibility.rect_unfocused) && (!path || visibility.path_unfocused)
+        container.display = if reveal { .FocusLink } else { .Hidden }
     }
 }
 
 // CSS parsing happens in the renderer. Publish generic typefaces only, so a
 // page cannot cause an installed-font catalog scan or request an arbitrary file.
 pub fn web_styles(doc: Document) -> Vec<Style> fails { RenderError } {
-    let styles = resolve_styles(doc, .Web)?
+    let (styles, _) = web_style_range(doc)?
+    styles
+}
+
+pub fn web_style_range(doc: Document) -> (Vec<Style>, MediaRange) fails { RenderError } {
+    let (styles, range) = resolve_styles(doc, .Web)?
     for i in 0..styles.len() {
         styles[i].face.stack = 0
         styles[i].names = FamilySource {}
     }
-    styles
+    (move styles, range)
+}
+
+pub fn Document.set_viewport(mut doc: Document, width: u64) fails { RenderError } {
+    if width == 0 || width > 4096 { fail .Limit }
+    doc.viewport = width
 }

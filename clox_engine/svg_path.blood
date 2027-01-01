@@ -1,0 +1,359 @@
+namespace clox_engine
+
+// Filled icon paths only. Bound both subdivision and the number of scanline
+// crossings, including work spent on geometry outside the viewport.
+priv const SVG_SAMPLES: u64 = 8
+priv const SVG_UNIT: u64 = 256
+priv const SVG_CROSSINGS: u64 = 32768
+
+@derive(Copy)
+priv struct SvgPoint {
+    x: f64,
+    y: f64,
+}
+
+priv fn SvgPoint.mid(a: SvgPoint, b: SvgPoint) -> SvgPoint {
+    SvgPoint { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+}
+
+priv fn SvgPoint.reflect(a: SvgPoint, control: SvgPoint) -> SvgPoint {
+    SvgPoint { x: a.x * 2.0 - control.x, y: a.y * 2.0 - control.y }
+}
+
+@derive(Copy)
+priv struct SvgValues {
+    source: view str,
+    at: u64 = 0,
+    comma: bool = false,
+}
+
+priv fn SvgValues.space(mut input: SvgValues) {
+    input.at = input.source.skip_bytes(input.at, std.text.is_ascii_space)
+}
+
+priv fn SvgValues.separator(mut input: SvgValues) {
+    input.space()
+    if input.comma && input.source.matches_at(input.at, ",") {
+        input.at += 1
+        input.space()
+    }
+    input.comma = true
+}
+
+priv fn SvgValues.sign(mut input: SvgValues) {
+    if input.source.matches_at(input.at, "-") || input.source.matches_at(input.at, "+") { input.at += 1 }
+}
+
+// Compact path data permits adjacent numbers such as 3.5-.2 and .1.5.
+priv fn SvgValues.number(mut input: SvgValues) -> f64 fails { RenderError } {
+    input.separator()
+    let start = input.at
+    input.sign()
+    let digits = input.at
+    input.at = input.source.skip_bytes(input.at, std.text.is_ascii_digit)
+    if input.source.matches_at(input.at, ".") {
+        input.at = input.source.skip_bytes(input.at + 1, std.text.is_ascii_digit)
+        if input.at == digits + 1 { fail .InvalidHtml }
+    } else if input.at == digits { fail .InvalidHtml }
+    if input.source.matches_at(input.at, "e") || input.source.matches_at(input.at, "E") {
+        input.at += 1
+        input.sign()
+        let exponent = input.at
+        input.at = input.source.skip_bytes(input.at, std.text.is_ascii_digit)
+        if input.at == exponent { fail .InvalidHtml }
+    }
+    if input.at - start > 32 { fail .Limit }
+    let n = std.num.parse_f64(input.source[start..input.at]) ?? fail .InvalidHtml
+    if !n.is_finite() || n.abs() > 1000000.0 { fail .Limit }
+    n
+}
+
+priv fn SvgValues.flag(mut input: SvgValues) -> bool fails { RenderError } {
+    input.separator()
+    if input.at >= input.source.len() { fail .InvalidHtml }
+    let b = input.source.byte(input.at)
+    input.at += 1
+    if b != '0' && b != '1' { fail .InvalidHtml }
+    b == '1'
+}
+
+priv fn SvgValues.point(mut input: SvgValues, base: SvgPoint, scale: f64) -> SvgPoint fails { RenderError } {
+    let x = base.x + input.number()? * scale
+    let y = base.y + input.number()? * scale
+    SvgPoint { x, y }
+}
+
+priv struct SvgPath {
+    width: u64,
+    height: u64,
+    scale: f64 = 1.0,
+    origin: SvgPoint = SvgPoint { x: 0.0, y: 0.0 },
+    edges_left: u64 = 4096,
+    // Horizontal subpixel position in scanline order, and winding change.
+    crossings: Vec<(u64, i32)> = [],
+}
+
+fn svg_view_box(view_box: str) -> (f64, f64, f64, f64) fails { RenderError } {
+    let input = SvgValues { source: view_box }
+    let x = input.number()?
+    let y = input.number()?
+    let w = input.number()?
+    let h = input.number()?
+    input.space()
+    if input.at != view_box.len() || w < 0.000001 || h < 0.000001 { fail .InvalidHtml }
+    (x, y, w, h)
+}
+
+priv fn SvgPath.viewport(mut path: SvgPath, view_box: str) fails { RenderError } {
+    if view_box.is_empty() { return }
+    let (x, y, w, h) = svg_view_box(view_box)?
+    // SVG's default preserveAspectRatio is xMidYMid meet.
+    path.scale = std.num.min(path.width.to_f64() / w, path.height.to_f64() / h)
+    path.origin = SvgPoint {
+        x: (path.width.to_f64() - w * path.scale) * 0.5 - x * path.scale,
+        y: (path.height.to_f64() - h * path.scale) * 0.5 - y * path.scale,
+    }
+}
+
+// Sample the center of each subrow, including the upper endpoint and
+// excluding the lower one so a shared vertex contributes only once.
+priv fn SvgPath.row(path: SvgPath, y: f64) -> u64 {
+    let sample = (y * SVG_SAMPLES.to_f64() - 0.5).ceil()
+    sample.clamp(0.0, (path.height * SVG_SAMPLES).to_f64()).to_u64()
+}
+
+priv fn SvgPath.line(mut path: SvgPath, a: SvgPoint, b: SvgPoint) fails { RenderError } {
+    if path.edges_left == 0 { fail .Limit }
+    path.edges_left -= 1
+    let up = a.y > b.y
+    let top = if up { b } else { a }
+    let bottom = if up { a } else { b }
+    let first = path.row(top.y)
+    let end = path.row(bottom.y)
+    if first >= end { return }
+    if end - first > SVG_CROSSINGS - path.crossings.len() { fail .Limit }
+    let direction = if up { -1i32 } else { 1i32 }
+    let stride = path.width * SVG_UNIT + 1
+    for row in first..end {
+        let y = (row.to_f64() + 0.5) / SVG_SAMPLES.to_f64()
+        let t = (y - top.y) / (bottom.y - top.y)
+        let x = (top.x + (bottom.x - top.x) * t).clamp(0.0, path.width.to_f64())
+        path.crossings.push((stride * row + (x * SVG_UNIT.to_f64()).round().to_u64(), direction))
+    }
+}
+
+priv fn svg_flat(a: SvgPoint, b: SvgPoint, c: SvgPoint) -> bool {
+    (a.x - 2.0 * b.x + c.x).abs() < 0.125 && (a.y - 2.0 * b.y + c.y).abs() < 0.125
+}
+
+// Subdivide in device space, bounding both second differences so a curve
+// with an inflection at its midpoint does not disappear into a straight line.
+priv fn SvgPath.cubic(mut path: SvgPath, a: SvgPoint, b: SvgPoint, c: SvgPoint, d: SvgPoint,
+                      depth: u64 = 0) fails { RenderError } {
+    if svg_flat(a, b, c) && svg_flat(b, c, d) { return path.line(a, d)? }
+    if depth >= 10 { fail .Limit }
+    let ab = a.mid(b)
+    let bc = b.mid(c)
+    let cd = c.mid(d)
+    let left = ab.mid(bc)
+    let right = bc.mid(cd)
+    let center = left.mid(right)
+    path.cubic(a, ab, left, center, depth + 1)?
+    path.cubic(center, right, cd, d, depth + 1)?
+}
+
+priv fn quadratic_control(end: SvgPoint, control: SvgPoint) -> SvgPoint {
+    SvgPoint { x: (end.x + 2.0 * control.x) / 3.0, y: (end.y + 2.0 * control.y) / 3.0 }
+}
+
+// Convert SVG endpoint arcs to a center and sweep in unit-circle space.
+// Increase undersized radii together until the endpoints fit the ellipse.
+priv fn SvgPath.arc(mut path: SvgPath, a: SvgPoint, b: SvgPoint, move rx: f64, move ry: f64, degrees: f64,
+                    large: bool, sweep: bool) fails { RenderError } {
+    if a.x == b.x && a.y == b.y { return }
+    if rx == 0.0 || ry == 0.0 { return path.line(a, b)? }
+    if rx < 0.000001 || ry < 0.000001 { fail .Limit }
+    let rotation = degrees * std.f64.PI / 180.0
+    let cos = rotation.cos()
+    let sin = rotation.sin()
+    let dx = (a.x - b.x) * 0.5
+    let dy = (a.y - b.y) * 0.5
+    let u = (cos * dx + sin * dy) / rx
+    let v = (cos * dy - sin * dx) / ry
+    let distance = u * u + v * v
+    if distance < 1e-24 { fail .Limit }
+    if distance > 1.0 {
+        let correction = distance.sqrt()
+        rx *= correction
+        ry *= correction
+        u /= correction
+        v /= correction
+        distance = 1.0
+    }
+    let factor = ((1.0 - distance) / distance).sqrt()
+    if large == sweep { factor = -factor }
+    let cx = v * factor
+    let cy = -u * factor
+    let start = std.f64.atan2(v - cy, u - cx)
+    let angle = std.f64.atan2(-v - cy, -u - cx) - start
+    if sweep && angle < 0.0 { angle += 2.0 * std.f64.PI }
+    if !sweep && angle > 0.0 { angle -= 2.0 * std.f64.PI }
+    // Limit chord error to 1/16 device pixel using the larger radius.
+    let count = (angle.abs() * (2.0 * std.num.max(rx, ry)).sqrt()).ceil()
+    if !count.is_finite() || count > 1024.0 { fail .Limit }
+    let steps = std.num.max(2u64, count.to_u64())
+    let center = a.mid(b)
+    let prev = a
+    for i in 1..steps {
+        let theta = start + angle * i.to_f64() / steps.to_f64()
+        let x = (cx + theta.cos()) * rx
+        let y = (cy + theta.sin()) * ry
+        let next = SvgPoint { x: center.x + cos * x - sin * y, y: center.y + sin * x + cos * y }
+        path.line(prev, next)?
+        prev = next
+    }
+    path.line(prev, b)?
+}
+
+priv fn SvgPath.parse(mut path: SvgPath, data: str) fails { RenderError } {
+    let input = SvgValues { source: data }
+    let start = path.origin
+    let pen = start
+    let control = pen
+    let previous = 0u8
+    let command = 0u8
+    loop {
+        input.space()
+        if input.at == data.len() { break }
+        let byte = data.byte(input.at)
+        if std.text.is_ascii_alpha(byte) {
+            input.at += 1
+            input.comma = false
+            command = byte
+        }
+        let kind = std.text.ascii_upper(command)
+        if previous == 0 && kind != 'M' { fail .InvalidHtml }
+        let relative = kind != command
+        let base = if relative { pen } else { path.origin }
+        let end = pen
+        match kind {
+            'M' => {
+                if previous != 0 { path.line(pen, start)? }
+                end = input.point(base, path.scale)?
+                start = end
+                command = if relative { 'l' } else { 'L' }
+            },
+            'Z' => {
+                end = start
+                command = 0
+                path.line(pen, end)?
+            },
+            'H' | 'V' | 'L' => {
+                if kind == 'H' { end.x = base.x + input.number()? * path.scale }
+                else if kind == 'V' { end.y = base.y + input.number()? * path.scale }
+                else { end = input.point(base, path.scale)? }
+                path.line(pen, end)?
+            },
+            'C' | 'S' => {
+                let first = if kind == 'C' { input.point(base, path.scale)? }
+                    else if previous == 'C' || previous == 'S' { pen.reflect(control) }
+                    else { pen }
+                control = input.point(base, path.scale)?
+                end = input.point(base, path.scale)?
+                path.cubic(pen, first, control, end)?
+            },
+            'Q' | 'T' => {
+                control = if kind == 'Q' { input.point(base, path.scale)? }
+                    else if previous == 'Q' || previous == 'T' { pen.reflect(control) }
+                    else { pen }
+                end = input.point(base, path.scale)?
+                path.cubic(pen, quadratic_control(pen, control), quadratic_control(end, control), end)?
+            },
+            'A' => {
+                let rx = input.number()?.abs() * path.scale
+                let ry = input.number()?.abs() * path.scale
+                let degrees = input.number()?
+                let large = input.flag()?
+                let sweep = input.flag()?
+                end = input.point(base, path.scale)?
+                path.arc(pen, end, rx, ry, degrees, large, sweep)?
+            },
+            _ => fail .InvalidHtml,
+        }
+        previous = kind
+        pen = end
+    }
+    if previous == 0 { fail .InvalidHtml }
+    path.line(pen, start)?
+}
+
+priv fn SvgPath.coverage(mut path: SvgPath, evenodd: bool) -> Vec<u16> {
+    let mask = Vec.filled(path.width * path.height, 0u16)
+    let stride = path.width * SVG_UNIT + 1
+    path.crossings.sort_by { a, b => a.0.cmp(b.0) }
+    let winding = 0i32
+    let left = 0u64
+    let row = 0u64
+    for (position, delta) in path.crossings {
+        let current = position / stride
+        let right = position % stride
+        if row != current {
+            row = current
+            winding = 0
+        }
+        if winding != 0 && (!evenodd || winding % 2 != 0) {
+            let offset = (row / SVG_SAMPLES) * path.width
+            while left < right {
+                let col = left / SVG_UNIT
+                let edge = std.num.min((col + 1) * SVG_UNIT, right)
+                mask[offset + col] += (edge - left).to_u16()
+                left = edge
+            }
+        }
+        left = right
+        winding += delta
+    }
+    mask
+}
+
+// Media stores straight RGBA. Keep the source and destination weights
+// unrounded until after compositing on the possibly translucent backdrop.
+priv fn svg_composite(mut pixels: Vec<u8>, mask: [u16], color: u32) {
+    let full = (SVG_SAMPLES * SVG_UNIT).to_u32()
+    let rgb = [color >> 24, (color >> 16) & 255, (color >> 8) & 255]
+    for i in 0..mask.len {
+        let alpha = (mask[i].to_u32() * (color & 255) + full / 2) / full
+        if alpha == 0 { continue }
+        let offset = i * 4
+        let foreground = 255 * alpha
+        let backdrop = (255 - alpha) * pixels[offset + 3].to_u32()
+        let total = foreground + backdrop
+        for k in 0..3 {
+            let value = rgb[k] * foreground + pixels[offset + k].to_u32() * backdrop
+            pixels[offset + k] = ((value + total / 2) / total).to_u8()
+        }
+        pixels[offset + 3] = ((total + 127) / 255).to_u8()
+    }
+}
+
+priv fn svg_size(width: u64, height: u64) -> bool {
+    width > 0 && height > 0 && width <= 256 && height <= 256
+}
+
+fn svg_fill(mut pixels: Vec<u8>, data: str, view_box: str, width: u64, height: u64,
+            color: u32, evenodd: bool = false) -> bool {
+    if !svg_size(width, height) || pixels.len() != width * height * 4 { return false }
+    if data.len() > 16384 || view_box.len() > 256 { return false }
+    let path = SvgPath { width, height }
+    if (try path.viewport(view_box)) is .Err(_) || (try path.parse(data)) is .Err(_) { return false }
+    svg_composite(mut pixels, path.coverage(evenodd), color)
+    true
+}
+
+fn svg_path(data: str, view_box: str, width: u64, height: u64, color: u32, evenodd: bool = false)
+        -> Option<Vec<u8>> {
+    if !svg_size(width, height) { return .None }
+    let pixels = Vec.filled(width * height * 4, 0u8)
+    if !svg_fill(mut pixels, data, view_box, width, height, color, evenodd) { return .None }
+    .Some(move pixels)
+}

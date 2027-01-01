@@ -13,7 +13,18 @@ struct WebView {
     // Present only on the wire when styles is a table shared by multiple nodes.
     @std.Json(omit_empty)
     style_ids: Vec<u16> = [],
+    widths: clox_engine.MediaRange = clox_engine.MediaRange {},
     title: str,
+}
+
+// Resizing cannot return a DOM, storage, media, events or form submission.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct StyleUpdate {
+    styles: Vec<clox_engine.Style>,
+    @std.Json(omit_empty)
+    style_ids: Vec<u16> = [],
+    widths: clox_engine.MediaRange,
 }
 
 @derive(std.Json)
@@ -42,6 +53,8 @@ struct FieldEdit {
 
 @derive(std.Json)
 struct RenderTask {
+    @std.Json(omit_empty)
+    resize: Option<u64> = .None,
     node: u64 = 0,
     event: Option<clox_engine.DomEvent> = .None,
     key: str = "",
@@ -73,26 +86,32 @@ fn WebView.has_password(snapshot: WebView) -> bool {
     false
 }
 
-fn WebView.valid(snapshot: WebView) -> bool {
-    let count = snapshot.nodes.len()
-    if count == 0 || count > 32768 || snapshot.styles.len() > count
-            || snapshot.nodes[0].tag != "#document" || snapshot.nodes[0].parent != 0
-            || snapshot.fields.len() > 64 || snapshot.labels.len() > count { return false }
-    if snapshot.style_ids.is_empty() {
-        if snapshot.styles.len() != count { return false }
+fn valid_styles(styles: Vec<clox_engine.Style>, ids: Vec<u16>, widths: clox_engine.MediaRange, count: u64) -> bool {
+    if count == 0 || count > 32768 || styles.len() > count || widths.minimum < 1
+            || widths.maximum > 4096 || widths.minimum > widths.maximum { return false }
+    if ids.is_empty() {
+        if styles.len() != count { return false }
     } else {
-        if snapshot.style_ids.len() != count { return false }
-        for id in snapshot.style_ids {
-            if id.to_u64() >= snapshot.styles.len() { return false }
+        if ids.len() != count { return false }
+        for id in ids {
+            if id.to_u64() >= styles.len() { return false }
         }
     }
     // Bound embedded grid tracks before copying any shared style to its nodes.
-    for style in snapshot.styles {
+    for style in styles {
         if !style.valid_flow() || !style.generic_font() || style.face.size == 0 || style.face.size > 128 ||
                 style.scale < 1 || style.scale > 4 || style.width > 16384 || style.height > 16384 ||
                 style.margin > 16384 || style.padding > 16384 || style.margin_top > 16384 ||
                 style.margin_bottom > 16384 { return false }
     }
+    true
+}
+
+fn WebView.valid(snapshot: WebView) -> bool {
+    let count = snapshot.nodes.len()
+    if !valid_styles(snapshot.styles, snapshot.style_ids, snapshot.widths, count)
+            || snapshot.nodes[0].tag != "#document" || snapshot.nodes[0].parent != 0
+            || snapshot.fields.len() > 64 || snapshot.labels.len() > count { return false }
     // Verify preorder and depth before layout, focus, selection or AT-SPI can
     // walk a parent chain. No renderer-supplied font stack indexes are allowed.
     let path: Vec<u64> = [0]
@@ -135,6 +154,7 @@ fn Update.valid(update: Update) -> bool {
             || !clox_engine.valid_items(update.storage.session) { return false }
     if update.view_data is .Some(snapshot) {
         if !snapshot.valid() { return false }
+        if update.reader && !update.static_web && snapshot.widths.responsive() { return false }
         if update.reader && (snapshot.nodes.len() < 2 || snapshot.nodes[1].tag != "body"
                 || !snapshot.fields.is_empty() || !update.events.is_empty() || update.deadline is .Some(_)) {
             return false
@@ -143,16 +163,19 @@ fn Update.valid(update: Update) -> bool {
     true
 }
 
+fn expand_styles(mut styles: Vec<clox_engine.Style>, mut ids: Vec<u16>) {
+    if ids.is_empty() { return }
+    let table = std.mem.replace(mut styles, Vec.with_capacity(ids.len()))
+    for id in std.mem.take(mut ids) {
+        styles.push(table[id.to_u64()].clone())
+    }
+}
+
 fn decode_update(frame: str) -> Option<Update> {
     let update = std.json.decode<Update>(frame) ?? return .None
     if !update.valid() { return .None }
     if update.view_data.take() is .Some(view) {
-        if !view.style_ids.is_empty() {
-            let table = std.mem.replace(mut view.styles, Vec.with_capacity(view.nodes.len()))
-            for id in std.mem.take(mut view.style_ids) {
-                view.styles.push(table[id.to_u64()].clone())
-            }
-        }
+        expand_styles(mut view.styles, mut view.style_ids)
         update.view_data = .Some(move view)
     }
     .Some(move update)
@@ -178,10 +201,16 @@ fn WebView.document(move snapshot: WebView) -> clox_engine.Document fails { clox
         nodes: move snapshot.nodes, labels: move snapshot.labels, fields: move snapshot.fields,
         title: move snapshot.title, css: "",
     }
-    if snapshot.media.len() > 64 { fail .Limit }
+    if snapshot.media.len() > 64 + clox_engine.MAX_SVG_PATHS { fail .Limit }
+    let icons = 0u64
+    for item in snapshot.media {
+        if item.node >= doc.nodes.len() { fail .InvalidHtml }
+        if doc.nodes[item.node].tag == "svg" { icons += 1 }
+    }
+    if icons > clox_engine.MAX_SVG_PATHS || snapshot.media.len() - icons > 64 { fail .Limit }
     let remaining = clox_engine.MAX_MEDIA_BYTES
     for item in move snapshot.media {
-        if item.node >= doc.nodes.len() || doc.media_for(item.node) is .Some(_) { fail .InvalidHtml }
+        if doc.media_for(item.node) is .Some(_) { fail .InvalidHtml }
         let bytes = std.enc.base64_decode_vec(item.data, .Standard) ?? fail .InvalidHtml
         if bytes.len() > remaining { fail .Limit }
         remaining -= bytes.len()
@@ -195,17 +224,10 @@ fn WebView.document(move snapshot: WebView) -> clox_engine.Document fails { clox
     doc
 }
 
-priv fn snapshot(doc: clox_engine.Document) -> WebView fails { clox_engine.RenderError } {
+priv fn style_update(doc: clox_engine.Document) -> StyleUpdate fails { clox_engine.RenderError } {
     if doc.nodes.len() > 32768 { fail .Limit }
-    let nodes = doc.nodes.clone()
-    for i in 0..nodes.len() {
-        nodes[i].inline_style = ""
-        nodes[i].classes = ""
-    }
-    let view = WebView {
-        nodes: move nodes, labels: doc.labels.clone(), fields: doc.fields.clone(),
-        title: doc.title.clone(), styles: clox_engine.web_styles(doc)?,
-    }
+    let (styles, widths) = clox_engine.web_style_range(doc)?
+    let view = StyleUpdate { styles: move styles, widths }
     // Small snapshots keep the original flat representation. With no removals,
     // Map.ensure returns the position of the style in the dense key vector.
     if view.styles.len() >= 64 {
@@ -223,6 +245,19 @@ priv fn snapshot(doc: clox_engine.Document) -> WebView fails { clox_engine.Rende
         }
     }
     view
+}
+
+priv fn snapshot(doc: clox_engine.Document) -> WebView fails { clox_engine.RenderError } {
+    let view = style_update(doc)?
+    let nodes = doc.nodes.clone()
+    for i in 0..nodes.len() {
+        nodes[i].inline_style = ""
+        nodes[i].classes = ""
+    }
+    WebView {
+        nodes: move nodes, labels: doc.labels.clone(), fields: doc.fields.clone(), title: doc.title.clone(),
+        styles: move view.styles, style_ids: move view.style_ids, widths: view.widths,
+    }
 }
 
 priv fn render_event(mut doc: clox_engine.Document, move task: RenderTask) -> Update
@@ -272,7 +307,7 @@ priv fn prepare_active(mode: Option<RenderMode>, source: str) -> clox_engine.Web
 }
 
 priv fn render_initial(mode: Option<RenderMode>, image: bool)
-        -> Option<(clox_engine.Document, Option<str>)> needs { Sandbox } {
+        -> Option<(clox_engine.Document, Option<str>, bool)> needs { Sandbox } {
     let source = read_frame(0) ?? return .None
     let prepared = try prepare_active(mode, source)
     let resources = if prepared is .Ok(page) { std.json.encode(page.resources) } else { "[]" }
@@ -295,6 +330,8 @@ priv fn render_initial(mode: Option<RenderMode>, image: bool)
     let doc = if image { clox_engine.image_document(source) }
         else { active ?? (read_document(source) ?? return .None) }
     let initial = snapshot(doc) ?? return .None
+    let responsive = initial.widths.responsive()
+    if static_web { doc.render_icons(initial.styles, initial.style_ids, initial.widths) }
     // Large static articles can fill most of the frame before any pixels
     // are attached. Leave enough space for the envelope and image headers.
     let room = FRAME_LIMIT
@@ -322,7 +359,7 @@ priv fn render_initial(mode: Option<RenderMode>, image: bool)
     let fallback: Option<str> = if has_noscript && !reader && first.deadline is .Some(_) && !doc.has_body_content() {
         .Some(move source)
     } else { .None }
-    .Some((move doc, move fallback))
+    .Some((move doc, move fallback, responsive))
 }
 
 priv fn reader_fallback(source: str) -> Option<WebView> {
@@ -342,12 +379,22 @@ fn renderer_loop() -> u8 needs { Sandbox } {
     } else {
         .Some(std.json.decode<RenderMode>(frame) ?? return 1)
     }
-    let (doc, fallback) = render_initial(mode, image) ?? return 1
-    if doc.fields.is_empty() && clox_engine.event_types(doc).is_empty()
+    let (doc, fallback, responsive) = render_initial(mode, image) ?? return 1
+    if !responsive && doc.fields.is_empty() && clox_engine.event_types(doc).is_empty()
             && clox_engine.next_deadline(doc) is .None { return 0 }
+    // A responsive renderer can sit idle for the tab's lifetime. Return
+    // temporary stylesheet and frame allocations before parking it.
+    if responsive { let _ = std.mem.trim_heap() }
     loop {
         let message = read_frame(0) ?? return 0
         let task = std.json.decode<RenderTask>(message) ?? return 1
+        if task.resize is .Some(width) {
+            doc.set_viewport(width) ?? return 1
+            let styles = style_update(doc) ?? return 1
+            if !send_frame(0, std.json.encode(styles)) { return 1 }
+            let _ = std.mem.trim_heap()
+            continue
+        }
         let timer = task.event is .None
         let result = render_event(mut doc, move task) ?? return 1
         if fallback is .Some(_) && result.view_data is .Some(_) && doc.has_body_content() {

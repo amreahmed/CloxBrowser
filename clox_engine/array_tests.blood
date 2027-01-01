@@ -73,3 +73,146 @@ test "array sparse lengths, join output and repeated nested work are bounded" {
         assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
     }
 }
+
+test "array indexed writes and copies cross the ordinary object limit" {
+    let page = prepare_web(r#"<script>
+        const codes = [];
+        for (let i = 0; i < 309; i++) codes[i] = 65 + i % 26;
+        const copy = codes.slice().concat([90]);
+        const kept = copy.filter(function (item) { return item >= 65; });
+        const last = kept.pop();
+        kept.push(88);
+        const text = String.fromCharCode.apply(null, kept);
+        document.title = Object.keys(codes).length + '/' + last + '/' + text.length + '/' + text.slice(-3);
+    </script>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert doc.title == "309/90/310/VWX"
+}
+
+test "array elisions and high indexed writes preserve holes, explicit undefined and names" {
+    let doc = parse_local(r#"<script>
+        const a = [,,undefined,,];
+        const before = a.length;
+        a[16383] = 'last';
+        a['0309'] = 'label';
+        const tail = a.slice(-2);
+        const value = a.pop();
+        a.length = 309;
+        a.push('new');
+        if (!(0 in tail) && tail[1] === value && !(3 in a) && 2 in a && !(16383 in a)) {
+            document.title = before + '/' + a.length + '/' + a[309] + '/' + Object.keys(a).join();
+        }
+    </script>"#)?
+    assert doc.title == "4/310/new/2,309,0309"
+}
+
+test "array storage caps allow overwrites and reclaim deleted slots without expanding ordinary objects" {
+    let data = "a".repeat(MAX_ARRAY_ENTRIES)
+    let source = "const items = '$data'.split('');"
+    let doc = parse_local("<script>$source
+        items[1] = 'b';
+        delete items[2];
+        items.push('c');
+        document.title = items.length + '/' + items[1] + items[8192];
+    </script>")?
+    assert doc.title == "8193/bc"
+    assert (try parse_local("<script>$source items.push(0);</script>")) is .Err(.Limit)
+    let properties = ""
+    for i in 0..MAX_OBJECT_ENTRIES { properties.push("k$i:0,") }
+    let object = "const item = {$properties};"
+    let full = parse_local("<script>$object item.k0 = 1; document.title = Object.keys(item).length;</script>")?
+    assert full.title == "256"
+    assert (try parse_local("<script>$object item.next = 1;</script>")) is .Err(.Limit)
+}
+
+test "array failed push across the sparse length limit rolls back the first write" {
+    let doc = parse_local(r#"<script>
+        const values = Array(16383);
+        setTimeout(() => { values.push('first', 'too far'); }, 1);
+        setTimeout(() => { document.title = values.length + '/' + (16383 in values); }, 2);
+    </script>"#)?
+    assert (try run_task(mut doc, .Timer, 1)) is .Err(.Limit)
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "16383/false"
+}
+
+test "array of objects uses expanded slots only for web timers on pages without forms" {
+    let full = "{},".repeat(MAX_TIMER_OBJECTS - 1)
+    let ordinary = "{},".repeat(MAX_OBJECTS)
+    let source = "<p id=go>Go</p><script>
+        setTimeout(() => { const a = [$full]; document.title = a.length; }, 1);
+        setTimeout(() => { const b = [$full{}]; document.title = b.length; }, 2);
+        document.getElementById('go').addEventListener('click', () => {
+            const c = [$ordinary]; document.title = c.length;
+        });
+    </script>"
+    let doc = finish_web(prepare_web(source)?, [], WebStorage {})?
+    let _ = run_task(mut doc, .Timer, 1)?
+    assert doc.title == "383"
+    assert (try run_task(mut doc, .Timer, 2)) is .Err(.Limit)
+    let node = element_by_id(doc, "go") ?? 0u64
+    assert node != 0
+    assert (try run_task(mut doc, .Event { node, event: .Click }, 3)) is .Err(.Limit)
+    assert doc.title == "383"
+    let timer = "<script>setTimeout(() => { const a = [$ordinary]; document.title = a.length; }, 1);</script>"
+    let local = parse_local(timer)?
+    assert (try run_task(mut local, .Timer, 1)) is .Err(.Limit)
+    let form = finish_web(prepare_web("<form></form>$timer")?, [], WebStorage {})?
+    assert (try run_task(mut form, .Timer, 1)) is .Err(.Limit)
+}
+
+test "array splice inserts at the front and returns shared deleted elements in order" {
+    let doc = parse_local(r#"<script>
+        const data = [{id: 2}, {id: 3}];
+        const first = {id: 1};
+        const alias = data;
+        const empty = data.splice(0, 0, first);
+        const removed = data.splice(-2, 1, {id: 4}, {id: 5});
+        if (empty.length === 0 && alias[0] === first && alias === data && data.length === 4) {
+            document.title = removed[0].id + '/' + data[1].id + data[2].id + data[3].id;
+        }
+    </script>"#)?
+    assert doc.title == "2/453"
+}
+
+test "array splice preserves holes, named properties and explicit undefined in both directions" {
+    let doc = parse_local(r#"<script>
+        const data = [1,,undefined,4,,6];
+        data.note = 'ok';
+        const splice = data.splice.bind(data);
+        splice(0, 0, 'prefix');
+        const removed = splice(1, 3, 'x');
+        if (removed.length === 3 && !(1 in removed) && 2 in removed && !(3 in data) && data.length === 5) {
+            document.title = data.note + '/' + data.join('|');
+        }
+    </script>"#)?
+    assert doc.title == "ok/prefix|x|4||6"
+}
+
+test "array splice distinguishes missing arguments and clamps negative and fractional ranges" {
+    let doc = parse_local(r#"<script>
+        const data = [1, 2, 3];
+        data.splice();
+        data.splice(1, undefined, 9);
+        data.splice(-100, -5, 0);
+        const end = data.splice(3.9);
+        const all = data.splice(undefined);
+        document.title = end.join() + '/' + all.join() + '/' + data.length;
+    </script>"#)?
+    assert doc.title == "2,3/0,1,9/0"
+}
+
+test "array splice reads inherited array-like entries and rejects writes to readonly properties" {
+    let doc = parse_local(r#"<script>
+        const data = Object.create({1: 'B'});
+        data.length = 3;
+        data[0] = 'A';
+        data[2] = 'C';
+        const removed = Array.prototype.splice.call(data, 0, 2);
+        const fixed = Object.create(null, {0: {value: 4}, length: {value: 1}});
+        try { Array.prototype.splice.call(fixed, 0, 1, 2); }
+        catch(e) { document.title = removed.join() + '/' + data[0] + data.length + '/' + e.name; }
+    </script>"#)?
+    assert doc.title == "A,B/C1/TypeError"
+    assert (try parse_local("<script>Array(16384).splice(0,0,1);</script>")) is .Err(.Limit)
+}

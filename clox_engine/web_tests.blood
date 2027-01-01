@@ -20,6 +20,36 @@ test "linked media lists and stylesheet ranges use the same navigation viewport"
     assert !web_media("(width > ارتفاع)", 640)
 }
 
+test "responsive sheets reapply inline, linked and nested media queries without rebuilding the document" {
+    let markup = r#"<style>p {color:#111111}</style>
+        <link rel=stylesheet media="(min-width: 64em)" href="/wide.css">
+        <style media="(width < 40em)">p {color:#222222}</style>
+        <style>@layer theme {
+            @media (40rem <= width < 1011.98px) { :root {--ink:#333333} p {color:var(--ink)} }
+            @media (800px = width) { p {color:#444444} }
+        }</style><p>Text</p>"#
+    let policy = clox_core.WebPolicy {}
+    for passive in [false, true] {
+        let prepared = if passive { prepare_static_web(markup, policy, 1280)? } else { prepare_web(markup, policy, 1280)? }
+        assert prepared.resources.len() == 1
+        let doc = finish_web(move prepared, ["p {color:#555555}"], WebStorage {})?
+        for (width, ink, low, high) in [
+            (1280u64, 0x555555ffu32, 1024u64, 4096u64),
+            (1012, 0x111111ff, 1012, 1023),
+            (1011, 0x333333ff, 801, 1011),
+            (800, 0x444444ff, 800, 800),
+            (640, 0x333333ff, 640, 799),
+            (639, 0x222222ff, 1, 639),
+            (1024, 0x555555ff, 1024, 4096),
+        ] {
+            doc.set_viewport(width)?
+            let (styles, range) = web_style_range(doc)?
+            assert styles[2].color == ink
+            assert range.minimum == low && range.maximum == high && range.contains(width)
+        }
+    }
+}
+
 test "percentage web fields and buttons align as a centered run and wrap when space runs out" {
     let source = r#"<style>
         .field, .submit { box-sizing:border-box; padding:0 18px; height:40px }
@@ -63,6 +93,36 @@ test "active web resources follow markup order and preserve script boundaries" {
     assert doc.css == "h1 {color: red}\nh1 { color: blue; border: none }"
     let styles = web_styles(doc)?
     assert styles[2].color == 0x0000ffff && styles[2].padding == 2
+}
+
+test "repeated stylesheet links share a response and keep source order and media conditions" {
+    let page = prepare_web(r#"<link rel=stylesheet href="/theme">
+        <style>p {color:blue}</style><link rel=stylesheet href="/theme" media="(min-width:800px)">
+        <link rel=stylesheet href="/theme" crossorigin>
+        <link rel=stylesheet href="/theme" crossorigin="use-credentials">
+        <script src="/theme"></script><script src="/theme"></script><p>Text</p>"#)?
+    assert page.resources.len() == 4
+    assert !page.resources[0].cors && page.resources[1].cors
+    assert page.resources[2].script && page.resources[3].script
+    let doc = finish_web(move page, ["p{color:red}", "p{padding:5px}", " ", " "], WebStorage {})?
+    let styles = web_styles(doc)?
+    assert styles[2].color == 0xff0000ff && styles[2].padding == 5
+    doc.set_viewport(640)?
+    assert web_styles(doc)?[2].color == 0x0000ffff
+}
+
+test "repeated stylesheets leave slots for later distinct resources within the request limit" {
+    let links = "<link rel=stylesheet href='/base.css'>".repeat(MAX_WEB_RESOURCES)
+    for i in 1..MAX_WEB_RESOURCES { links.push("<link rel=stylesheet href='/$i.css'>") }
+    links.push("<link rel=stylesheet href='/extra.css'><style>p{color:blue}</style>")
+    links.push("<link rel=stylesheet href='/base.css'><p>Text</p>")
+    let page = prepare_static_web(links, clox_core.WebPolicy {})?
+    assert page.resources.len() == MAX_WEB_RESOURCES
+    assert page.resources[MAX_WEB_RESOURCES - 1].href == "/${MAX_WEB_RESOURCES - 1}.css"
+    let bodies = Vec.filled(MAX_WEB_RESOURCES, "")
+    bodies[0] = "p{color:red}"
+    let doc = finish_web(move page, bodies, WebStorage {})?
+    assert web_styles(doc)?[2].color == 0xff0000ff
 }
 
 test "active web discovery suppresses embedded markup and unsupported resource policies" {
@@ -173,9 +233,70 @@ test "web startup steps span scripts and only expand for documents without forms
         assert active_document("$start {} $end")?.title == "Static"
     }
     let steps = "{}".repeat(256)
-    let doc = active_document("<title>Ready</title><script>setTimeout(() => { $steps document.title = 'Late'; });</script>")?
+    let doc = active_document("<title>Ready</title><form></form><script>setTimeout(() => { $steps document.title = 'Late'; });</script>")?
     assert (try run_task(mut doc, .Timer, 0)) is .Err(.Limit)
     assert doc.title == "Ready"
+}
+
+test "web timer steps cover the callback and its microtask checkpoint together" {
+    // Each call consumes 6,143 steps. The timer and its job split the final four.
+    let body = "{}".repeat(6142)
+    let start = "<title>Ready</title><script>
+        function work() { $body }
+        setTimeout(() => {
+            work(); work(); work(); work();
+            document.title = 'Staged';
+            queueMicrotask(() => { {}"
+    let end = "document.title = 'Finished'; }); });</script>"
+    let doc = active_document("$start $end")?
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == "Finished"
+    let over = active_document("$start {} $end")?
+    assert (try run_task(mut over, .Timer, 0)) is .Err(.Limit)
+    assert over.title == "Ready" && next_deadline(over) is .None
+}
+
+test "web timers support nested typeof expressions and bound recursive calls" {
+    let open = "(".repeat(60)
+    let close = ")".repeat(60)
+    let start = "<title>Ready</title><script>
+        function read(n) {
+            if (n == 0) return typeof $open missing $close;
+            return read(n - 1);
+        }
+        setTimeout(() => { document.title = read("
+    let end = "); });</script>"
+    let doc = active_document("$start 23 $end")?
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == "undefined"
+    let over = active_document("$start 24 $end")?
+    assert (try run_task(mut over, .Timer, 0)) is .Err(.Limit)
+    assert over.title == "Ready"
+}
+
+test "web timer operand reads include the timer argument" {
+    // 64 reads of 32,767 bytes leave 64 bytes for the argument and title.
+    let separator = "x".repeat(151)
+    let reads = "text;".repeat(64)
+    let title = "y".repeat(47)
+    let start = "<title>Ready</title><script>const text = Array(218).join('$separator');
+        setTimeout(() => { $reads document.title = '$title"
+    let end = "'; }, 0, 1);</script>"
+    let doc = active_document("$start$end")?
+    let _ = run_task(mut doc, .Timer, 0)?
+    assert doc.title == title
+    let over = active_document("$start!$end")?
+    assert (try run_task(mut over, .Timer, 0)) is .Err(.Limit)
+    assert over.title == "Ready"
+}
+
+test "web timers retain the smaller eval source limit" {
+    let padding = " ".repeat(16383)
+    let dynamic = active_document("<title>Ready</title><script>
+        setTimeout(() => { document.title = eval('${padding}42'); });
+    </script>")?
+    assert (try run_task(mut dynamic, .Timer, 0)) is .Err(.Limit)
+    assert dynamic.title == "Ready"
 }
 
 test "web closures preserve the document's retained local limit after a failed timer" {

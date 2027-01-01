@@ -261,6 +261,24 @@ priv fn arrow(mut c: clox_engine.Canvas, x: u64, forward: bool, enabled: bool) {
     stroke(mut c, x - 7, 60, x + 7, 60, color)
 }
 
+// A clipped keyboard link has no normal page box. Paint it at the top
+// of the viewport until blur, with the same bounds used for hit testing.
+fn Browser.focus_overlay(b: Browser) -> Option<(clox_engine.ControlBox, Vec<clox_engine.Draw>)> {
+    let tab = b.tabs[b.active]
+    let link = tab.focused_link
+    if link == 0 || b.chrome != .None || b.address.editing || b.width <= 40 || !tab.page.styles[link].focus_link() {
+        return .None
+    }
+    let label = descendant_text(tab.page.doc, link)
+    if label.is_empty() { label = tab.page.doc.nodes[link].href.clone() }
+    let width = std.num.min(480u64, b.width - 40)
+    let items = clox_engine.label_items(b.fonts, ui(15, true), label, 20, TOOLBAR_BOTTOM + 16, width, 0xffffffff, 0)
+    let right = if !items.is_empty() && items[items.len() - 1] is .Letter(last) {
+        last.x + last.width.to_u64()
+    } else { 20 + width }
+    .Some((clox_engine.ControlBox { node: link, x: 8, y: TOOLBAR_BOTTOM + 8, width: right + 4, height: 36 }, move items))
+}
+
 // Enclose wrapped text in one outline so the stroke stays clear of the
 // letters between lines. The white edge keeps it visible on dark pages.
 priv fn Browser.draw_focus(b: Browser, mut c: clox_engine.Canvas, scroll: u64)
@@ -299,6 +317,7 @@ priv fn Browser.draw_focus(b: Browser, mut c: clox_engine.Canvas, scroll: u64)
     }
     if left == b.width { return }
     let radius = tab.page.styles[link].border_radius ?? 0u16
+    let radius_percent = tab.page.styles[link].radius_percent ?? 0u16
     left -= std.num.min(left, 4u64)
     right = std.num.min(b.width, right + 4)
     top = TOOLBAR_BOTTOM + std.num.max(scroll + 2, top) - scroll - 2
@@ -308,8 +327,9 @@ priv fn Browser.draw_focus(b: Browser, mut c: clox_engine.Canvas, scroll: u64)
         let color = if inset == 0 { 0xffffffffu32 } else { ACCENT }
         let width = right - left - 2 * inset
         let height = bottom - top - 2 * inset
-        if radius > 0 {
-            c.rounded_rect(left + inset, top + inset, width, height, radius + 2 - inset.to_u16(), 0, color)?
+        if radius > 0 || radius_percent > 0 {
+            c.rounded_rect(left + inset, top + inset, width, height, radius + 2 - inset.to_u16(), 0, color,
+                           0, 0, radius_percent)?
             continue
         }
         c.rect(left + inset, top + inset, width, 1, color)?
@@ -363,7 +383,10 @@ priv fn Browser.paint_page(mut b: Browser, mut c: clox_engine.Canvas) fails { cl
         if !tab.page.doc.media.is_empty() {
             draw_video_controls(mut c, tab.page.doc, b.layout.controls, scroll)?
         }
-        if tab.focused_link != 0 && b.chrome == .None { b.draw_focus(mut c, scroll)? }
+        if b.focus_overlay() is .Some((box, items)) {
+            rounded(mut c, box.x, box.y, box.width, box.height, 6, ACCENT)?
+            c.page(items, mut b.fonts, 0, 0, clox_engine.Selection {})?
+        } else if tab.focused_link != 0 && b.chrome == .None { b.draw_focus(mut c, scroll)? }
         if b.last_scroll() > 0 && b.width > 10 {
             let view = b.view_height()
             let h = std.num.min(view, std.num.max(24u64, view * view / b.layout.content_height))

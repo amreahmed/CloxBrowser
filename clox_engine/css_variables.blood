@@ -23,42 +23,6 @@ fn Document.root_attributes(mut doc: Document, tag: WebTag, mut html: Node) {
     }
 }
 
-// Collect the winning root declarations before resolving any use. A theme
-// may define its palette in a later rule or even another stylesheet.
-priv struct CssVariable {
-    rank: u64,
-    value: str,
-}
-
-priv struct CssVariableSheet {
-    viewport: u64,
-    roots: Map<str, CssVariable> = Map.new(),
-    uses: Vec<(u64, u64)> = [],
-    budget: StyleBudget = StyleBudget { tests: 65536, class_bytes: 4_194_304 },
-}
-
-priv fn CssVariableSheet.root_rank(mut sheet: CssVariableSheet, header: view str, html: Node,
-                                   root_data: Map<str, str>) -> u64 {
-    let rank = 0u64
-    let at = 0u64
-    while at < header.len() && sheet.budget.tests > 0 {
-        let end = selector_end(header, at, header.len())
-        let selector = header[at..end].trim_view()
-        at = end + 1
-        sheet.budget.tests -= 1
-        let .Some((group, order)) = web_selector(selector) else { continue }
-        if group.steps.len() != 1 { continue }
-        let step = group.steps[0]
-        if step.tests.len() > sheet.budget.tests { break }
-        sheet.budget.tests -= step.tests.len()
-        if StyleBudget.test(mut sheet.budget, html, step, root_data) {
-            // Leave zero for unmatched selectors, including in a comma list.
-            rank = std.num.max(rank, order + 1)
-        }
-    }
-    rank
-}
-
 priv fn css_name_byte(c: u8) -> bool {
     std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 128
 }
@@ -87,61 +51,42 @@ priv fn css_variable_start(text: str, start: u64) -> u64 {
     text.len()
 }
 
-priv fn CssVariableSheet.define(mut sheet: CssVariableSheet, name: view str, value: view str, specificity: u64) {
-    if specificity == 0 || !css_variable_name(name) { return }
-    let rank = specificity
-    let end = value.len()
-    if std.bytes.rfind_byte(value, '!') is .Some(bang)
-            && std.text.eq_ignore_ascii_case(value[bang + 1..].trim_view(), "important") {
-        rank += 1u64 << 48
-        end = bang
-    }
-    if sheet.roots.get_view(name) is .Some(previous) {
-        if previous.rank > rank { return }
-    } else if sheet.roots.len() >= 8192 { return }
-    sheet.roots.insert(name.to_owned(), CssVariable { rank, value: value[..end].trim() })
+// Keep custom property names case-sensitive until the ordinary CSS property
+// parser receives the substituted value. Source order breaks equal priority.
+struct CssPropertyValue {
+    name: str,
+    value: str,
+    important: bool,
 }
 
-priv fn CssVariableSheet.collect(mut sheet: CssVariableSheet, css: str, html: Node, root_data: Map<str, str>,
-                                 start: u64, end: u64, depth: u64) {
-    let at = start
-    while at < end {
-        let open = web_css_delimiter(css, at, end, ";{}")
-        if open == end { break }
-        let header = css[at..open].trim_view()
-        at = open + 1
-        if css.byte(open) != '{' { continue }
-        let close = web_css_close(css, open, end)
-        if close == end { break }
-        at = close + 1
-        if header.starts_with("@") {
-            if depth < 8 && web_css_group(header, sheet.viewport) {
-                sheet.collect(css, html, root_data, open + 1, close, depth + 1)
-            }
-            continue
+priv struct CssScope {
+    parent: u64,
+    values: Map<str, Option<str>>,
+}
+
+// Each node inherits a scope index. Only elements defining variables need
+// their own scope, and that scope stores just their local computed values.
+struct CssVariables {
+    scopes: Vec<CssScope> = [],
+    by_node: Vec<u64> = [],
+    scope: u64 = 0,
+    local: Map<str, CssPropertyValue> = Map.new(),
+    bindings_left: u64 = 32768,
+    work: u64 = 8_388_608,
+}
+
+fn CssVariables.add(mut vars: CssVariables, properties: [CssPropertyValue]) {
+    for property in properties {
+        let cost = property.name.len() + property.value.len() + 32
+        if cost > vars.work || vars.bindings_left == 0 { return }
+        vars.work -= cost
+        if vars.local.get_view(property.name) is .Some(old) {
+            if old.important && !property.important { continue }
+        } else {
+            if vars.local.len() >= 8192 { continue }
+            vars.bindings_left -= 1
         }
-        let rank: Option<u64> = .None
-        let cursor = open + 1
-        while cursor < close {
-            let stop = web_css_delimiter(css, cursor, close, ";{")
-            let from = cursor
-            cursor = stop + 1
-            if stop < close && css.byte(stop) == '{' {
-                cursor = web_css_close(css, stop, close) + 1
-                continue
-            }
-            let colon = std.bytes.find_byte(css, from, stop, ':')
-            if colon == stop { continue }
-            let name = css[from..colon].trim_view()
-            let value: view str = css[colon + 1..stop]
-            if name.starts_with("--") {
-                if rank is .None { rank = .Some(sheet.root_rank(header, html, root_data)) }
-                sheet.define(name, value, rank ?? 0)
-            } else if css_variable_start(value, 0) < value.len() {
-                if sheet.uses.len() >= 32768 { return }
-                sheet.uses.push((colon + 1, stop))
-            }
-        }
+        vars.local.insert(property.name.clone(), property.clone())
     }
 }
 
@@ -151,13 +96,29 @@ priv struct CssResolver {
     work: u64,
 }
 
-priv fn CssResolver.lookup(mut resolver: CssResolver, roots: Map<str, CssVariable>, name: view str, depth: u64)
+priv fn CssResolver.inherited(mut resolver: CssResolver, vars: CssVariables, name: view str) -> Option<str> {
+    let scope = vars.scope
+    while scope > 0 {
+        let cost = name.len() + 8
+        if cost > resolver.work { return .None }
+        resolver.work -= cost
+        let frame = vars.scopes[scope - 1]
+        if frame.values.get_view(name) is .Some(value) {
+            if value is .Some(text) && text.len() > resolver.work { return .None }
+            return value.to_owned()
+        }
+        scope = frame.parent
+    }
+    .None
+}
+
+priv fn CssResolver.lookup(mut resolver: CssResolver, vars: CssVariables, name: view str, depth: u64)
         -> Option<str> {
     if resolver.cache.get_view(name) is .Some(saved) {
         if saved is .Some(value) && value.len() > resolver.work { return .None }
         return saved.to_owned()
     }
-    let property = roots.get_view(name) ?? return .None
+    let property = vars.local.get_view(name) ?? return resolver.inherited(vars, name)
     if resolver.path.contains(name) {
         // A fallback within the cycle cannot rescue one of its members.
         // A reference from outside the cycle can still use its own fallback.
@@ -168,18 +129,29 @@ priv fn CssResolver.lookup(mut resolver: CssResolver, roots: Map<str, CssVariabl
         }
         return .None
     }
-    for keyword in ["initial", "inherit", "unset", "revert", "revert-layer"] {
-        if std.text.eq_ignore_ascii_case(property.value, keyword) { return .None }
+    let value: Option<str> = .None
+    if !std.text.eq_ignore_ascii_case(property.value, "initial") {
+        if std.text.eq_ignore_ascii_case(property.value, "inherit") || std.text.eq_ignore_ascii_case(property.value, "unset")
+                || std.text.eq_ignore_ascii_case(property.value, "revert") || std.text.eq_ignore_ascii_case(property.value, "revert-layer") {
+            value = resolver.inherited(vars, name)
+        } else {
+            resolver.path.push(name.to_owned())
+            value = resolver.expand(vars, property.value, depth)
+            resolver.path.truncate(resolver.path.len() - 1)
+        }
     }
-    resolver.path.push(name.to_owned())
-    let value = resolver.expand(roots, property.value, depth)
-    resolver.path.truncate(resolver.path.len() - 1)
     if resolver.cache.contains(name) { return .None }
+    // An explicit inherit can copy a long value into many small scopes.
+    // Charge retained bytes even when no var() substitution was necessary.
+    if value is .Some(text) {
+        if text.len() > resolver.work { return .None }
+        resolver.work -= text.len()
+    }
     resolver.cache.insert(name.to_owned(), value.clone())
     value
 }
 
-priv fn CssResolver.expand(mut resolver: CssResolver, roots: Map<str, CssVariable>, text: view str, depth: u64)
+priv fn CssResolver.expand(mut resolver: CssResolver, vars: CssVariables, text: view str, depth: u64)
         -> Option<str> {
     // Charge scans and copied substitutions, including cached values. Bound
     // individual declarations so one growing chain cannot fill the sheet.
@@ -196,7 +168,7 @@ priv fn CssResolver.expand(mut resolver: CssResolver, roots: Map<str, CssVariabl
         if sep == text.len() { return .None }
         let name = text[start + 4..sep].trim_view()
         if !css_variable_name(name) { return .None }
-        let replacement = resolver.lookup(roots, name, depth + 1)
+        let replacement = resolver.lookup(vars, name, depth + 1)
         let close = sep
         if text.byte(sep) == ',' {
             close = web_css_delimiter(text, sep + 1, text.len(), ")")
@@ -204,7 +176,7 @@ priv fn CssResolver.expand(mut resolver: CssResolver, roots: Map<str, CssVariabl
             // Even unused references in a custom property's fallback count
             // as dependencies when identifying cycles.
             if replacement is .None || !resolver.path.is_empty() {
-                let fallback = resolver.expand(roots, text[sep + 1..close].trim_view(), depth + 1)
+                let fallback = resolver.expand(vars, text[sep + 1..close].trim_view(), depth + 1)
                 if replacement is .None { replacement = move fallback }
             }
         }
@@ -218,23 +190,32 @@ priv fn CssResolver.expand(mut resolver: CssResolver, roots: Map<str, CssVariabl
     .Some(move output)
 }
 
-fn expand_css_variables(css: str, html: Node = Node { parent: 0, tag: "#document" },
-                        root_data: Map<str, str> = Map.new(), viewport: u64 = 960) -> str {
-    if css.len() > MAX_WEB_CSS_BYTES { return "" }
-    if !css.contains("--") { return css.clone() }
-    let sheet = CssVariableSheet { viewport }
-    sheet.collect(css, html, root_data, 0, css.len(), 0)
-    let resolver = CssResolver { work: 4 * MAX_WEB_CSS_BYTES }
-    let output = std.text.with_capacity(css.len())
-    let at = 0u64
-    for (start, end) in sheet.uses {
-        let value = resolver.expand(sheet.roots, css[start..end], 0) ?? continue
-        // Reserve the rest of the source, including unrelated later rules.
-        if output.len() + start - at + value.len() + css.len() - end > MAX_WEB_CSS_BYTES { continue }
-        output.push(css[at..start])
-        output.push(value)
-        at = end
+// Resolve aliases against the element where they are declared. Redefining a
+// dependency in a descendant must not change an inherited computed property.
+fn CssVariables.compute(mut vars: CssVariables, id: u64, parent: u64, count: u64) {
+    if vars.by_node.is_empty() {
+        if vars.local.is_empty() { return }
+        vars.by_node = Vec.filled(count, 0u64)
     }
-    output.push(css[at..])
-    output
+    vars.scope = vars.by_node[parent]
+    if !vars.local.is_empty() {
+        let resolver = CssResolver { work: vars.work }
+        for name in vars.local.keys_view() {
+            if resolver.cache.contains(name) { continue }
+            let _ = resolver.lookup(vars, name, 0)
+        }
+        vars.scopes.push(CssScope { parent: vars.scope, values: move resolver.cache })
+        vars.scope = vars.scopes.len()
+        vars.work = resolver.work
+        vars.local = Map.new()
+    }
+    vars.by_node[id] = vars.scope
+}
+
+fn CssVariables.substitute(mut vars: CssVariables, text: str) -> Option<str> {
+    if text.len() + 16 > vars.work { return .None }
+    let resolver = CssResolver { work: vars.work - 16 }
+    let value = resolver.expand(vars, text, 0)
+    vars.work = resolver.work
+    value
 }

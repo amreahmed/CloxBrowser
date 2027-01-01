@@ -90,7 +90,7 @@ fn Script.inline_params(mut s: Script, function: bool, limit: u64) -> Option<Vec
 // Inline executors run immediately in a lexical scope whose parent is the
 // caller. Timers and reactions created here can outlive that call.
 fn Script.new_promise(mut s: Script, doc: Document) -> ScriptValue fails { RenderError } {
-    if s.depth >= 4 || s.calls >= 12 { fail .Limit }
+    if s.depth >= 4 || s.calls >= s.call_limit() { fail .Limit }
     let argument = s.at
     let function = s.take_keyword("function")?
     let .Some(params) = s.inline_params(function, 2)? else {
@@ -99,14 +99,14 @@ fn Script.new_promise(mut s: Script, doc: Document) -> ScriptValue fails { Rende
         if s.skipping() { return .Undefined }
         let executor = args.try_remove(0) ?? ScriptValue.Undefined
         if !executor.callable() { return s.raise("TypeError", "TypeError")? }
-        let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
+        let target = s.allocate_slot(ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
         let values: Vec<ScriptValue> = [.Resolver { target, reject: false }, .Resolver { target, reject: true }]
         let _ = s.call_with_args(doc, move executor, move values)?
         return s.finish_executor(target)?
     }
     let active = !s.skipping()
     let target = if active {
-        allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
+        s.allocate_slot(ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
     } else { 0u64 }
     let bindings: Map<str, Binding> = Map.new()
     if function && s.worker_id is .None {
@@ -200,7 +200,7 @@ priv fn Script.promise_source(s: Script, value: ScriptValue) -> Option<u64> fail
 
 priv fn Script.settled_promise(mut s: Script, rejected: bool, move value: ScriptValue) -> u64 fails { RenderError } {
     if !rejected && s.promise_source(value)? is .Some(id) { return id }
-    allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Settled { rejected, value: move value }) })?
+    s.allocate_slot(ScriptObject { props: Map.new(), promise: .Some(.Settled { rejected, value: move value }) })?
 }
 
 // Read the array during the call. Later edits to its entries do not change
@@ -211,11 +211,11 @@ priv fn Script.collect_promises(mut s: Script, doc: Document, input: ScriptValue
     let .Some(length) = s.objects[array].length else { fail .UnsupportedScript }
     if length > 64 { fail .Limit }
     let output: Option<u64> = if method == "race" { .None } else {
-        let array_id = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), length: .Some(length) })?
+        let array_id = s.allocate_slot(ScriptObject { props: Map.new(), length: .Some(length) })?
         if length == 0 { return .Object(s.settled_promise(false, .Object(array_id))?) }
         .Some(array_id)
     }
-    let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
+    let target = s.allocate_slot(ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
     for index in 0..length {
         let value = s.get_property(doc, input, "$index")?
         if s.skipping() { return .Undefined }
@@ -269,7 +269,7 @@ fn Script.react(mut s: Script, doc: Document, value: ScriptValue, method: str) -
     s.depth -= 1
     if s.skipping() { return .Undefined }
     let .Object(source) = value else { fail .UnsupportedScript }
-    let target = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
+    let target = s.allocate_slot(ScriptObject { props: Map.new(), promise: .Some(.Pending) })?
     let reaction = Reaction.Chain { success: move success, failure: move failure }
     s.enqueue_job(.React { source, target, reaction: move reaction })?
     .Object(target)

@@ -120,6 +120,29 @@ test "renderer style tables validate every index and shared style before expansi
     assert !view.valid()
 }
 
+test "responsive style updates validate ranges and tables while preserving pending script work" {
+    let source = r#"<style>@media (max-width: 600px) { p {color:blue} }</style>
+        <script>setTimeout(() => { document.title = 'Ready'; }, 10);</script>"#
+    source.push("<p>Content</p>".repeat(100))
+    let doc = clox_engine.finish_web(clox_engine.prepare_web(source)?, [], clox_engine.WebStorage {})?
+    let original = snapshot(doc)?
+    assert original.widths.minimum == 601 && original.widths.contains(960)
+    doc.set_viewport(600)?
+    let packed = style_update(doc)?
+    let frame = std.json.encode(packed)
+    assert !packed.style_ids.is_empty() && !frame.contains("Content")
+    let restored = decode_styles(frame, 600, doc.nodes.len()) ?? fail clox_engine.RenderError.InvalidHtml
+    assert restored.styles[2].color == 0x0000ffff && restored.styles.len() == doc.nodes.len()
+    assert decode_styles(frame, 601, doc.nodes.len()) is .None
+    assert decode_styles(frame, 600, doc.nodes.len() - 1) is .None
+    packed.style_ids[0] = 65535
+    assert decode_styles(std.json.encode(packed), 600, doc.nodes.len()) is .None
+    assert clox_engine.next_deadline(doc) == .Some(10) && doc.title.is_empty()
+    let result = render_event(mut doc, RenderTask { elapsed: 10, storage: clox_engine.WebStorage {} })?
+    let changed = result.view_data ?? fail clox_engine.RenderError.InvalidHtml
+    assert changed.title == "Ready" && changed.widths.maximum == 600
+}
+
 test "background snapshots never overwrite newer site data or restore a cancelled navigation" {
     provide { Sandbox, std.sys.Host } {
         let b = Browser.new(500, 320)

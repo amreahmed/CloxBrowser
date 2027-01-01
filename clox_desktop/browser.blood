@@ -165,7 +165,7 @@ fn Browser.activate(mut b: Browser, index: u64) needs { Sandbox, std.sys.Fs } fa
     b.active = index
     b.unfocus()
     b.notice = b.tabs[index].load_error.clone()
-    b.reflow()?
+    b.reflow_viewport()?
     if b.tabs[index].memory.sleeping && b.tabs[index].pending is .None {
         b.travel(0)?
         return
@@ -371,7 +371,7 @@ fn Browser.commit(mut b: Browser, index: u64, move page: Page, destination: Dest
     if b.address.editing {
         b.dragging = false
         b.pressed_link = 0
-        b.reflow()?
+        b.reflow_viewport()?
     } else {
         b.activate(index)?
     }

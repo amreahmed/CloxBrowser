@@ -16,6 +16,41 @@ test "table groups share columns with omitted closing tags and hidden cells" {
     assert page.items[8] is .Glyph { x: 30, y: 16, code: 'B', .. }
 }
 
+test "responsive table rows and cells switch visible links at the media boundary" {
+    let source = r#"<style>
+        .narrow, .more { display:none }
+        @media screen and (width <= 544px) {
+            .narrow { display:table-cell }
+            .more { display:table-row }
+            .wide { display:none }
+        }
+        </style><table><tr>
+        <td class="narrow" colspan="2"><a href="/brief">Brief</a></td>
+        <td class="wide"><a href="/full">Full</a></td>
+        <td class="wide">Details</td><td><a href="/date">Date</a></td>
+        </tr><tr class="more"><td colspan="3"><a href="/all">All</a></td></tr></table>"#
+    let doc = finish_web(prepare_static_web(source, clox_core.WebPolicy {})?, [], WebStorage {})?
+    for (width, href) in [(545u64, "/full"), (544u64, "/brief"), (480u64, "/brief"), (960u64, "/full")] {
+        doc.set_viewport(width)?
+        let page = layout(doc, web_styles(doc)?, width, 120)?
+        if width <= 544 {
+            assert page.links.len() == 3 && doc.nodes[page.links[2].node].href == "/all"
+        } else { assert page.links.len() == 2 }
+        assert doc.nodes[page.links[0].node].href == href
+        assert doc.nodes[page.links[1].node].href == "/date"
+    }
+}
+
+test "table columns covered only by spanning cells share width and fit their text" {
+    let doc = parse_local(r#"<table cellspacing="0">
+        <tr><td colspan="3">Heading</td></tr>
+        <tr><td colspan="2" width="75%">Filename</td><td>Date</td></tr>
+        <tr><td colspan="2">Documents</td><td>x</td></tr></table>"#)?
+    let page = layout(doc, compute_page_styles(doc)?, 120, 100)?
+    assert page.content_height == 24
+    assert page.items[15] is .Glyph { x: 90, y: 8, code: 'D', .. }
+}
+
 test "table rows stretch cells and span gaps without shifting nested columns" {
     let doc = parse_local(r#"<table cellspacing="6" style="border-spacing:2px">
         <tr style="background:#123"><td style="background:#456">A<td>B<br>C

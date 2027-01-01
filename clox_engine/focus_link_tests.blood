@@ -1,0 +1,44 @@
+namespace clox_engine
+
+test "clipped keyboard links retain their position among flex items and across scrolling" {
+    let doc = active_document(r#"<style>
+        nav {display:flex}
+        .jump {position:absolute!important}
+        .jump:not(:focus){clip:rect(1px, 1px, 1px, 1px)!important; width:1px;height:1px}
+        .path:not( :focus ) {clip-path:inset(50%)}
+        .always {display:none}
+    </style><nav>
+        <a href="/a">A</a><a class="jump" href='#main'>Skip</a><a href="/b">B</a>
+        <a class="always jump" href="/never">Hidden</a>
+        <a class="path" href="/other">Other</a>
+        <div class="always"><a class="jump" href="/never">Hidden</a></div>
+    </nav><p id="main">M</p>"#)?
+    let styles = web_styles(doc)?
+    let fonts = Fonts.new()
+    let page = layout_editable(doc, styles, fonts, 300, 80, 0, 0, 0)?
+    assert page.items.len() == 3 && page.links.len() == 4
+    let links = page.links.clone()
+    for i in 0..links.len() {
+        let node = links[i].node
+        assert styles[node].focus_link() == (i == 1 || i == 3)
+        if i > 0 { assert links[i - 1].node < node }
+    }
+    assert doc.nodes[links[1].node].href == "#main"
+    page.scroll_to(doc, styles, fonts, 40, 1, 0, 0)?
+    assert page.links == links
+}
+
+test "permanent clipping, hidden visibility and overridden clips never manufacture keyboard links" {
+    let doc = active_document(r#"<style>
+        a {position:absolute}
+        a:not(:focus) {clip:rect(0,0,0,0)}
+        .fixed {clip:rect(0,0,0,0)!important}
+        .visible {clip:auto!important}
+        .concealed {visibility:hidden}
+    </style>
+    <a class=fixed href="/h">X</a><a class=visible href="/v">V</a><a class=concealed href="/c">C</a>"#)?
+    let styles = web_styles(doc)?
+    let page = layout(doc, styles, 320, 180)?
+    assert page.links.len() == 1 && page.items.len() == 1
+    assert doc.nodes[page.links[0].node].href == "/v"
+}

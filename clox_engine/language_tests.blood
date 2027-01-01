@@ -601,7 +601,7 @@ test "language recursion, heap and expression nesting are bounded" {
     objects.push("values.push({});".repeat(128))
     for source in [
         "function f() { return f(); } f();", "let n = $nested 1 $end;", objects,
-        "let a=[]; a[256] = 1;", "for(;;);", "while(true) {}",
+        "let a=[]; a[16384] = 1;", "for(;;);", "while(true) {}",
     ] {
         assert (try parse_local("<script>$source</script>")) is .Err(.Limit)
     }

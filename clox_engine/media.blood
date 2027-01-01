@@ -26,7 +26,9 @@ pub fn Media.valid(item: Media, tag: str) -> bool {
             && (item.bits == 8 || item.bits == 16)
             && item.bytes.len() % (item.channels * item.bits / 8).to_u64() == 0
     }
-    if tag != "img" && tag != "video" { return false }
+    if tag == "svg" {
+        if item.width > 256 || item.height > 256 || !item.delays.is_empty() { return false }
+    } else if tag != "img" && tag != "video" { return false }
     if item.rate != 0 || item.width == 0 || item.height == 0 || item.width > 16384
             || item.height > 16384 || item.delays.len() > 120 { return false }
     for delay in item.delays {
@@ -160,6 +162,11 @@ priv fn decode_media(uri: str, tag: str, node: u64, remaining: u64) -> Option<Me
     let caps = image.Caps { max_pixels: remaining / 4, max_chunks: 4096 }
     if tag == "video" && prefix.starts_with("data:video/") { return motion_jpeg(data, node, caps) }
     if !prefix.starts_with("data:image/") { return .None }
+    if prefix == "data:image/svg+xml;base64" {
+        if tag != "img" || data.len() > 65536 { return .None }
+        let source = std.bytes.Bytes.from_vec(move data).into_str() ?? return .None
+        return svg_image(source, node, remaining)
+    }
     if std.bytes.starts_with(data, "GIF8") { return gif(data, node, caps) }
     let decoded = image.decode(data, caps) ?? return .None
     .Some(Media { node, width: decoded.w.to_u64(), height: decoded.h.to_u64(), bytes: move decoded.pixels })
@@ -193,7 +200,7 @@ pub fn image_document(uri: str) -> Document {
 }
 
 fn Node.media_element(node: Node) -> bool {
-    node.tag == "img" || node.tag == "audio" || node.tag == "video"
+    node.tag == "img" || node.tag == "svg" || node.tag == "audio" || node.tag == "video"
 }
 
 fn Node.dimension(mut node: Node, name: str, value: str) {

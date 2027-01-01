@@ -1,0 +1,98 @@
+namespace clox_engine
+
+test "responsive SVG keeps compact and wide alternatives ready across a breakpoint" {
+    let html = r#"<style>@media(width >= 600px){.compact{display:none}}
+        @media(width < 600px){.wide{display:none}}</style><p>Files</p>
+        <svg class="compact"><path d="M0 0h8v8H0Z"/></svg>
+        <svg class="wide"><path d="M0 0h16v16H0Z"/></svg>"#
+    let doc = finish_web(prepare_static_web(html, clox_core.WebPolicy {}, 960)?, [], WebStorage {})?
+    let (styles, widths) = web_style_range(doc)?
+    doc.render_icons(styles, [], widths)
+    assert doc.media.len() == 2 && doc.media[0].node > doc.media[1].node
+    let wide = layout(doc, styles, 960, 150)?
+    assert wide.items[wide.items.len() - 1] is .Image { index: 0, .. }
+    doc.set_viewport(480)?
+    let narrow = layout(doc, web_styles(doc)?, 480, 150)?
+    assert narrow.items[narrow.items.len() - 1] is .Image { index: 1, .. }
+}
+
+test "linked SVG decodes path groups within the image budget and ignores definitions" {
+    let image = r#"<svg viewBox="0 0 6 3" fill="none"><g fill="green">
+        <path d="M0 0h3v3H0Z"/><path fill="blue" d="M3 0h3v3H3Z"/></g>
+        <defs><path d="M0 0h6v3H0Z" fill="red"/></defs></svg>"#
+    let html = "<img alt='Artwork' src='/drawing.svg'><p>Description</p>"
+    let page = prepare_static_web(html, clox_core.WebPolicy {})?
+    assert page.resources.len() == 1 && page.resources[0].image
+    let data = std.enc.base64_str(image, .Standard)
+    let doc = finish_web(move page, ["data:image/svg+xml;base64,$data"], WebStorage {})?
+    assert doc.media.len() == 1 && doc.media[0].width == 6 && doc.media[0].height == 3
+    assert std.bytes.load_u32_be(doc.media[0].bytes, 0) == 0x008000ff
+    assert std.bytes.load_u32_be(doc.media[0].bytes, 20) == 0x0000ffff
+    assert svg_image(image, 1, 71) is .None
+    assert prepare_static_web(html, clox_core.WebPolicy { images: false })?.resources.is_empty()
+    for invalid in ["<script>run()</script>", "<image href='other.png'/>", "<use href='/other.svg'/>",
+                    "<g transform='scale(2)'></g>", "<style>@import 'external.css'</style>"] {
+        assert svg_image("<svg><path d='M0 0h2v2'/>$invalid</svg>", 1, 4096) is .None
+    }
+}
+
+test "static button labels retain visible text when an accessibility name is supplied separately" {
+    let doc = prepare_static_web("<label aria-hidden=true>Languages</label><label hidden>Hidden</label>",
+                                 clox_core.WebPolicy {})?.doc
+    assert doc.nodes.len() == 4 && doc.nodes[3].text == "Languages"
+}
+
+test "inline SVG inherits currentColor and shares a line with link text" {
+    let html = r#"<body style="margin:0"><a href="/list" style="color:#1580bf">A<svg
+        aria-hidden="true" viewBox="0 0 2 2" width="10" height="10" fill="currentColor">
+        <path d="M0 0h2v2H0Z"/><path fill="red" d="M0 0h1v2H0Z"/></svg>B</a></body>"#
+    let page = prepare_static_web(html, clox_core.WebPolicy {})?
+    assert page.resources.is_empty()
+    let doc = finish_web(move page, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    doc.render_icons(styles, [])
+    assert doc.media.len() == 1 && doc.media[0].valid("svg")
+    let bytes = doc.media[0].bytes
+    assert std.bytes.load_u32_be(bytes, 0) == 0xff0000ff
+    assert std.bytes.load_u32_be(bytes, 32) == 0x1580bfff
+    let wide = layout(doc, styles, 40, 32)?
+    assert wide.links.len() == 1 && wide.links[0].bottom == 10
+    assert wide.items[1] is .Image { x: 6, y: 0, width: 10, link: 2, .. }
+    assert wide.items[2] is .Glyph { x: 16, code: 'B', .. }
+    let narrow = layout(doc, styles, 14, 32)?
+    assert narrow.items[1] is .Image { x: 0, y: 8, .. }
+    assert narrow.items[2] is .Glyph { x: 0, y: 18, code: 'B', .. }
+}
+
+test "inline SVG keeps accessible link labels and suppresses the fallback when drawn" {
+    let html = r#"<body style="margin:0;text-align:center"><a href="/info" aria-label="About"><svg
+            height="8" width="8"><path d="M0 0h8v8H0Z"/></svg></a>"#
+    let doc = prepare_static_web(html, clox_core.WebPolicy {})?.doc
+    assert doc.nodes[4].parent == 3 && doc.nodes[4].text == "About"
+    let styles = web_styles(doc)?
+    let fallback = layout(doc, styles, 40, 32)?
+    assert fallback.items.len() == 5 && fallback.links.len() == 1
+    doc.render_icons(styles, [])
+    let painted = layout(doc, styles, 40, 32)?
+    assert painted.items.len() == 1 && painted.links.len() == 1
+    assert painted.items[0] is .Image { x: 16, y: 0, link: 2, .. }
+}
+
+test "inline SVG omits external references and unsupported geometry and checks policy throughout" {
+    let html = r#"<p>Text</p>
+        <svg><image href="/external.png"/></svg>
+        <svg><path d="M0 0h2v2"/><use href="/symbols.svg#id"/></svg>
+        <svg><script src="/other.js"></script><path d="M0 0h1v2"/></svg>
+        <svg><path fill="url(/gradient)" d="M0 0h8v8"/></svg>
+        <svg width="999"><path d="M0 0h8v8"/></svg>
+        <svg><path d="M0 0h8v8"/><path d="invalid"/></svg>
+        <div style="display:none"><svg><path d="M0 0h8v8"/></svg></div>"#
+    let policy = clox_core.WebPolicy {}
+    let page = prepare_static_web(html, policy)?
+    assert page.resources.is_empty()
+    let doc = finish_web(move page, [], WebStorage {})?
+    doc.render_icons(web_styles(doc)?, [])
+    assert doc.media.is_empty()
+    let markup = "<p>Text</p><svg><base href='/other/'></svg>"
+    assert (try prepare_static_web(markup, policy)) is .Err(.UnsupportedHtml)
+}

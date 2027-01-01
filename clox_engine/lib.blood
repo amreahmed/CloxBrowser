@@ -21,8 +21,10 @@ pub struct Typeface {
 /// Coordinates are CSS pixels. Colors are 0xRRGGBBAA.
 @derive(Copy, Eq)
 pub enum Draw {
-    Image { x: u64, y: u64, width: u64, height: u64, index: u64, link: u32 },
-    Rect { x: u64, y: u64, width: u64, height: u64, color: u32, radius: u16 = 0, border: u32 = 0 },
+    Image { x: u64, y: u64, width: u64, height: u64, index: u64, link: u32,
+            radius: u16 = 0, radius_percent: u16 = 0 },
+    Rect { x: u64, y: u64, width: u64, height: u64, color: u32,
+           radius: u16 = 0, border: u32 = 0, radius_percent: u16 = 0 },
     Glyph { x: u64, y: u64, code: u32, scale: u64, color: u32, underline: bool = false, background: u32 = 0 },
     Letter(Letter),
 }

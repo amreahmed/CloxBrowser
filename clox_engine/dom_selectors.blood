@@ -27,6 +27,21 @@ fn AttributeMatch.accepts(kind: AttributeMatch, raw: str, value: str, insensitiv
 priv struct SelectorStep {
     tests: Vec<SelectorTest> = [],
     direct: bool = false,
+    unfocused: bool = false,
+    specificity: u64 = 0,
+}
+
+// Leave the low 16 bits for source order. Each specificity component
+// fits in one byte since a selector contains at most 64 tests.
+priv fn SelectorStep.add(mut step: SelectorStep, move term: SelectorTest, zero: bool = false) {
+    if !zero {
+        step.specificity += match term {
+            .Id(_) => 1u64 << 32,
+            .Class { .. } | .Attr { .. } => 1u64 << 24,
+            .Tag(_) => 1u64 << 16,
+        }
+    }
+    step.tests.push(move term)
 }
 
 priv struct SelectorGroup {
@@ -64,7 +79,21 @@ priv fn attr_test(raw: str) -> SelectorTest fails { RenderError } {
     .Attr { name: move name, value: move value, kind, insensitive }
 }
 
-priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError } {
+priv fn selector_atom(source: str) -> SelectorTest fails { RenderError } {
+    if source.starts_with("[") && source.ends_with("]") {
+        let end = web_css_delimiter(source, 1, source.len(), "]")
+        if end != source.len() - 1 { fail .UnsupportedScript }
+        return attr_test(source[1..end])?
+    }
+    let .Ok(parsed) = try simple_selector(source) else { fail .UnsupportedScript }
+    match parsed {
+        .Class(name) => .Class { name: name.to_owned(), negated: false },
+        .Id(name) => .Id(name.to_owned()),
+        .Tag(name) => .Tag(name.to_owned()),
+    }
+}
+
+priv fn parse_selectors(source: str, web: bool = false) -> Vec<SelectorGroup> fails { RenderError } {
     if source.len() > 4096 { fail .Limit }
     let groups: Vec<SelectorGroup> = []
     let at = source.skip_bytes(0, std.text.is_ascii_space)
@@ -85,16 +114,29 @@ priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError }
                 count += 1
                 if count > 64 { fail .Limit }
                 if c == '[' {
-                    let end = source.find_from("]", at + 1) ?? fail .UnsupportedScript
-                    step.tests.push(attr_test(source[at + 1..end])?)
+                    let end = web_css_delimiter(source, at + 1, source.len(), "]")
+                    if end == source.len() { fail .UnsupportedScript }
+                    step.add(attr_test(source[at + 1..end])?)
                     at = end + 1
                     continue
                 }
-                if source.matches_at(at, ":not(") {
-                    let end = source.find_from(")", at + 5) ?? fail .UnsupportedScript
-                    let inner = source[at + 5..end].trim_view()
-                    let .Ok(.Class(name)) = try simple_selector(inner) else { fail .UnsupportedScript }
-                    step.tests.push(.Class { name: name.to_owned(), negated: true })
+                if c == ':' {
+                    // Accept a single simple argument, with no recursive
+                    // pseudo-classes or expansion of selector lists.
+                    let zero = source.matches_at(at, ":where(")
+                    let negated = source.matches_at(at, ":not(")
+                    let begin = if zero { at + 7 } else if negated { at + 5 }
+                        else if source.matches_at(at, ":is(") { at + 4 } else { fail .UnsupportedScript }
+                    let end = web_css_delimiter(source, begin, source.len(), ")")
+                    if end == source.len() { fail .UnsupportedScript }
+                    let inner = source[begin..end].trim_view()
+                    if web && negated && inner == ":focus" {
+                        step.unfocused = true
+                        step.specificity += 1u64 << 24
+                    } else if negated {
+                        let .Ok(.Class(name)) = try simple_selector(inner) else { fail .UnsupportedScript }
+                        step.add(.Class { name: name.to_owned(), negated: true })
+                    } else { step.add(selector_atom(inner)?, zero) }
                     at = end + 1
                     continue
                 }
@@ -106,19 +148,14 @@ priv fn parse_selectors(source: str) -> Vec<SelectorGroup> fails { RenderError }
                 }
                 at = source.skip_bytes(at) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
                 if begin == at { fail .UnsupportedScript }
-                let .Ok(parsed) = try simple_selector(source[begin..at]) else { fail .UnsupportedScript }
-                let term: SelectorTest = match parsed {
-                    .Class(name) => .Class { name: name.to_owned(), negated: false },
-                    .Id(name) => .Id(name.to_owned()),
-                    .Tag(name) => .Tag(name.to_owned()),
-                }
-                step.tests.push(move term)
+                step.add(selector_atom(source[begin..at])?)
             }
             if at == start { fail .UnsupportedScript }
             group.steps.push(move step)
             if group.steps.len() > 16 { fail .Limit }
             at = source.skip_bytes(at, std.text.is_ascii_space)
             if at == source.len() || source.matches_at(at, ",") { break }
+            if group.steps[group.steps.len() - 1].unfocused { fail .UnsupportedScript }
         }
         groups.push(move group)
         if groups.len() > 16 { fail .Limit }
@@ -139,7 +176,10 @@ fn DomEdits.attribute(dom: DomEdits, doc: Document, key: u64, name: str) -> Opti
         "class" if !node.classes.is_empty() => return .Some(node.classes),
         "style" if !node.inline_style.is_empty() => return .Some(node.inline_style),
         "href" if !node.href.is_empty() => return .Some(node.href),
-        "typeof" => return doc.typeof_values.get_view(key),
+        _ if selector_attribute(name) => {
+            let values = doc.selector_data.get_view(key) ?? return .None
+            return values.get_view(name)
+        },
         "name" => {
             for field in doc.fields {
                 if field.node == key && !field.name.is_empty() { return .Some(field.name) }

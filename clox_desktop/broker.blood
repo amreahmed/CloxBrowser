@@ -105,7 +105,8 @@ fn fetch_page(request: Pending, renderer: u64, mut cookies: clox_net.Session, lo
     if !send_frame(renderer, std.json.encode(input)) { return .Failed(RENDERER_ERROR) }
     let .Some(update) = receive_update(renderer) else { return .Failed(RENDERER_ERROR) }
     let .Some(view_data) = update.view_data else { return .Failed(RENDERER_ERROR) }
-    if update.failed || (reply.passive && !update.reader) || (!secure && view_data.has_password()) {
+    if update.failed || !view_data.widths.contains(viewport) || (reply.passive && !update.reader)
+            || (!secure && view_data.has_password()) {
         return .Failed(RENDERER_ERROR)
     }
     if reply.image {
@@ -124,6 +125,38 @@ fn Browser.renderer_failed(mut b: Browser) needs { Sandbox } {
     b.tabs[index].load_error = RENDERER_ERROR
     b.notice = RENDERER_ERROR
     b.patch_frame = false
+}
+
+fn decode_styles(frame: str, width: u64, count: u64) -> Option<StyleUpdate> {
+    let update = std.json.decode<StyleUpdate>(frame) ?? return .None
+    if !update.widths.contains(width) || !valid_styles(update.styles, update.style_ids, update.widths, count) {
+        return .None
+    }
+    expand_styles(mut update.styles, mut update.style_ids)
+    .Some(move update)
+}
+
+priv fn Page.resize_styles(page: Page, width: u64) -> Option<StyleUpdate> needs { Sandbox } {
+    let request = RenderTask { resize: .Some(width), elapsed: 0, storage: clox_engine.WebStorage {} }
+    if !send_frame(page.renderer, std.json.encode(request)) { return .None }
+    let frame = read_frame(page.renderer) ?? return .None
+    decode_styles(frame, width, page.doc.nodes.len())
+}
+
+// Navigation can finish in the background or while a resize is in progress.
+// Request only computed styles, keeping local edits, focus and decoded media.
+fn Browser.reflow_viewport(mut b: Browser) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+    let index = b.active
+    if b.tabs[index].page.renderer != 0 && !b.tabs[index].page.widths.contains(b.width) {
+        if b.tabs[index].page.resize_styles(b.width) is .Some(update) {
+            clox_local.load_fonts(mut b.fonts, b.tabs[index].page.doc, update.styles)?
+            b.tabs[index].page.styles = move update.styles
+            b.tabs[index].page.widths = update.widths
+        } else {
+            b.renderer_failed()
+        }
+    }
+    b.reflow()?
 }
 
 fn form_destination(base: str, submission: clox_engine.Submission) -> str fails { clox_net.FetchError } {
@@ -185,7 +218,7 @@ fn Page.send_task(page: Page, task: clox_engine.ScriptTask, elapsed: u64, focuse
         // A final failed timer may replace an empty page with inert Reader
         // content. It cannot submit a form or publish a storage change.
         let .Some(snapshot) = update.view_data else { return .None }
-        if !(task is .Timer) || !update.failed || update.static_web || page.doc.has_body_content()
+        if !(task is .Timer) || !update.failed || update.static_web || page.doc.has_body_content(page.styles)
                 || update.submission is .Some(_) || update.form_too_large || update.storage != storage
                 || !snapshot.media.is_empty() || !has_text(snapshot.nodes) { return .None }
     } else if update.view_data is .Some(snapshot) {
@@ -215,6 +248,11 @@ fn Browser.apply_remote(mut b: Browser, task: clox_engine.ScriptTask, elapsed: u
     b.tabs[index].page.events = move update.events
     b.tabs[index].page.deadline = update.deadline
     if update.failed && !update.reader {
+        // A later timer can still supply the page's first visible content.
+        // An action notice here would cover it and intercept the first click.
+        if task is .Timer && update.deadline is .Some(_) {
+            return TaskResult { changed: false, prevented: true }
+        }
         b.notice = "This page's script could not complete the action."
         return TaskResult { changed: true, prevented: true }
     }
@@ -222,7 +260,11 @@ fn Browser.apply_remote(mut b: Browser, task: clox_engine.ScriptTask, elapsed: u
     let changed = edited != 0 || !b.notice.is_empty()
     if update.view_data.take() is .Some(snapshot) {
         let styles = std.mem.take(mut snapshot.styles)
-        if !snapshot.media.is_empty() { b.renderer_failed(); return TaskResult { changed: true, prevented: true } }
+        if !snapshot.media.is_empty() || !snapshot.widths.contains(b.width) {
+            b.renderer_failed()
+            return TaskResult { changed: true, prevented: true }
+        }
+        let widths = snapshot.widths
         let doc = snapshot.document()?
         clox_local.load_fonts(mut b.fonts, doc, styles)?
         if update.reader {
@@ -243,6 +285,7 @@ fn Browser.apply_remote(mut b: Browser, task: clox_engine.ScriptTask, elapsed: u
         b.tabs[index].page.title = page_title(b.tabs[index].page.path, doc)
         b.tabs[index].page.doc = move doc
         b.tabs[index].page.styles = move styles
+        b.tabs[index].page.widths = widths
         b.remap_targets(update.changes)
         b.reflow()?
         changed = true
@@ -257,7 +300,7 @@ fn Browser.apply_remote(mut b: Browser, task: clox_engine.ScriptTask, elapsed: u
         changed = true
     }
     let page = b.tabs[index].page
-    if page.deadline is .None && page.events.is_empty() && page.doc.fields.is_empty() {
+    if !page.widths.responsive() && page.deadline is .None && page.events.is_empty() && page.doc.fields.is_empty() {
         b.tabs[index].page.disconnect()
     }
     TaskResult { changed, prevented: update.changes.prevented }

@@ -11,6 +11,7 @@ pub struct Page {
     active_web: bool = false,
     static_web: bool = false,
     renderer: u64 = 0,
+    widths: clox_engine.MediaRange = clox_engine.MediaRange {},
     events: Vec<clox_engine.DomEvent> = [],
     deadline: Option<u64> = .None,
 }
@@ -19,6 +20,7 @@ fn Page.disconnect(mut page: Page) needs { Sandbox } {
     if page.renderer != 0 {
         stop_renderer(page.renderer)
         page.renderer = 0
+        page.widths = clox_engine.MediaRange {}
         page.deadline = .None
         page.events = []
     }

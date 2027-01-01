@@ -4,7 +4,7 @@ Clox is an experimental desktop web browser for Linux and Windows. Its HTML pars
 
 [Browsing roadmap](PLAN.md#phase-6-everyday-browsing) · [Builds](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) · [Implementation report](REPORT.md)
 
-![DuckDuckGo Lite results, the GitHub repository file table, and English and Arabic Wikipedia articles with images in Clox on Linux](docs/images/clox-browsing.png)
+![Clox Browser showing the GitHub repository, the Web browser article, the Cairo article in Arabic and the DuckDuckGo Lite homepage](docs/images/clox-browsing.png)
 
 ## Try Clox
 
@@ -33,10 +33,10 @@ Clox runs a subset of JavaScript, including closures, constructors, regular expr
 | Site | Observed behavior |
 | --- | --- |
 | example.com | A script creates the **Learn more** link, which opens IANA. |
-| DuckDuckGo Lite | The search field, filters and results use the site’s CSS. Searches for `web browser` and `القاهرة` each returned ten results. Back restored the list after opening a result. |
-| GitHub | Static shows the repository header, avatar and file table. Opening `workspace.blood` showed all eight lines with indentation. Back restored the listing. The commit columns still show placeholders. |
-| Wikipedia | Static wraps English text around an image on the right and Arabic text around Cairo’s photos on the left. Article links and Back work. Some icons and header controls are missing. |
-| Google | The homepage submits English and Arabic queries. The results page still shows a fallback link. Two JavaScript timers fail after the five startup scripts run. |
+| DuckDuckGo Lite | The search field, filters and results use the site’s CSS. Earlier searches for `web browser` and `القاهرة` each returned ten results. The latest checks reached a human verification prompt in both languages. |
+| GitHub | Static shows the repository table, icons, topic badges and About sidebar. Opening `workspace.blood` showed all eight lines. Back restored the file listing. Commit details still show placeholders and some controls are inactive. |
+| Wikipedia | Static renders the English wordmark and wraps text around images in English and Arabic. Resizing updates the layout. Tab reveals **Jump to content** and Enter follows it. Some navigation icons and controls are missing. |
+| Google | The homepage submits English and Arabic queries. Google displays retry and feedback links. Its first timer exceeds the JavaScript execution budget and search results are still unavailable. |
 | YouTube | Reader displayed a video’s title, duration, publication date, genre and description. Video playback is pending. |
 | Reddit | Reader found no visible text on the programming community page. |
 

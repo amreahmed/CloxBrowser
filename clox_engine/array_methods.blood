@@ -1,5 +1,10 @@
 namespace clox_engine
 
+// Holes take no storage. Bound logical length for indexed walks separately
+// from the number of keys kept in the property map.
+const MAX_ARRAY_LENGTH: u64 = 16384
+const MAX_ARRAY_ENTRIES: u64 = 8192
+
 fn array_static(key: str) -> ScriptValue {
     match key {
         "prototype" => .ArrayPrototype,
@@ -12,7 +17,7 @@ fn array_builtin(key: str) -> ScriptValue {
     match key {
         "length" => .Number(0),
         "constructor" => .ArrayCtor,
-        "concat" | "slice" | "filter" | "forEach" | "push" | "pop" | "join" | "toString" => .ArrayFn(key.clone()),
+        "concat" | "slice" | "splice" | "filter" | "forEach" | "push" | "pop" | "join" | "toString" => .ArrayFn(key.clone()),
         _ => .Undefined,
     }
 }
@@ -28,13 +33,19 @@ fn Script.resize_array(mut s: Script, id: u64, move value: ScriptValue) fails { 
         let _ = s.raise("RangeError", "RangeError")?
         return
     }
-    if n > 16384.0 { fail .Limit }
+    if n > MAX_ARRAY_LENGTH.to_f64() { fail .Limit }
     let length = n.to_u64()
-    let remove: Vec<str> = []
-    for key in s.objects[id].props.keys_view() {
-        if array_index(key) is .Some(i) && i >= length { remove.push(key.clone()) }
+    if s.objects[id].length is .Some(old) && length < old {
+        // Rebuild once instead of shifting the remaining keys for every deletion.
+        let count = s.objects[id].props.len()
+        if count > s.bytes_left { fail .Limit }
+        s.bytes_left -= count
+        let entries = std.mem.take(mut s.objects[id].props).into_entries()
+        for (key, item) in move entries {
+            if array_index(key) is .Some(i) && i >= length { continue }
+            s.objects[id].props.insert(move key, move item)
+        }
     }
-    for key in remove { let _ = s.objects[id].props.shift_remove(key) }
     s.objects[id].length = .Some(length)
 }
 
@@ -47,16 +58,27 @@ priv fn slice_bound(move value: ScriptValue, size: u64, fallback: u64) -> u64 fa
     std.num.min(index.to_u64(), size)
 }
 
+priv fn Script.mutable_array_length(mut s: Script, doc: Document, receiver: ScriptValue, id: u64)
+        -> u64 fails { RenderError } {
+    let length = s.get_property(doc, receiver, "length")?
+    if s.skipping() { return 0 }
+    let value = s.primitive(move length)
+    if value is .Symbol(_) || s.objects[id].boxed is .Some(.Text(_)) {
+        let _ = s.raise("TypeError", "TypeError")?
+        return 0
+    }
+    let n = value.numeric()?.trunc()
+    if n > MAX_ARRAY_LENGTH.to_f64() { fail .Limit }
+    if n > 0.0 { n.to_u64() } else { 0u64 }
+}
+
 priv fn Script.pop_array(mut s: Script, doc: Document, receiver: ScriptValue, id: u64)
         -> ScriptValue fails { RenderError } {
-    if s.objects[id].boxed is .Some(.Text(_)) { return s.raise("TypeError", "TypeError")? }
-    let size = s.get_property(doc, receiver, "length")?
+    let length = s.mutable_array_length(doc, receiver, id)?
     if s.skipping() { return .Undefined }
-    let length = s.primitive(move size).numeric()?.trunc()
-    if length > 16384.0 { fail .Limit }
-    let last = if length > 0.0 { length.to_u64() - 1 } else { 0u64 }
+    let last = if length > 0 { length - 1 } else { 0u64 }
     let value = ScriptValue.Undefined
-    if length > 0.0 {
+    if length > 0 {
         let key = "$last"
         value = s.get_property(doc, receiver, key)?
         if s.skipping() { return .Undefined }
@@ -65,6 +87,77 @@ priv fn Script.pop_array(mut s: Script, doc: Document, receiver: ScriptValue, id
     if s.objects[id].length is .Some(_) { s.objects[id].length = .Some(last) }
     else { s.set_property(doc, receiver, "length", .Number(last.to_i64()), true)? }
     value
+}
+
+// A missing source index creates a hole at its destination, even if that
+// slot previously held a value. Read inherited entries with the real receiver.
+priv fn Script.shift_entry(mut s: Script, doc: Document, receiver: ScriptValue, id: u64, from: u64, to: u64)
+        fails { RenderError } {
+    let key = "$from"
+    if s.property_owner(id, key) is .Some(_) {
+        let value = s.get_property(doc, receiver, key)?
+        s.set_property(doc, receiver, "$to", move value, true)?
+    } else if s.delete_property(receiver, "$to")? is .Boolean(false) {
+        let _ = s.raise("TypeError", "TypeError")?
+    }
+}
+
+priv fn Script.splice_array(mut s: Script, doc: Document, receiver: ScriptValue, id: u64, move args: Vec<ScriptValue>)
+        -> ScriptValue fails { RenderError } {
+    let size = s.mutable_array_length(doc, receiver, id)?
+    if s.skipping() { return .Undefined }
+    let argc = args.len()
+    let first = s.primitive(args.try_remove(0) ?? ScriptValue.Undefined)
+    let second = s.primitive(args.try_remove(0) ?? ScriptValue.Undefined)
+    if first is .Symbol(_) || second is .Symbol(_) { return s.raise("TypeError", "TypeError")? }
+    let start = slice_bound(move first, size, 0)?
+    let count = 0u64
+    if argc == 1 {
+        count = size - start
+    } else if argc > 1 {
+        let requested = second.numeric()?.trunc()
+        if requested > 0.0 { count = std.num.min(requested.to_u64(), size - start) }
+    }
+    let inserted = args.len()
+    let next = size - count + inserted
+    let tail = size - start - count
+    let work = count + inserted + (if inserted == count { 0u64 } else { tail })
+    if next > MAX_ARRAY_LENGTH || work > s.bytes_left { fail .Limit }
+    s.bytes_left -= work
+    let removed = ScriptObject { props: Map.new(), length: .Some(count) }
+    for i in 0..count {
+        let index = start + i
+        let key = "$index"
+        if s.property_owner(id, key) is .None { continue }
+        if removed.props.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
+        removed.props.insert("$i", s.get_property(doc, receiver, key)?)
+        if s.skipping() { return .Undefined }
+    }
+    let result = s.allocate_object(move removed)?
+    if inserted != count {
+        // Move left from the front or right from the back to avoid overwriting
+        // an entry before its turn to move.
+        for i in 0..tail {
+            let offset = if inserted < count { i } else { tail - i - 1 }
+            s.shift_entry(doc, receiver, id, start + count + offset, start + inserted + offset)?
+            if s.skipping() { return .Undefined }
+        }
+    }
+    // Real arrays truncate their indexed properties on the final length write.
+    if next < size && s.objects[id].length is .None {
+        for i in next..size {
+            let index = size - 1 - (i - next)
+            if s.delete_property(receiver, "$index")? is .Boolean(false) { return s.raise("TypeError", "TypeError")? }
+        }
+    }
+    let at = start
+    for value in move args {
+        s.set_property(doc, receiver, "$at", move value, true)?
+        if s.skipping() { return .Undefined }
+        at += 1
+    }
+    s.set_property(doc, receiver, "length", .Number(next.to_i64()), true)?
+    result
 }
 
 fn Script.array_call(mut s: Script, doc: Document, method: str, move receiver: ScriptValue, move args: Vec<ScriptValue>)
@@ -81,6 +174,7 @@ fn Script.array_call(mut s: Script, doc: Document, method: str, move receiver: S
     if method == "push" { return s.push_array(doc, receiver, move args)? }
     let .Object(id) = receiver else { fail .UnsupportedScript }
     if method == "pop" { return s.pop_array(doc, receiver, id)? }
+    if method == "splice" { return s.splice_array(doc, receiver, id, move args)? }
     let size = s.objects[id].length ?? fail .UnsupportedScript
     let first = args.try_remove(0) ?? ScriptValue.Undefined
     let second = args.try_remove(0) ?? ScriptValue.Undefined
@@ -108,7 +202,7 @@ fn Script.array_call(mut s: Script, doc: Document, method: str, move receiver: S
             if method == "forEach" || !result.truthy() { continue }
         }
         let at = if method == "slice" { i - start } else { output.props.len() }
-        if output.props.len() >= 256 { fail .Limit }
+        if output.props.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
         output.props.insert("$at", move item)
     }
     if method == "forEach" { return .Undefined }

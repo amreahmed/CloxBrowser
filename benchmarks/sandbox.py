@@ -130,6 +130,24 @@ def check(binary):
         assert changed["title"] == "Finished" and changed["media"] == []
     assert worker.returncode == 0
 
+    # Pages with no scripts or controls still need their loaded CSS on resize.
+    for passive in (True, False):
+        with renderer(binary) as (channel, worker):
+            frame(channel, {"secure": True, "policy": {}, "passive": passive, "viewport": 960})
+            frame(channel, '<link rel="stylesheet" href="/theme.css"><p>Resize</p>')
+            assert [item["href"] for item in reply(channel)] == ["/theme.css"]
+            css = "p{color:red} @media(width < 640px){p{color:blue}}"
+            frame(channel, {"storage": EMPTY, "bodies": [css]})
+            update = reply(channel)
+            assert update["static_web"] == passive
+            assert update["view_data"]["widths"]["minimum"] == 640
+            for width, color in ((639, 0x0000ffff), (640, 0xff0000ff)):
+                frame(channel, {"resize": width, "elapsed": 0, "storage": EMPTY})
+                styles = reply(channel)
+                assert set(styles) == {"widths", "styles"}
+                assert styles["styles"][2]["color"] == color
+        assert worker.returncode == 0
+
     with renderer(binary) as (channel, worker):
         frame(channel, "reader")
         frame(channel, html + "<script>document.title='Active';</script>")

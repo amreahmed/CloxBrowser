@@ -97,6 +97,110 @@ test "wrapping flex lines reserve room for a growing sibling of a full-width ite
     }
 }
 
+test "a wrapping flex row uses explicit minimums to fit a shrinking article alongside a pane" {
+    let doc = parse(r#"<main style="display:flex;flex-wrap:wrap">
+        <article style="flex:1 1 0;width:100%;min-width:1px;background:blue">A long article heading</article>
+        <aside style="width:24px;flex:none">Side</aside></main>"#)?
+    let styles = compute_styles(doc)?
+    let page = layout(doc, styles, 120, 60)?
+    assert page.items[0] is .Rect { width: 96, height: 16, .. }
+    let first = page.items.len() - 4
+    assert page.items[first] is .Glyph { code: 'S', x: 96, y: 0, .. }
+    let narrow = layout(doc, styles, 24, 160)?
+    assert narrow.items[first] is .Glyph { code: 'S', x: 0, y, .. } && y > 0
+}
+
+test "flex shrink honors min-width including border-box padding and auto resets" {
+    let doc = parse(r#"<style>div {width:70px;min-width:50px;background:blue}</style>
+        <main style="display:flex;width:50px"><div style="padding:2px;box-sizing:border-box">A</div>
+        <div style="min-width:auto">B</div></main>"#)?
+    let styles = compute_styles(doc)?
+    let page = layout(doc, styles, 100, 60)?
+    assert page.items[0] is .Rect { width: 50, .. }
+    assert page.items[2] is .Rect { x: 50, width: 0, .. }
+    assert Style { min_width: .Some(0) }.valid_flow()
+    assert !Style { min_width: .Some(16385) }.valid_flow()
+}
+
+test "inline flex and intrinsic grid tracks keep icon slots and text on one line" {
+    let doc = parse(r#"<main style="display:inline-flex;gap:4px">
+        <div style="flex:30px">Title</div>
+        <div style="display:inline-grid;grid-template-columns:min-content minmax(0, auto) min-content;gap:2px">
+        <div>A</div><div>Name</div><div>B</div></div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 120, 80)?
+    assert page.content_height == 8
+    assert page.items[5] is .Glyph { x: 80, y: 0, code: 'A', .. }
+    assert page.items[6] is .Glyph { x: 88, y: 0, code: 'N', .. }
+    assert page.items[10] is .Glyph { x: 114, y: 0, code: 'B', .. }
+}
+
+test "grid content columns size to all visible rows and leave remaining space to fractions" {
+    let doc = parse(r#"<main style="display:grid;grid-template-columns:min-content max-content minmax(0,1fr)">
+        <div>A B</div><div>A B</div><div>X</div><div style="display:none">ignore</div>
+        <div>AB</div><div>C</div><div>Y</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 96, 80)?
+    assert page.items[1] is .Glyph { x: 0, y: 8, code: 'B', .. }
+    assert page.items[2] is .Glyph { x: 12, y: 0, code: 'A', .. }
+    assert page.items[4] is .Glyph { x: 30, y: 0, code: 'X', .. }
+    assert page.items[8] is .Glyph { x: 30, y: 16, code: 'Y', .. }
+}
+
+test "grid min-content includes a whole nowrap label and collapses internal spaces" {
+    let doc = parse(r#"<main style="display:grid;grid-template-columns:min-content auto">
+        <div style="white-space:nowrap"><div>Go    to file</div></div><div>X</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 120, 80)?
+    assert page.content_height == 8
+    assert page.items[4] is .Glyph { x: 36, y: 0, code: 'f', .. }
+    assert page.items[8] is .Glyph { x: 60, y: 0, code: 'X', .. }
+}
+
+test "nowrap text overflows narrow grid columns until a descendant resets wrapping" {
+    let doc = parse(r#"<main style="display:grid;grid-template-columns:12px;white-space:nowrap">
+        <div>A BC</div><div style="white-space:normal">A BC</div></main>"#)?
+    let page = layout(doc, compute_styles(doc)?, 120, 80)?
+    assert page.content_height == 24
+    assert page.items[2] is .Glyph { x: 18, y: 0, code: 'C', .. }
+    assert page.items[5] is .Glyph { x: 6, y: 16, code: 'C', .. }
+}
+
+test "named grid areas reorder nested rows and span sidebars while preserving link order" {
+    let doc = parse(r#"<main style="display:grid;grid-template-areas:'page' 'side'">
+        <a style="grid-area:side" href="a">A</a>
+        <section style="grid-area:page;display:grid;gap:2px;grid-template-columns:1fr 20px;
+                        grid-template-areas:'title side' 'text side' 'end end'">
+        <a style="grid-area:title" href="b">B</a>
+        <a style="grid-area:side;margin-top:6px" href="c">C</a>
+        <a style="grid-area:text" href="d">D</a>
+        <div style="grid-area:end;background:blue">E</div></section></main>"#)?
+    let styles = std.json.decode<Vec<Style>>(std.json.encode(compute_styles(doc)?))?
+    let page = layout(doc, styles, 100, 60)?
+    assert page.content_height == 36
+    assert page.items[0] is .Glyph { code: 'A', x: 0, y: 28, .. }
+    assert page.items[1] is .Glyph { code: 'B', x: 0, y: 0, .. }
+    assert page.items[2] is .Glyph { code: 'C', x: 80, y: 6, .. }
+    assert page.items[3] is .Glyph { code: 'D', x: 0, y: 10, .. }
+    assert page.items[4] is .Rect { width: 100, y: 20, height: 8, .. }
+    assert page.links.len() == 4
+    for i in 1..page.links.len() { assert page.links[i - 1].node < page.links[i].node }
+    let fonts = Fonts.new()
+    let editable = layout_editable(doc, styles, fonts, 100, 60, 0, 0, 0)?
+    for y in [4u64, 12u64, 26u64] {
+        editable.scroll_to(doc, styles, fonts, 8, y, 0, 0)?
+        let fresh = layout_editable(doc, styles, fonts, 100, 8, y, 0, 0)?
+        assert editable.items == fresh.items && editable.links == fresh.links
+    }
+}
+
+test "named grid areas reject uneven rows, disjoint names and oversized IPC positions" {
+    for bad in ["'a a' 'b'", "'a a' 'a b'", "'a . a'", "''", "'unclosed"] {
+        assert (try css_areas(bad)) is .Err(_)
+    }
+    assert !Style { area: .Some(GridArea { top: 0, bottom: 65, left: 0, right: 1 }) }.valid_flow()
+    assert !Style { container: .Some(Container {
+        display: .Grid, rows: .Some(33), tracks: [.Auto, .Auto],
+    }) }.valid_flow()
+}
+
 test "grid with nested flex and controls survives scroll clipping and hides excluded subtrees" {
     let doc = parse_local(r#"<style>
         main { display:grid; grid-template-columns:repeat(2, 1fr); gap:5px }

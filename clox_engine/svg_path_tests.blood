@@ -1,0 +1,85 @@
+namespace clox_engine
+
+test "svg path scales and centers the viewBox, repeats moves as lines and closes open contours" {
+    let data = "m-1,0 2,0 0,1 -2,0"
+    let pixels = svg_path(data, "-1 0 2 1", 4, 4, 0x123456ff) ?? fail RenderError.InvalidHtml
+    assert pixels.len() == 64
+    for i in 0..16 {
+        let pixel = std.bytes.load_u32_be(pixels, i * 4)
+        if i >= 4 && i < 12 { assert pixel == 0x123456ff }
+        else { assert pixel == 0 }
+    }
+}
+
+test "svg path clips overhanging contours and preserves fractional coverage and straight alpha" {
+    let pixels = svg_path("M-2 0H+1.5e0V2H-2Z", "", 2, 2, 0xf0301080) ?? fail RenderError.InvalidHtml
+    assert std.bytes.load_u32_be(pixels, 0) == 0xf0301080
+    assert std.bytes.load_u32_be(pixels, 4) == 0xf0301040
+    let subpixel = svg_path("M.5.5h1v1H.5z", "", 2, 2, 0x00ff00ff) ?? fail RenderError.InvalidHtml
+    for i in 0..4 { assert std.bytes.load_u32_be(subpixel, i * 4) == 0x00ff0040 }
+}
+
+test "svg path fills nested contours by winding or evenodd" {
+    let outer = "M0 0H3V3H0Z"
+    let same = "${outer}m1 1h1v1h-1z"
+    let opposite = "${outer}M1 1v1h1v-1Z"
+    let solid = svg_path(same, "", 3, 3, 255) ?? fail RenderError.InvalidHtml
+    let ring = svg_path(same, "", 3, 3, 255, true) ?? fail RenderError.InvalidHtml
+    let reverse = svg_path(opposite, "", 3, 3, 255) ?? fail RenderError.InvalidHtml
+    assert solid[19] == 255 && ring[19] == 0 && ring[3] == 255
+    assert ring == reverse
+}
+
+test "svg path reflects quadratic and cubic controls through smooth segments" {
+    for (smooth, explicit) in [
+        ("M0 4Q2 0 4 4T8 4", "m0 4q2-4 4 0 2 4 4 0"),
+        ("m0 4c1-4 3-4 4 0s3 4 4 0", "M0 4C1 0 3 0 4 4 5 8 7 8 8 4"),
+    ] {
+        let pixels = svg_path("${smooth}V8H0", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+        let reference = svg_path("${explicit}V8H0Z", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+        assert pixels == reference
+        assert pixels[(3 * 8 + 2) * 4 + 3] == 255
+        assert pixels[(4 * 8 + 6) * 4 + 3] == 0
+    }
+}
+
+test "svg path handles compact arc flags, radii correction, rotation and both sweep directions" {
+    let circle = svg_path("M0 4a2 2 0 018 0 2 2 0 01-8 0", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+    let reversed = svg_path("M0 4A4 4 0 0 0 8 4A4 4 0 0 0 0 4", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+    assert circle == reversed
+    let area = 0u64
+    for i in 0..64 { area += circle[i * 4 + 3].to_u64() }
+    assert area > 49 * 255 && area < 51 * 255
+    let oval = svg_path("M4 0A4 2 90 014 8 4 2 90 014 0", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+    assert oval[(1 * 8 + 4) * 4 + 3] == 255 && oval[(4 * 8 + 1) * 4 + 3] == 0
+    let big = svg_path("M4 0A4 4 0 110 4", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+    let small = svg_path("M4 0A4 4 0 010 4", "", 8, 8, 255) ?? fail RenderError.InvalidHtml
+    assert big[(4 * 8 + 4) * 4 + 3] == 255 && small[(4 * 8 + 4) * 4 + 3] == 0
+}
+
+test "svg path layers use source over and rejected paths leave previous pixels intact" {
+    let square = "M0 0H1V1H0"
+    let pixels = svg_path(square, "", 1, 1, 0x0000ff80) ?? fail RenderError.InvalidHtml
+    assert svg_fill(mut pixels, square, "", 1, 1, 0xff000080)
+    assert std.bytes.load_u32_be(pixels, 0) == 0xaa0055c0
+    for invalid in ["", "L0 1", "M,0 1", "M. 1", "M1e 2", "M0 0Z1", "M0 0A3 3 0 21 0 0", "M0 0 Q0 1 2"] {
+        assert !svg_fill(mut pixels, invalid, "", 1, 1, 255)
+    }
+    assert !svg_fill(mut pixels, "${square}X", "", 1, 1, 255)
+    assert !svg_fill(mut pixels, square, "", 2, 1, 255)
+    assert std.bytes.load_u32_be(pixels, 0) == 0xaa0055c0
+}
+
+test "svg path bounds dimensions, input, segment count and total scanline work" {
+    for box in ["0 0 1 0", "0 0 -1 1", "0 0 1", "0 0 1 1 2", "0 0 1 1e999"] {
+        assert svg_path("M0 0", box, 1, 1, 255) is .None
+    }
+    assert svg_path("M0 0", "", std.u64.MAX, 1, 255) is .None
+    assert svg_path("M0 0", "", 1, 0, 255) is .None
+    let padding = " ".repeat(16384)
+    let horizontal = "H0".repeat(4097)
+    let vertical = "V256V0".repeat(9)
+    assert svg_path("M0 0$padding", "", 1, 1, 255) is .None
+    assert svg_path("M0 0$horizontal", "", 1, 1, 255) is .None
+    assert svg_path("M0 0$vertical", "", 1, 256, 255) is .None
+}

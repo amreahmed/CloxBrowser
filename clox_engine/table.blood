@@ -55,6 +55,7 @@ fn HtmlTree.close_table_item(mut tree: HtmlTree, tag: str) {
 priv struct Column {
     width: u64 = 0,
     percent: u64 = 0,
+    span: u64 = 0,
 }
 
 // Validate the complete structure before placing anything. Unsupported
@@ -89,14 +90,17 @@ priv fn table_columns(doc: Document, styles: [Style], fonts: Fonts, table: u64) 
                 columns.reserve(col + span - columns.len())
                 while columns.len() < col + span { columns.push(Column {}) }
             }
-            // Let single-column cells establish the tracks. A heading
-            // spanning a whole row should not widen a narrow index column.
-            if span == 1 {
-                let inset = styles[index].padding + styles[index].margin
-                let wanted = intrinsic_width(doc, styles, fonts, index) + 2 * inset
-                let percent = (styles[index].width_percent ?? 0).to_u64()
-                columns[col].width = std.num.max(columns[col].width, wanted)
-                columns[col].percent = std.num.max(columns[col].percent, percent)
+            // Some responsive tables use only spanning cells in a column.
+            // Share their width until a narrower span establishes that track.
+            let inset = styles[index].padding + styles[index].margin
+            let wanted = intrinsic_width(doc, styles, fonts, index) + 2 * inset
+            let width = (wanted + span - 1) / span
+            let percent = (styles[index].width_percent ?? 0).to_u64() / span
+            for i in col..col + span {
+                if columns[i].span == 0 || span < columns[i].span { columns[i] = Column { span } }
+                if span != columns[i].span { continue }
+                columns[i].width = std.num.max(columns[i].width, width)
+                columns[i].percent = std.num.max(columns[i].percent, percent)
             }
             col += span
         }

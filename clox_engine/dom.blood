@@ -13,7 +13,7 @@ fn Script.event_value(mut s: Script) -> ScriptValue fails { RenderError } {
     object.props.insert("type", .Text(s.event.kind.name()))
     object.props.insert("key", .Text(s.event.key.clone()))
     object.props.insert("defaultPrevented", .Boolean(false))
-    let id = allocate_slot(mut s.objects, move object)?
+    let id = s.allocate_slot(move object)?
     s.event.id = .Some(id)
     .Event(id)
 }

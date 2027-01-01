@@ -24,7 +24,7 @@ fn Script.create_bound(mut s: Script, move target: ScriptValue, move args: Vec<S
     let receiver = args.try_remove(0) ?? ScriptValue.Undefined
     let bound = if target is .Bound(id) { s.bound_call(id, move args)? }
         else { BoundFunction { target: move target, receiver: move receiver, args: move args } }
-    let id = allocate_slot(mut s.objects, ScriptObject { props: Map.new(), bound: .Some(move bound) })?
+    let id = s.allocate_slot(ScriptObject { props: Map.new(), bound: .Some(move bound) })?
     .Bound(id)
 }
 

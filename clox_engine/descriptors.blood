@@ -78,7 +78,7 @@ fn Script.create_with_properties(mut s: Script, doc: Document, prototype: Object
     if properties is .Object(_) || properties is .Bound(_) || properties is .Function { .. } || properties is .ErrorType(_) {
         let id = s.object_slot(properties)?
         let names = s.objects[id].enumeration_keys(mut s.bytes_left, true)?
-        if names.len() > 256 { fail .Limit }
+        if names.len() > MAX_OBJECT_ENTRIES { fail .Limit }
         for (_, key) in move names {
             if !s.objects[id].enumerable(key) { continue }
             check_key(key)?

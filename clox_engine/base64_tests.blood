@@ -1,0 +1,49 @@
+namespace clox_engine
+
+test "base64 globals preserve byte values across aliases and web callbacks" {
+    let page = prepare_web(r#"<script>
+        const decode = window.atob;
+        const encode = self['btoa'];
+        if (typeof atob !== 'function' || decode !== atob || encode !== btoa || atob === btoa) throw 'identity';
+        const data = decode('AID/');
+        document.title = data.length + '/' + data.charCodeAt(0) + '/' + data.charCodeAt(1) + '/' + data.charCodeAt(2);
+        setTimeout(() => { document.title += '/' + encode(data) + '/' + btoa('é'); }, 1);
+    </script>"#)?
+    let doc = finish_web(move page, [], WebStorage {})?
+    assert doc.title == "3/0/128/255"
+    let _ = run_task(mut doc, .Timer, 2)?
+    assert doc.title == "3/0/128/255/AID//6Q=="
+}
+
+test "base64 decoding tolerates HTML whitespace, omitted padding and nonzero tail bits" {
+    let doc = parse_local(r#"<script>
+        const word = atob(' Z\tg\r=\n=\f') + atob('Zh') + atob('Zm9') + atob('Zg==');
+        document.title = word + '/' + atob('') + '/' + btoa('') + '/' + btoa(atob('w6k='));
+    </script>"#)?
+    assert doc.title == "fffof///w6k="
+}
+
+test "base64 invalid characters and misplaced padding throw catchable DOM exceptions" {
+    let doc = parse_local(r#"<script>
+        let count = 0;
+        const invalid = ['A','AA=','AAA==','A=AA','==','====','AB==AB','-_','\x0bZg==','é'];
+        for (const index in invalid) {
+            try { atob(invalid[index]); }
+            catch (e) { if (e instanceof DOMException && e.name === 'InvalidCharacterError') count++; }
+        }
+        try { btoa('☃'); } catch (e) { if (e.name === 'InvalidCharacterError') count++; }
+        try { btoa('😀'); } catch (e) { if (e.name === 'InvalidCharacterError') count++; }
+        document.title = count;
+    </script>"#)?
+    assert doc.title == "12"
+}
+
+test "base64 globals convert values, allow local shadowing and require one argument" {
+    let doc = parse_local(r#"<script>
+        function local(atob) { return atob; }
+        document.title = local(3) + '/' + btoa(42, 'ignored') + '/' + atob(['YQ']) + '/' + btoa(new String('a'));
+        try { atob(); } catch (e) { document.title += '/' + e.name; }
+        try { btoa(Symbol()); } catch (e) { document.title += '/' + e.name; }
+    </script>"#)?
+    assert doc.title == "3/NDI=/a/YQ==/TypeError/TypeError"
+}

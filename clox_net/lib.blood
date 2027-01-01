@@ -167,7 +167,7 @@ fn decode_payload(move reply: http.ClientResponse, kind: Kind) -> Payload fails 
     let valid = match kind {
         .Document => raster || media == "text/html" || media == "application/xhtml+xml",
         .Style => media == "text/css",
-        .Image => raster,
+        .Image => raster || media == "image/svg+xml",
         .Script => media == "text/javascript" || media == "application/javascript",
         .Media => match media {
             "audio/wav" | "audio/x-wav" | "audio/wave" | "video/x-msvideo" => true,
@@ -191,7 +191,7 @@ fn decode_payload(move reply: http.ClientResponse, kind: Kind) -> Payload fails 
             }
         }
     }
-    if raster || kind == .Media {
+    if raster || kind == .Media || kind == .Image {
         return Payload { source: "data:${media};base64,${std.enc.base64_str(reply.body, .Standard)}", image: raster }
     }
     Payload { source: decode_text(header, move reply.body, limit)? }
@@ -240,7 +240,7 @@ fn request(url: std.url.Url, kind: Kind, post: Option<str>, cookies: Option<str>
     let accept = match kind {
         .Document => "text/html, application/xhtml+xml, image/png, image/jpeg, image/webp, image/gif, image/bmp",
         .Style => "text/css",
-        .Image => "image/png, image/jpeg, image/webp, image/gif, image/bmp",
+        .Image => "image/png, image/jpeg, image/webp, image/gif, image/bmp, image/svg+xml",
         .Script => "text/javascript, application/javascript",
         .Media => "image/png, image/jpeg, image/webp, image/gif, image/bmp, audio/wav, video/x-msvideo",
     }

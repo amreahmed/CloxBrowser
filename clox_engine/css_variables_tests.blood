@@ -1,35 +1,103 @@
 namespace clox_engine
 
+test "web CSS explicit inheritance restores the parent color over link colors" {
+    let html = r#"<style>
+        header { --ink:white; color:var(--ink); background:black }
+        a { color:var(--accent,blue) }
+        .logo { color:inherit }
+    </style><header><a href="/" class=logo><svg width="8" height="8" fill="currentColor">
+        <path d="M0 0h8v8H0Z"/></svg></a>
+        <a href="/a" id=ordinary>Link</a>
+        <a href="/b" id=unset style="color:unset">Unset</a>
+        <a href="/c" id=current style="color:currentColor">Current</a></header>"#
+    let page = prepare_static_web(html, clox_core.WebPolicy {})?
+    let doc = finish_web(move page, [], WebStorage {})?
+    let styles = web_styles(doc)?
+    doc.render_icons(styles, [])
+    assert doc.media.len() == 1
+    assert std.bytes.load_u32_be(doc.media[0].bytes, 0) == 0xffffffff
+    assert styles[element_by_id(doc, "ordinary") ?? 0].color == 0x0000ffff
+    assert styles[element_by_id(doc, "unset") ?? 0].color == 0xffffffff
+    assert styles[element_by_id(doc, "current") ?? 0].color == 0xffffffff
+}
+
+test "web CSS variables resolve local aliases and preserve a parent's computed value" {
+    let doc = active_document(r#"<style>
+        :root { --base:#f6f8fa; --text:black }
+        .bar { background:var(--bar-bg); --bar-bg:var(--base); --text:blue }
+        .item { --base:red; background:var(--bar-bg,white); color:var(--text) }
+    </style><div class=bar id=bar><p id=inside class=item>Inside</p></div>
+        <p id=outside class=item>Outside</p>"#)?
+    let styles = web_styles(doc)?
+    let inside = styles[element_by_id(doc, "inside") ?? 0]
+    let outside = styles[element_by_id(doc, "outside") ?? 0]
+    assert styles[element_by_id(doc, "bar") ?? 0].background == 0xf6f8faff
+    assert inside.background == 0xf6f8faff && inside.color == 0x0000ffff
+    assert outside.background == 0xffffffff && outside.color == 0x000000ff
+}
+
+test "web CSS variables respect inline overrides and declaration order on each element" {
+    let doc = active_document(r#"<style>
+        .box { --ink:red; --gap:6px !important; color:var(--ink); padding:var(--gap); padding-left:8px }
+        #b { --ink:green; --gap:9px }
+    </style><p class=box id=a style="--ink:blue;--gap:12px; background:var(--ink)">A</p>
+        <p class=box id=b style="--gap:3px!important; color:var(--ink);color:black">B</p>"#)?
+    let styles = web_styles(doc)?
+    let a = styles[element_by_id(doc, "a") ?? 0]
+    let b = styles[element_by_id(doc, "b") ?? 0]
+    assert a.color == 0x0000ffff && a.background == a.color
+    assert a.padding == 7 && b.padding == 6 && b.color == 0x000000ff
+    assert a.top_padding() == 6 && b.top_padding() == 3
+}
+
+test "web CSS variables mask cyclic locals and resolve inherited aliases in descendants" {
+    let doc = active_document(r#"<style>
+        .parent { --ink:blue; --bg:red; --gap:7px }
+        .child { --ink:var(--c); --c:var(--ink, green); --gap:initial; --bg:unset }
+        p { color:var(--ink,white); background:var(--bg); padding:var(--gap,3px) }
+    </style><div class=parent><div class=child><p id=test>Text</p></div></div>"#)?
+    let style = web_styles(doc)?[element_by_id(doc, "test") ?? 0]
+    assert style.color == 0xffffffff && style.background == 0xff0000ff && style.padding == 3
+}
+
 test "web CSS variables resolve forward references, specificity and case-sensitive names" {
-    let css = expand_css_variables(r#"p{color:var(--ink);background:VAR(--Ink);padding:var(--space)}
+    let doc = active_document(r#"<style>
+        p{color:var(--ink);background:VAR(--Ink);padding:var(--space)}
         :root, .theme {--ink:var(--base);--Ink:white;--space:3px !important}
         html {--ink:red;--space:9px}
         :root {--base:blue;--base:#123456;--space:12px}
-        .card {--ink:green}"#)
-    assert css.starts_with("p{color:#123456;background:white;padding:3px}")
+        .card {--ink:green}
+    </style><p>Test</p>"#)?
+    let style = web_styles(doc)?[2]
+    assert style.color == 0x123456ff && style.background == 0xffffffff && style.padding == 3
 }
 
 test "web CSS variables keep quoted text intact and accept nested or empty fallbacks" {
-    let css = expand_css_variables(r#":root{--r:8;--invalid:initial}
-        .x{content:"var(--r);";color:var(--invalid, var(--none, rgb(var(--r), 9, 10)));padding:var(--gap,)0}"#)
-    assert css.ends_with(r#".x{content:"var(--r);";color:rgb(8, 9, 10);padding:0}"#)
-    assert expand_css_variables("p{color:var(--missing, blue)}") == "p{color:blue}"
+    let doc = active_document(r#"<style>
+        :root{--r:8;--invalid:initial}
+        p{content:"var(--r);";color:var(--invalid, var(--none, rgb(var(--r), 9, 10)));
+          padding:var(--gap,)0;background:var(--missing, blue)}
+    </style><p>Test</p>"#)?
+    let style = web_styles(doc)?[2]
+    assert style.color == 0x08090aff && style.background == 0x0000ffff && style.padding == 0
+    assert css_variable_start("'var(--x)'", 0) == 10
 }
 
 test "web CSS variables invalidate cycles and permit fallbacks outside the cycle" {
-    let css = expand_css_variables(r#":root {
+    let doc = active_document(r#"<style>:root {
         --a:var(--b, red); --b:var(--a, blue); --ok:var(--a, green);
         --known:black; --self:var(--known, var(--self))
-    }p{color:var(--ok);background:var(--self, white);border:var(--b, gray)}"#)
-    assert css.ends_with("p{color:green;background:white;border:gray}")
+    }p{color:var(--ok);background:var(--self, white);padding:var(--b, 7px)}</style><p>Test</p>"#)?
+    let style = web_styles(doc)?[2]
+    assert style.color == 0x008000ff && style.background == 0xffffffff && style.padding == 7
 }
 
 test "web CSS variables only use active stylesheet groups" {
-    let css = expand_css_variables(r#"@layer palette {@media screen {:root{--text:blue}}}
+    let doc = active_document(r#"<style>@layer palette {@media screen {:root{--text:blue}}}
         @media print {:root{--text:black}}
         @media (prefers-color-scheme:dark) {:root{--text:white}}
-        p{color:var(--text)}"#)
-    assert css.ends_with("p{color:blue}")
+        p{color:var(--text)}</style><p>Test</p>"#)?
+    assert web_styles(doc)?[2].color == 0x0000ffff
 }
 
 test "web CSS variables bound growing substitutions and retain unrelated declarations" {
@@ -38,12 +106,32 @@ test "web CSS variables bound growing substitutions and retain unrelated declara
         let next = i + 1
         css.push("--n$next:var(--n$i)var(--n$i);")
     }
-    css.push("}a{width:var(--n20, 4px);color:blue}")
-    assert expand_css_variables(css).ends_with("a{width:4px;color:blue}")
-    let large = "x".repeat(4096)
-    let repeated = "a{color:var(--wide)}".repeat(260)
-    let expanded = expand_css_variables(":root{--wide:$large}$repeated p{padding:2px}")
-    assert expanded.len() <= MAX_WEB_CSS_BYTES && expanded.ends_with("p{padding:2px}")
+    css.push("}p{width:var(--n20, 4px);color:blue}")
+    let doc = active_document("<style>$css</style><p>Test</p>")?
+    let style = web_styles(doc)?[2]
+    assert style.width == 4 && style.color == 0x0000ffff
+    let vars = CssVariables { work: 256 }
+    assert vars.substitute("var(--missing, 2px)") == .Some("2px")
+    assert vars.substitute("x".repeat(256)) is .None
+    let tree = CssVariables { work: 6144 }
+    tree.add([CssPropertyValue { name: "--big", value: "z".repeat(1024), important: false }])
+    tree.compute(0, 0, 3)
+    for i in 1..3 {
+        tree.add([CssPropertyValue { name: "--big", value: "inherit", important: false }])
+        tree.compute(i, 0, 3)
+    }
+    assert tree.work < 1024
+}
+
+test "web CSS variables resolve inline width aliases against the matched media range" {
+    let html = r#"<style>
+        .pane { --pane-width-large:256px; width:var(--pane-width-size) }
+        @media screen and (min-width: 1200px) { .pane { --pane-width-large:320px } }
+    </style><div class=pane style="--pane-width-size:var(--pane-width-large)">Menu</div>"#
+    for (viewport, width) in [(960u64, 256u64), (1280u64, 320u64)] {
+        let doc = finish_web(prepare_web(html, clox_core.WebPolicy {}, viewport)?, [], WebStorage {})?
+        assert web_styles(doc)?[2].width == width
+    }
 }
 
 test "web CSS variables integrate with stylesheet parsing across style tags" {

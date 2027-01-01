@@ -205,18 +205,32 @@ fn Script.call_with_args(mut s: Script, doc: Document, move callee: ScriptValue,
     if callee is .ArrayFn(name) { return s.array_call(doc, name, move receiver, move args)? }
     if callee is .StringCtor { return s.make_primitive("String", false, move args)? }
     if callee is .FromCharCode { return s.from_char_code(move args)? }
+    if callee is .Base64Fn(name) { return s.base64_call(doc, name, move args)? }
     if callee is .PerformanceNow {
         // Use the same page-relative timestamp as the timer queue, sampled
         // once per task. Page load runs at time zero.
-        if receiver is .Object(id) && s.objects[id].performance { return numeric_result(s.now_ms.to_f64()) }
+        if receiver is .Object(id) && s.objects[id].host == .Performance { return numeric_result(s.now_ms.to_f64()) }
         return s.raise("TypeError", "TypeError")?
+    }
+    if callee is .SendBeacon {
+        if !(receiver is .Object(id) && s.objects[id].host == .Navigator) || args.is_empty() {
+            return s.raise("TypeError", "TypeError")?
+        }
+        let url = s.primitive(args[0].clone())
+        if url is .Symbol(_) || !web_reference_allowed(url.as_text().trim_view())
+                || (args.len() > 1 && s.primitive(args[1].clone()) is .Symbol(_)) {
+            return s.raise("TypeError", "TypeError")?
+        }
+        // The sandbox has no beacon queue. Report a declined enqueue to the
+        // caller so an optional telemetry request doesn't abort its DOM work.
+        return .Boolean(false)
     }
     if callee is .Resolver { target, reject } {
         let value = args.try_remove(0) ?? ScriptValue.Undefined
         s.resolve_once(target, reject, move value)?
         return .Undefined
     }
-    if s.calls >= 12 { fail .Limit }
+    if s.calls >= s.call_limit() { fail .Limit }
     let locals: Map<str, Binding> = Map.new()
     // A plain classic-script call defaults to the document's window. Nested
     // invocations need an explicit binding to shadow the enclosing receiver.
@@ -409,7 +423,7 @@ fn Script.assign_binding(mut s: Script, move first: str, move value: ScriptValue
 }
 
 fn Script.step(mut s: Script) fails { RenderError } {
-    // An initial web load can check a large library without calling it.
+    // Web scripts can check a large library without calling it.
     // Invoking any function still consumes the task's execution steps.
     if s.mode.checking() && s.web_checks_left is .Some(remaining) {
         if remaining == 0 { fail .Limit }
@@ -736,6 +750,7 @@ priv fn Script.hoist_functions(mut s: Script, doc: Document, brace: bool) -> boo
         globals: empty, bindings: Map.new(), locals: Map.new(), writes: Map.new(), listeners: [],
         skip_effects: true, hoist_scan: true, steps_left: s.steps_left, web_checks_left: s.web_checks_left,
         bytes_left: s.bytes_left, nesting: s.nesting, depth: s.depth, calls: s.calls,
+        expanded_timer: s.expanded_timer,
     }
     let result = try scan.find_functions(doc, brace)
     s.source = move scan.source

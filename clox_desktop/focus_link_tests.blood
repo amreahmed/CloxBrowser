@@ -1,0 +1,46 @@
+namespace clox_desktop
+
+test "keyboard skip link appears on Tab and jumps by Enter or pointer without reflow" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let html = "<style>.skip:not(:focus){position:absolute;clip:rect(1px,1px,1px,1px);width:1px}</style>"
+        html.push("<a class='skip' href='#main'>Jump <span>ahead</span></a><a href='/nav'>Navigation</a>")
+        html.push("<p>Intro</p>".repeat(24))
+        html.push("<main id='main'><a href='/entry'>Entry</a></main>")
+        for keyboard in [true, false] {
+            let b = Browser.new(480, 300)
+            let doc = clox_engine.finish_web(clox_engine.prepare_web(html)?, [], clox_engine.WebStorage {})?
+            let styles = clox_engine.web_styles(doc)?
+            clox_local.load_fonts(mut b.fonts, doc, styles)?
+            let page = Page { path: "https://example.org/", title: "Links", doc: move doc, styles: move styles }
+            b.commit(0, move page, .NewTab)?
+            let height = b.layout.content_height
+            assert b.layout.links.len() == 3 && b.focus_overlay() is .None
+            assert !b.tabs[0].page_text(false).value.contains("Jump")
+            b.move_focus(false)?
+            let .Some((box, items)) = b.focus_overlay() else { assert false; return }
+            assert box.node == b.layout.links[0].node && !items.is_empty() && b.layout.content_height == height
+            let accessible = false
+            for item in b.accessibility() {
+                if item.focused && item.role == .Link && item.name == "Jump ahead" { accessible = true }
+            }
+            assert accessible
+            let frame = b.frame()?
+            let at = ((box.y + 8) * frame.width + box.x + 5) * 4
+            assert std.bytes.load_u32_be(frame.pixels, at) == ACCENT
+            b.move_focus(false)?
+            assert b.focus_overlay() is .None && b.tabs[0].focused_link == b.layout.links[1].node
+            b.move_focus(true)?
+            if keyboard {
+                assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+            } else {
+                assert b.handle(.Down { x: box.x + 16, y: box.y + 16 })?
+                assert b.handle(.Up { x: box.x + 16, y: box.y + 16 })?
+            }
+            assert b.focus_overlay() is .None && b.scroll() > 0 && b.tabs[0].page.path.ends_with("#main")
+            b.move_focus(false)?
+            assert b.tabs[0].focused_link == b.layout.links[2].node
+            b.travel(-1)?
+            assert b.scroll() == 0 && b.focus_overlay() is .None
+        }
+    }
+}

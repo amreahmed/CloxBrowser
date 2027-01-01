@@ -1,0 +1,151 @@
+namespace clox_engine
+
+pub const MAX_SVG_PATHS: u64 = 192
+
+// Keep only the path commands until CSS has selected the visible icons
+// and resolved currentColor. The sandbox sends ordinary image pixels.
+struct InlineSvg {
+    root: WebTag,
+    node: u64 = 0,
+    width: u64,
+    height: u64,
+    paths: Vec<SvgShape> = [],
+}
+
+priv struct SvgShape {
+    data: str,
+    color: Option<u32>,
+    evenodd: bool,
+}
+
+priv fn svg_dimension(raw: str, natural: u64) -> Option<u64> {
+    let value = raw.trim_view()
+    if value.is_empty() { return .Some(natural) }
+    let end = if value.ends_with("px") { value.len() - 2 } else { value.len() }
+    let size = std.num.parse_u64(value[..end]) ?? return .None
+    if size == 0 || size > 256 { return .None }
+    .Some(size)
+}
+
+fn inline_svg(tag: WebTag) -> Option<InlineSvg> {
+    if tag.has("transform") || tag.has("stroke") || tag.raw("viewbox").len() > 256 { return .None }
+    let w = 16u64
+    let h = 16u64
+    if tag.has("viewbox") && (!tag.has("width") || !tag.has("height")) {
+        let (_, _, width, height) = svg_view_box(tag.raw("viewbox")) ?? return .None
+        if width < 1.0 || width > 256.0 || height < 1.0 || height > 256.0 { return .None }
+        w = (width + 0.5).to_u64()
+        h = (height + 0.5).to_u64()
+    }
+    let width = svg_dimension(tag.raw("width"), w) ?? return .None
+    let height = svg_dimension(tag.raw("height"), h) ?? return .None
+    .Some(InlineSvg { root: tag.clone(), width, height })
+}
+
+fn InlineSvg.include(mut icon: InlineSvg, tag: WebTag, group_fill: str = "") -> bool {
+    if tag.name == "title" || tag.name == "desc" { return true }
+    if tag.name != "path" || tag.has("transform") || tag.has("stroke") { return false }
+    if tag.closing || tag.hidden { return true }
+    if icon.paths.len() >= 16 || tag.raw("d").len() > 16384 { return false }
+    let fill = if tag.has("fill") { tag.keyword("fill") }
+        else if !group_fill.is_empty() { group_fill.clone() } else { icon.root.keyword("fill") }
+    let color: Option<u32> = match fill {
+        "none" => return true,
+        "currentcolor" => .None,
+        "" => .Some(0x000000ff),
+        _ => .Some(css_color(fill) ?? return false),
+    }
+    let rule = if tag.has("fill-rule") { tag.keyword("fill-rule") } else { icon.root.keyword("fill-rule") }
+    icon.paths.push(SvgShape { data: tag.value("d"), color, evenodd: rule == "evenodd" })
+    true
+}
+
+// A linked SVG is a self-contained image. The tag reader only tokenizes
+// geometry here, with no DOM, resource discovery or script evaluation.
+fn svg_image(source: str, node: u64, remaining: u64) -> Option<Media> {
+    let reader = Reader.new(source) ?? return .None
+    reader.in_head = true
+    let at = 0u64
+    let .Some(root) = reader.next_tag(source, mut at, .Static) ?? return .None else { return .None }
+    if root.name != "svg" || root.closing || root.single { return .None }
+    let icon = inline_svg(root) ?? return .None
+    if icon.width * icon.height * 4 > remaining { return .None }
+    icon.node = node
+    let group = false
+    let fill = ""
+    let defs = false
+    for _ in 0..256 {
+        let .Some(tag) = reader.next_tag(source, mut at, .Static) ?? return .None else { return .None }
+        if tag.name == "defs" {
+            if tag.closing != defs { return .None }
+            defs = !tag.closing && !tag.single
+        } else if defs {
+            continue
+        } else if tag.name == "svg" {
+            if !tag.closing || group || icon.paths.is_empty() { return .None }
+            return icon.rasterize(0x000000ff)
+        } else if tag.name == "g" {
+            if tag.closing != group || tag.has("transform") || tag.has("stroke") || tag.hidden { return .None }
+            group = !tag.closing && !tag.single
+            fill = if group { tag.keyword("fill") } else { "" }
+        } else if !icon.include(tag, fill) { return .None }
+    }
+    .None
+}
+
+fn Document.finish_svg(mut doc: Document, mut reader: Reader, move icon: InlineSvg) fails { RenderError } {
+    if icon.paths.is_empty() { return }
+    icon.node = reader.tree.nodes.len()
+    let tag = icon.root
+    doc.web_attributes(icon.node, tag)
+    HtmlTree.append(mut reader.tree, Node {
+        parent: 0, tag: "svg", id: tag.value("id"), classes: tag.value("class"), inline_style: tag.value("style"),
+    })?
+    HtmlTree.close(mut reader.tree, "svg")
+    doc.icons.push(move icon)
+}
+
+priv fn InlineSvg.visible(icon: InlineSvg, nodes: [Node], styles: [Style], ids: [u16]) -> bool {
+    let at = icon.node
+    while at != 0 {
+        let id = if ids.is_empty() { at } else { ids[at].to_u64() }
+        if styles[id].hidden() { return false }
+        at = nodes[at].parent
+    }
+    true
+}
+
+priv fn InlineSvg.rasterize(icon: InlineSvg, color: u32) -> Option<Media> {
+    let view_box = icon.root.raw("viewbox")
+    let pixels = Vec.filled(icon.width * icon.height * 4, 0u8)
+    for shape in icon.paths {
+        if !svg_fill(mut pixels, shape.data, view_box, icon.width, icon.height, shape.color ?? color, shape.evenodd) {
+            return .None
+        }
+    }
+    .Some(Media { node: icon.node, width: icon.width, height: icon.height, bytes: move pixels })
+}
+
+// Reuse the validated snapshot's style table. The totals include paths that
+// turn out to be unsupported so repeated invalid geometry cannot evade limits.
+pub fn Document.render_icons(mut doc: Document, styles: [Style], ids: [u16], widths: MediaRange = MediaRange {}) {
+    let remaining = MAX_MEDIA_BYTES
+    for item in doc.media { remaining -= item.bytes.len() }
+    let paths = MAX_SVG_PATHS
+    let icons = std.mem.take(mut doc.icons)
+    // Resize messages carry only styles. Give visible icons first use of
+    // the pixel budget, then prepare alternate layouts from the same HTML.
+    for visible in [true, false] {
+        if !visible && !widths.responsive() { break }
+        for icon in icons {
+            if paths == 0 || remaining == 0 { return }
+            if icon.paths.len() > paths || visible != icon.visible(doc.nodes, styles, ids) { continue }
+            let bytes = icon.width * icon.height * 4
+            if bytes > remaining { continue }
+            paths -= icon.paths.len()
+            remaining -= bytes
+            let id = if ids.is_empty() { icon.node } else { ids[icon.node].to_u64() }
+            if icon.rasterize(styles[id].color) is .Some(item) { doc.media.push(move item) }
+        }
+    }
+}

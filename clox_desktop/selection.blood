@@ -14,7 +14,7 @@ fn Browser.hit(b: Browser, x: u64, y: u64) -> Hit {
     let best = Hit {}
     let distance = 0xffffffffffffffffu64
     for item in b.layout.items {
-        if item is .Image { x: left, y: top, width, height, index, link }
+        if item is .Image { x: left, y: top, width, height, index, link, .. }
                 && x >= left && x < left + width && row >= top && row < top + height {
             let node = b.tabs[b.active].page.doc.media[index].node
             return Hit { link: link.to_u64(), target: node }

@@ -156,7 +156,7 @@ priv fn Script.split_string(mut s: Script, input: str, move separator: ScriptVal
     let start = 0u64
     while parts.len() < maximum {
         if delimiter.is_empty() && start == input.len() { break }
-        if parts.len() >= 256 { fail .Limit }
+        if parts.len() >= MAX_ARRAY_ENTRIES { fail .Limit }
         let end = if single {
             input.len()
         } else if delimiter.is_empty() {
