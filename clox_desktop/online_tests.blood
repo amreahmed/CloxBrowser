@@ -1,5 +1,32 @@
 namespace clox_desktop
 
+test "Ctrl Enter opens a result in a separate tab and keeps the submitted page available" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(560, 240)
+        let url = "https://example.org/search"
+        let results = "<p>Intro</p>".repeat(30)
+        results.push("<a href='https://other.example/entry'>First result</a>")
+        b.open(url, .NewTab)?
+        b.receive(b.request_id, reader_page(url.clone(), results))?
+        b.tabs[0].history[0].submitted = true
+        b.move_focus(false)?
+        let scroll = b.scroll()
+        let link = b.tabs[0].focused_link
+        assert scroll > 0 && link != 0
+        assert b.handle(.Key { key: 13, ctrl: true, shift: false, alt: false })?
+        assert b.tabs.len() == 2 && b.active == 1 && b.tabs[0].pending is .None
+        let .Some(request) = b.next_request() else { assert false; return }
+        assert request.initiator == url && request.url == "https://other.example/entry"
+        assert !request.form && request.post is .None
+        b.receive(request.id, reader_page(request.url.clone(), "<p>Entry</p>"))?
+        assert b.handle(.Key { key: 'w', ctrl: true, shift: false, alt: false })?
+        assert b.active == 0 && b.tabs.len() == 1 && b.address.value == url
+        assert b.scroll() == scroll && b.tabs[0].focused_link == link
+        assert b.tabs[0].history.len() == 1 && b.tabs[0].history[0].submitted
+        assert b.next_request() is .None && b.request_id == 2
+    }
+}
+
 test "section links keep the live document and restore each visit's own scroll" {
     provide { Sandbox, std.sys.Host, Sdl } {
         let b = Browser.new(560, 240)

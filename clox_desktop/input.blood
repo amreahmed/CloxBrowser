@@ -73,7 +73,7 @@ priv fn Browser.down(mut b: Browser, x: u64, y: u64) needs { Sandbox, std.sys.Fs
     }
 }
 
-priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool) -> bool
+priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool, ctrl: bool) -> bool
         needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     if !b.dragging { return false }
     if b.tabs[b.active].focused_link != 0 { return b.drag_control(x, y, released)? }
@@ -95,12 +95,13 @@ priv fn Browser.drag(mut b: Browser, x: u64, y: u64, released: bool) -> bool
         let doc = b.tabs[b.active].page.doc
         let target = b.pressed_link
         while target != 0 && doc.nodes[target].tag != "a" { target = doc.nodes[target].parent }
-        if target != 0 && !doc.nodes[target].href.is_empty() { b.follow(target)? }
+        if target != 0 && !doc.nodes[target].href.is_empty() { b.follow(target, ctrl)? }
     }
     true
 }
 
-fn Browser.follow(mut b: Browser, link: u64) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
+fn Browser.follow(mut b: Browser, link: u64, new_tab: bool = false)
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     let page = b.tabs[b.active].page
     let href = page.doc.nodes[link].href
     // A network document can only navigate through the web URL resolver.
@@ -121,8 +122,9 @@ fn Browser.follow(mut b: Browser, link: u64) needs { Sandbox, std.sys.Fs } fails
         local
     }
     let initiator = if is_web(page.path) { page.path.clone() } else { "" }
-    b.open(path, .Navigate)?
-    if b.tabs[b.active].pending is .Some(_) {
+    let before = b.request_id
+    b.open(path, if new_tab { .NewTab } else { .Navigate })?
+    if b.request_id != before {
         let request = b.tabs[b.active].pending.take() ?? return
         request.initiator = move initiator
         b.tabs[b.active].pending = .Some(move request)
@@ -277,9 +279,9 @@ priv fn Browser.key(mut b: Browser, key: u32, ctrl: bool, shift: bool, alt: bool
         }
         if enter { return false }
     }
-    if enter && link != 0 && !ctrl && !alt {
+    if enter && link != 0 && !alt {
         if !b.dispatch_event(link, .Click)? && b.tabs[b.active].focused_link != 0 {
-            b.follow(b.tabs[b.active].focused_link)?
+            b.follow(b.tabs[b.active].focused_link, ctrl)?
         }
         return true
     }
@@ -321,8 +323,8 @@ fn Browser.handle(mut b: Browser, event: Event) -> bool needs { Sandbox, std.sys
             b.cancel_text = false
             b.down(x, y)?
         },
-        .Motion { x, y } => return b.drag(x, y, false)?,
-        .Up { x, y } => return b.drag(x, y, true)?,
+        .Motion { x, y } => return b.drag(x, y, false, false)?,
+        .Up { x, y } => return b.drag(x, y, true, (Sdl.modifiers() & 0xc0) != 0)?,
         .Text { value } => {
             if b.cancel_text {
                 b.cancel_text = false

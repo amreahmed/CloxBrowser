@@ -54,6 +54,7 @@ pub extern service Sdl {
     fn content_scale(display: u32) -> f32 = "SDL_GetDisplayContentScale"
     fn display_scale(window: u64) -> f32 = "SDL_GetWindowDisplayScale"
     fn input(window: u64) -> bool = "SDL_StartTextInput"
+    fn modifiers() -> u16 = "SDL_GetModState"
     fn wait(mut event: NativeEvent) -> bool = "SDL_WaitEvent"
     fn wait_timeout(mut event: NativeEvent, timeout_ms: i32) -> bool = "SDL_WaitEventTimeout"
     fn register_events(count: i32) -> u32 = "SDL_RegisterEvents"
