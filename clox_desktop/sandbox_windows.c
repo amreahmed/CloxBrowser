@@ -6,14 +6,14 @@
 #include <stdint.h>
 
 #ifdef CLOX_SANDBOX_PROBE
+#include <stdio.h>
 #define LAUNCH_ERROR(stage) fprintf(stderr, "%s failed (Win32 %lu)\n", stage, GetLastError())
 #else
 #define LAUNCH_ERROR(stage) ((void)0)
 #endif
 
-// Each navigation gets a fresh low-privilege AppContainer SID without a
-// profile, filesystem grants or network capabilities. If the system or
-// installation cannot load this way, the broker only offers reader mode.
+// Each navigation gets a fresh low-privilege AppContainer SID. Register it
+// for startup only, then remove its empty profile before sending web content.
 typedef struct {
     uint64_t id;
     HANDLE channel, process, job;
@@ -24,17 +24,6 @@ static Child children[MAX_CHILDREN];
 static uint64_t serial;
 static SRWLOCK lock = SRWLOCK_INIT;
 static HANDLE renderer;
-
-static PSID derive_sid(PCWSTR name) {
-    typedef HRESULT (WINAPI *Derive)(PCWSTR, PSID *);
-    HMODULE library = LoadLibraryExW(L"userenv.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!library) return NULL;
-    Derive derive = (Derive)GetProcAddress(library, "DeriveAppContainerSidFromAppContainerName");
-    PSID sid = NULL;
-    if (derive && FAILED(derive(name, &sid))) sid = NULL;
-    FreeLibrary(library);
-    return sid;
-}
 
 static bool restricted(HANDLE process, PSID expected) {
     HANDLE token;
@@ -164,16 +153,17 @@ static bool launch(Child *child, PCWSTR image, HANDLE client, PSID sid) {
     PROCESS_INFORMATION process = {0};
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
     bool initialized = InitializeProcThreadAttributeList(list, 5, 0, &size);
-    bool started = initialized &&
+    bool configured = initialized &&
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &client, sizeof(client), NULL, NULL) &&
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &child->job, sizeof(HANDLE), NULL, NULL) &&
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), NULL, NULL) &&
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
                                   &policy, sizeof(policy), NULL, NULL) &&
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-                                  &mitigation, sizeof(mitigation), NULL, NULL) &&
+                                  &mitigation, sizeof(mitigation), NULL, NULL);
+    bool started = configured &&
         CreateProcessW(image, args, NULL, NULL, TRUE, flags, env, system, &startup.StartupInfo, &process);
-    if (!started) LAUNCH_ERROR("Create suspended AppContainer process");
+    if (!started) LAUNCH_ERROR(configured ? "Create suspended AppContainer process" : "Configure process attributes");
     if (initialized) DeleteProcThreadAttributeList(list);
     HeapFree(GetProcessHeap(), 0, list);
     if (!started) return false;
@@ -223,6 +213,31 @@ static bool start_child(Child *child, PCWSTR image, PCWSTR pipe, PSID sid) {
     return false;
 }
 
+static bool start_in_container(Child *child, PCWSTR image, PCWSTR pipe, PCWSTR name) {
+    typedef HRESULT (WINAPI *CreateContainer)(PCWSTR, PCWSTR, PCWSTR, PSID_AND_ATTRIBUTES, DWORD, PSID *);
+    typedef HRESULT (WINAPI *DeleteContainer)(PCWSTR);
+    HMODULE library = LoadLibraryExW(L"userenv.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return false;
+    CreateContainer create = (CreateContainer)GetProcAddress(library, "CreateAppContainerProfile");
+    DeleteContainer remove_profile = (DeleteContainer)GetProcAddress(library, "DeleteAppContainerProfile");
+    PSID sid = NULL;
+    bool active = false;
+    if (create && remove_profile) {
+        HRESULT result = create(name, L"Clox Web", L"Clox renderer", NULL, 0, &sid);
+        if (SUCCEEDED(result)) {
+            active = start_child(child, image, pipe, sid);
+            FreeSid(sid);
+            result = remove_profile(name);
+            if (FAILED(result)) active = false;
+        }
+#ifdef CLOX_SANDBOX_PROBE
+        if (FAILED(result)) fprintf(stderr, "AppContainer profile failed (HRESULT 0x%08lx)\n", result);
+#endif
+    }
+    FreeLibrary(library);
+    return active;
+}
+
 static uint64_t spawn_image(PCWSTR image) {
     GUID guid;
     WCHAR pipe[80] = L"\\\\.\\pipe\\Clox-";
@@ -231,13 +246,8 @@ static uint64_t spawn_image(PCWSTR image) {
     // Remove braces to form a valid, per-navigation AppContainer name.
     name[0] = L'C';
     name[37] = 0;
-    PSID sid = derive_sid(name);
-    if (!sid) {
-        LAUNCH_ERROR("Derive AppContainer SID");
-        return 0;
-    }
     Child child = {0};
-    if (start_child(&child, image, pipe, sid)) {
+    if (start_in_container(&child, image, pipe, name)) {
         AcquireSRWLockExclusive(&lock);
         Child *slot = lookup(0);
         if (slot && serial != UINT64_MAX) {
@@ -248,7 +258,6 @@ static uint64_t spawn_image(PCWSTR image) {
     } else {
         LAUNCH_ERROR("Start renderer");
     }
-    FreeSid(sid);
     if (!child.id) stop(&child);
     return child.id;
 }
