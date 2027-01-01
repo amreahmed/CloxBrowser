@@ -10,7 +10,9 @@ Clox is an experimental desktop web browser for Linux and Windows. Its HTML pars
 
 Sign in to GitHub, open a successful run on `main` and download the `desktop-ubuntu-24.04` or `desktop-windows-2025` artifact. Extract the ZIP and the package inside it into a dedicated folder. Run `./clox-browser` on Linux or `clox-browser.exe` on Windows. Windows needs the Visual C++ runtime and read and execute permissions for the sandbox. [Download builds](https://github.com/amreahmed/CloxBrowser/actions/workflows/phase1.yml) · [Setup](REPORT.md#try-it) · [Windows permissions](REPORT.md#windows-verification)
 
-Press **Ctrl+L** to enter a URL. For a local demo, open **Check ferry capacity** on the start page and choose **Board a group**. A worker updates the remaining seats from 24 to 22. [Controls and examples](REPORT.md#try-it)
+Press **Ctrl+L** and enter `https://lite.duckduckgo.com/lite/`. Press **Tab**, type a query and press **Enter**. **Ctrl+click** a result or focus it and press **Ctrl+Enter** to open it in a new tab. **Ctrl+W** closes that tab and returns to the results.
+
+For a local demo, open **Check ferry capacity** on the start page and choose **Board a group**. A worker updates the remaining seats from 24 to 22. [Controls and examples](REPORT.md#try-it)
 
 ### Build from source on Linux
 
@@ -24,12 +26,13 @@ python3 packaging/build-linux.py
 
 ## What works on the web
 
-Clox can run scripts, submit forms and load same-origin resources on supported pages. Reader mode shows text and links when a page needs features or security policies the engine cannot handle yet. These checks used a signed-out Linux session.
+Clox runs a subset of JavaScript, including timers, worker messages, `queueMicrotask` and basic Promise chains. Supported pages can submit forms and load same-origin resources. Reader mode shows text and links when a page needs features or security policies the engine cannot handle yet. These checks used a signed-out Linux session.
 
 | Site | Observed behavior |
 | --- | --- |
 | example.com | A script creates the **Learn more** link, which opens IANA. |
-| GitHub | Reader displays public repositories, including this README, and issue threads. Interactive search and diff controls still need testing. |
+| DuckDuckGo Lite | English and Arabic queries returned search results. Opening a result in a new tab keeps the list available. Back can lose results from a POST form. |
+| GitHub | Reader displays public repositories, issue threads and source listings. Copied Blood and Python files matched the original indentation and blank lines. Interactive search and diff controls still need testing. |
 | Wikipedia | Reader displays the Web browser article. **Jump to content** and direct section links work. Back and Forward restore the earlier views. |
 | Google | The homepage accepts a query. Search stops at Google’s JavaScript prompt. |
 | YouTube | Reader shows the title and description from page metadata. Streaming playback is pending. |
