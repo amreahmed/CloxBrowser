@@ -13,6 +13,8 @@ pub struct Style {
     pub height: u64 = 0,
     pub face: Typeface = Typeface {},
     pub rtl: bool = false,
+    pub preformatted: bool = false,
+    tab_size: u8 = 8,
     text_align: TextAlign = .Start,
     leading: Leading = .Normal,
     grow: u16 = 0,
@@ -58,6 +60,8 @@ priv struct Declarations {
     align: Option<Align> = .None,
     justify: Option<Justify> = .None,
     text_align: Option<TextAlign> = .None,
+    preformatted: Option<bool> = .None,
+    tab_size: Option<u8> = .None,
     leading: Option<Leading> = .None,
     grow: Option<u16> = .None,
     shrink: Option<bool> = .None,
@@ -92,6 +96,8 @@ priv fn Declarations.apply(d: Declarations, mut style: Style, mut margin_em: u64
     if d.align is .Some(v) { container.align = v }
     if d.justify is .Some(v) { container.justify = v }
     if d.text_align is .Some(v) { style.text_align = v }
+    if d.preformatted is .Some(v) { style.preformatted = v }
+    if d.tab_size is .Some(v) { style.tab_size = v }
     if d.leading is .Some(v) { style.leading = v }
     if d.grow is .Some(v) { style.grow = v }
     if d.shrink is .Some(v) { style.shrink = v }
@@ -345,6 +351,7 @@ priv fn has_class(classes: str, name: str) -> bool {
 
 /// User agent type sizes and block margins, in hundredths of an em.
 priv fn page_defaults(node: Node, mut style: Style) -> u64 {
+    if node.code_tabs is .Some(_) { style.face.size = 14 }
     let (size, margin) = match node.tag {
         "h1" => (200u64, 67u64),
         "h2" => (150u64, 83u64),
@@ -397,11 +404,20 @@ priv fn resolve_styles(doc: Document, mode: StyleMode) -> Vec<Style> fails { Ren
             style.face = styles[node.parent].face
             style.names = styles[node.parent].names
             style.rtl = styles[node.parent].rtl
+            style.preformatted = styles[node.parent].preformatted
+            style.tab_size = styles[node.parent].tab_size
             style.text_align = styles[node.parent].text_align
             style.leading = styles[node.parent].leading
         }
         if node.tag != "#text" && node.tag != "#document" {
             let container = Container {}
+            if node.tag == "pre" || node.code_tabs is .Some(_) {
+                style.preformatted = true
+                style.face.family = .Mono
+                style.face.stack = 0
+                style.names = FamilySource {}
+                if node.code_tabs is .Some(tabs) { style.tab_size = tabs }
+            }
             if node.rtl is .Some(rtl) { style.rtl = rtl }
             if node.auto_dir { style.rtl = automatic_direction(doc, styles.len()) }
             let margin_em = if mode is .Fixture { 0u64 } else { page_defaults(node, mut style) }

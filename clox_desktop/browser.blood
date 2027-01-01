@@ -20,6 +20,8 @@ pub struct Tab {
     selection: clox_engine.Selection = clox_engine.Selection {},
     // Index in the document, shared by links and local form controls.
     focused_link: u64 = 0,
+    // Start the next Tab search here, even when the target is a plain heading.
+    fragment_start: u64 = 0,
     edited: bool = false,
     pending: Option<Pending> = .None,
     session: Store = Store {},
@@ -104,7 +106,10 @@ fn Browser.reflow(mut b: Browser) fails { clox_engine.RenderError } {
     let cursor = b.tabs[b.active].cursor
     let position = scroll
     if b.tabs[b.active].history[cursor].seek_fragment {
-        position = b.fragment_scroll(b.tabs[b.active].page.path) ?? scroll
+        if b.fragment_target(b.tabs[b.active].page.path) is .Some((node, top)) {
+            b.tabs[b.active].fragment_start = node
+            position = top
+        }
         b.tabs[b.active].history[cursor].seek_fragment = false
     }
     let after = std.num.min(position, b.last_scroll())
@@ -183,25 +188,25 @@ priv fn document_url(url: str) -> view str {
     url[..url.find("#") ?? url.len()]
 }
 
-priv fn Browser.fragment_scroll(b: Browser, url: str) -> Option<u64> {
+priv fn Browser.fragment_target(b: Browser, url: str) -> Option<(u64, u64)> {
     let hash = url.find("#") ?? return .None
     let raw = url[hash + 1..]
-    if raw.is_empty() { return .Some(0) }
+    if raw.is_empty() { return .Some((0, 0)) }
     let doc = b.tabs[b.active].page.doc
-    if b.layout.fragment_top(doc, raw) is .Some(top) { return .Some(top) }
+    if b.layout.fragment_target(doc, raw) is .Some(target) { return .Some(target) }
     if raw.contains("%") {
         let decoded = ""
         std.enc.push_percent_decode_lossy(mut decoded, raw)
-        if b.layout.fragment_top(doc, decoded) is .Some(top) { return .Some(top) }
+        if b.layout.fragment_target(doc, decoded) is .Some(target) { return .Some(target) }
     }
-    if std.text.eq_ignore_ascii_case(raw, "top") { return .Some(0) }
+    if std.text.eq_ignore_ascii_case(raw, "top") { return .Some((0, 0)) }
     .None
 }
 
 // A fragment link uses the live document, including its fields, timers and
 // renderer. A reload or an unrelated history entry must still fetch the page.
 fn Browser.navigate_fragment(mut b: Browser, url: str, destination: Destination) -> bool
-        fails { clox_engine.RenderError } {
+        needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     let index = b.active
     let tab = b.tabs[index]
     let visit = tab.history[tab.cursor]
@@ -213,7 +218,6 @@ fn Browser.navigate_fragment(mut b: Browser, url: str, destination: Destination)
     match destination {
         .Navigate => {
             if !url.contains("#") { return false }
-            position = b.fragment_scroll(url) ?? position
             if tab.page.path != url { next += 1 }
         },
         .History(cursor) => {
@@ -223,10 +227,16 @@ fn Browser.navigate_fragment(mut b: Browser, url: str, destination: Destination)
         },
         .NewTab => return false,
     }
-    let after = std.num.min(position, b.last_scroll())
     let document = visit.document
     let submitted = visit.submitted
+    // Change and blur handlers can update the document and reflow its targets.
+    b.leave_control()?
     b.blur_page()
+    if b.fragment_target(url) is .Some((node, top)) {
+        b.tabs[index].fragment_start = node
+        if destination is .Navigate { position = top }
+    }
+    let after = std.num.min(position, b.last_scroll())
     if after != b.scroll() { b.scroll_to(after)? }
     if destination is .Navigate && next != b.tabs[index].cursor {
         b.tabs[index].push_visit(Visit { path: url.clone(), document, submitted, scroll: after })
@@ -298,6 +308,7 @@ fn Browser.commit(mut b: Browser, index: u64, move page: Page, destination: Dest
     }
     if b.playback.tab_id == b.tabs[index].memory.id { b.playback.node = 0 }
     b.tabs[index].focused_link = 0
+    b.tabs[index].fragment_start = 0
     b.tabs[index].edited = false
     b.tabs[index].memory.committed(b.now_ms)
     b.tabs[index].selection = clox_engine.Selection {}

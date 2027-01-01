@@ -12,6 +12,9 @@ pub struct Node {
     pub inline_style: str = "",
     pub rtl: Option<bool> = .None,
     pub auto_dir: bool = false,
+    // A Reader code listing can declare its tab stops without retaining CSS.
+    @std.Json(omit_empty)
+    code_tabs: Option<u8> = .None,
     pub media_controls: bool = false,
     pub text: str = "",
     pub href: str = "",
@@ -212,7 +215,7 @@ priv fn supported_tag(tag: str) -> bool {
     match tag {
         "html" | "head" | "title" | "meta" | "style" | "body" | "main" | "header" |
         "footer" | "nav" | "section" | "article" | "aside" | "div" | "p" | "a" | "h1" |
-        "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul" | "ol" | "li" | "br" => true,
+        "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul" | "ol" | "li" | "br" | "pre" => true,
         _ => false,
     }
 }
@@ -222,6 +225,22 @@ priv struct HtmlTree {
     nodes: Vec<Node>,
     parent: u64 = 0,
     depth: u64 = 0,
+}
+
+fn HtmlTree.preformatted(tree: HtmlTree) -> bool {
+    let parent = tree.parent
+    while parent != 0 {
+        let node = tree.nodes[parent]
+        if node.tag == "pre" || node.code_tabs is .Some(_) { return true }
+        parent = node.parent
+    }
+    false
+}
+
+// HTML discards one initial line break immediately after the pre start tag.
+fn skip_pre_newline(source: str, mut at: u64) {
+    if source.matches_at(at, "\r") { at += 1 }
+    if source.matches_at(at, "\n") { at += 1 }
 }
 
 fn HtmlTree.close(mut tree: HtmlTree, tag: str) {
@@ -316,13 +335,13 @@ priv fn parse_input(source: str, allow_script: bool) -> Document fails { RenderE
             if last != tree.parent && tree.nodes[last].parent == tree.parent
                     && tree.nodes[last].tag == "#text" {
                 append_decoded(mut tree.nodes[last].text, raw)?
-            } else if raw.trim_view().is_empty() && follows_anchor(tree) {
-                tree.append(Node { parent: 0, tag: "#text", text: " " })?
-            } else if !raw.trim_view().is_empty() {
+            } else if !raw.trim_view().is_empty() || tree.preformatted() {
                 let text = decode_html(raw.clone())?
-                if !text.trim_view().is_empty() {
+                if !text.trim_view().is_empty() || tree.preformatted() {
                     tree.append(Node { parent: 0, tag: "#text", text })?
                 }
+            } else if follows_anchor(tree) {
+                tree.append(Node { parent: 0, tag: "#text", text: " " })?
             }
             at = end
             continue
@@ -384,6 +403,7 @@ priv fn parse_input(source: str, allow_script: bool) -> Document fails { RenderE
         }
         let language = ""
         read_attributes(source, mut at, mut node, mut label, mut language, mut field)?
+        if node.tag == "pre" { skip_pre_newline(source, mut at) }
         if node.media_element() {
             let index = tree.nodes.len()
             let uri = std.mem.take(mut node.href)

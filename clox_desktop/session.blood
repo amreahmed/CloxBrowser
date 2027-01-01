@@ -8,6 +8,7 @@ struct SavedTab {
     path: str,
     title: str,
     scroll: u32,
+    seek_fragment: bool = false,
 }
 
 @derive(std.Json)
@@ -55,7 +56,8 @@ fn Browser.save_tabs(mut b: Browser) needs { std.sys.Fs } {
         let title = tab.page.title
         let end = title.floor_char_boundary(std.num.min(title.len(), 512u64))
         let scroll = tab.history[tab.cursor].scroll.to_u32()
-        saved.tabs.push(SavedTab { path, title: title[..end].clone(), scroll })
+        let seek_fragment = tab.history[tab.cursor].seek_fragment
+        saved.tabs.push(SavedTab { path, title: title[..end].clone(), scroll, seek_fragment })
     }
     let count = saved.tabs.len()
     if count == 0 {
@@ -107,7 +109,7 @@ fn Browser.restore_saved_tabs(mut b: Browser) needs { Sandbox, std.sys.Fs }
         b.append_tab(move page, true)
         let last = b.tabs.len() - 1
         b.tabs[last].history[0].scroll = tab.scroll.to_u64()
-        b.tabs[last].history[0].seek_fragment = false
+        b.tabs[last].history[0].seek_fragment = tab.seek_fragment
     }
     b.activate(saved.active)?
 }

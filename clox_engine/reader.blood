@@ -8,6 +8,8 @@ struct WebTag {
     name: str,
     closing: bool,
     hidden: bool = false,
+    aria_hidden: bool = false,
+    code_tabs: Option<u8> = .None,
     single: bool = false,
     href: str = "",
     alt: str = "",
@@ -111,6 +113,7 @@ priv fn reader_attribute(tag: str, name: str) -> bool {
     if std.text.eq_ignore_ascii_case(name, "id") { return true }
     match tag {
         "a" => std.text.eq_ignore_ascii_case(name, "aria-label") || std.text.eq_ignore_ascii_case(name, "title"),
+        "div" => std.text.eq_ignore_ascii_case(name, "data-line-number"),
         "meta" => std.text.eq_ignore_ascii_case(name, "name") || std.text.eq_ignore_ascii_case(name, "content"),
         _ => false,
     }
@@ -158,9 +161,13 @@ priv fn web_tag(source: str, mut at: u64, closing: bool, active: bool, allow_sty
             }
         }
         if std.text.eq_ignore_ascii_case(name, "hidden")
-                || (std.text.eq_ignore_ascii_case(name, "aria-hidden") && std.text.eq_ignore_ascii_case(value.trim_view(), "true"))
                 || (std.text.eq_ignore_ascii_case(name, "style") && hidden_style(value)) {
             tag.hidden = true
+        } else if !active && std.text.eq_ignore_ascii_case(name, "aria-hidden") {
+            tag.aria_hidden = std.text.eq_ignore_ascii_case(value.trim_view(), "true")
+        } else if !active && (tag.name == "div" || tag.name == "pre") && std.text.eq_ignore_ascii_case(name, "data-tab-size") {
+            let tabs = std.num.parse_u64(value.trim_view()) ?? 0
+            if tabs > 0 && tabs <= 32 { tag.code_tabs = .Some(tabs.to_u8()) }
         } else if std.text.eq_ignore_ascii_case(name, "dir") {
             tag.rtl = direction(value)
             tag.auto_dir = std.text.eq_ignore_ascii_case(value, "auto")
@@ -205,12 +212,12 @@ fn Reader.text(mut reader: Reader, raw: str) fails { RenderError } {
     let last = reader.tree.nodes.len() - 1
     if reader.tree.nodes[last].parent == reader.tree.parent && reader.tree.nodes[last].tag == "#text" {
         web_text(mut reader.tree.nodes[last].text, raw)
-    } else if raw.trim_view().is_empty() && follows_anchor(reader.tree) {
-        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: " " })?
-    } else if !raw.trim_view().is_empty() {
+    } else if !raw.trim_view().is_empty() || HtmlTree.preformatted(reader.tree) {
         let text = ""
         web_text(mut text, raw)
         HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text })?
+    } else if follows_anchor(reader.tree) {
+        HtmlTree.append(mut reader.tree, Node { parent: 0, tag: "#text", text: " " })?
     }
 }
 
@@ -236,7 +243,9 @@ fn Reader.omit(mut reader: Reader, tag: WebTag, active: bool) -> bool {
         "template" | "svg" | "math" | "canvas" | "object" => true,
         "video" | "audio" if !active => true,
         "select" if !active => true,
-        _ => tag.hidden,
+        // Active pages use visual hiding rules. Reader filters decorative
+        // labels but keeps the visible layer of code viewers.
+        _ => tag.hidden || (tag.aria_hidden && name != "pre" && name != "code" && tag.code_tabs is .None),
     }
     if omit && !tag.closing {
         if !tag.single && !void_tag(name) {
@@ -270,7 +279,7 @@ priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError
         return
     }
     let block = match name {
-        "table" | "tr" | "td" | "th" | "pre" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
+        "table" | "tr" | "td" | "th" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
         _ => supported_tag(name),
     }
     if !block {
@@ -294,9 +303,10 @@ priv fn Reader.element(mut reader: Reader, move tag: WebTag) fails { RenderError
     if tag.closing {
         HtmlTree.close(mut reader.tree, name)
     } else {
+        if name == "pre" && tag.code_tabs is .None { tag.code_tabs = .Some(8) }
         HtmlTree.append(mut reader.tree, Node {
             parent: 0, tag: name.clone(), id: tag.value("id"), rtl: tag.rtl, auto_dir: tag.auto_dir,
-            href: move tag.href,
+            href: move tag.href, code_tabs: tag.code_tabs,
         })?
     }
 }
@@ -337,7 +347,19 @@ fn Reader.next_tag(mut reader: Reader, source: str, mut at: u64, active: bool)
             continue
         }
         at = start
-        return .Some(web_tag(source, mut at, closing, active, reader.allow_style)?)
+        let tag = web_tag(source, mut at, closing, active, reader.allow_style)?
+        if !closing && tag.name == "pre" { skip_pre_newline(source, mut at) }
+        // A separate column of line numbers becomes a wall of numbers in
+        // linear reading order. Keep addressable source rows, even numeric ones.
+        if !active && tag.name == "div" && !tag.has("id") && tag.has("data-line-number")
+                && HtmlTree.preformatted(reader.tree) {
+            let number = tag.raw("data-line-number")
+            if !number.is_empty() && number.len() <= 10 && number.skip_bytes(0, std.text.is_ascii_digit) == number.len()
+                    && source.matches_at(at, number) && source.matches_at(at + number.len(), "</div>") {
+                tag.hidden = true
+            }
+        }
+        return .Some(move tag)
     }
     .None
 }

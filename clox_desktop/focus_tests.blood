@@ -195,6 +195,22 @@ test "a wrapped link with nested blocks has one target and retains focus after r
     }
 }
 
+test "selecting code keeps the same indentation and line breaks in clipboard and accessibility text" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(540, 300)
+        let url = "https://example.org/code"
+        let source = "<p>  File    name</p><div aria-hidden=true data-tab-size=4><div>First</div><div>\n</div>"
+        source.push("<div id='line'>  <span>if</span>  (a &lt; b)</div><div>\tA</div></div><pre>\nB\r\n  C</pre>")
+        b.open(url, .NewTab)?
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        assert b.handle(.Key { key: 'a', ctrl: true, shift: false, alt: false })?
+        let expected = "File name\nFirst\n\n  if  (a < b)\n\tA\nB\n  C"
+        assert b.tabs[0].selected() == expected
+        let copy = b.tabs[0].page_text(false)
+        assert copy.value == expected && copy.anchor == 0 && copy.caret == expected.len()
+    }
+}
+
 test "inline link hit testing and copying keep their source spaces across nodes" {
     provide { Sandbox, std.sys.Host, Sdl } {
         let b = Browser.new(540, 300)

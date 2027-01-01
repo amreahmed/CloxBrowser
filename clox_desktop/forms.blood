@@ -24,6 +24,7 @@ fn Browser.blur_page(mut b: Browser) {
     if field != 0 { b.refresh_field(field, 0) }
     b.tabs[b.active].edited = false
     b.tabs[b.active].focused_link = 0
+    b.tabs[b.active].fragment_start = 0
     b.tabs[b.active].selection = clox_engine.Selection {}
     b.dragging = false
     b.pressed_link = 0
@@ -140,6 +141,7 @@ fn Browser.remap_targets(mut b: Browser, changes: clox_engine.Changes) {
 priv fn Tab.remap_focus(mut tab: Tab, changes: clox_engine.Changes) {
     let old = tab.focused_link
     tab.focused_link = changes.remap(old)
+    tab.fragment_start = changes.remap(tab.fragment_start)
     if old != 0 && tab.focused_link == 0 {
         tab.edited = false
         tab.selection = clox_engine.Selection {}

@@ -29,6 +29,7 @@ struct Container {
 }
 
 pub fn Style.valid_flow(style: Style) -> bool {
+    if style.tab_size > 32 { return false }
     if style.basis is .Some(n) && n > 16384 { return false }
     if style.leading is .Pixels(n) && (n == 0 || n > 16384) { return false }
     if style.leading is .Hundredths(n) && (n == 0 || n > 1000) { return false }
@@ -167,6 +168,14 @@ priv fn flow_declaration(key: str, value: str, mut d: Declarations) fails { Rend
             _ => fail .UnsupportedCss,
         }),
         "line-height" => d.leading = .Some(css_leading(value)?),
+        "white-space" => d.preformatted = .Some(match value {
+            "normal" => false, "pre-wrap" | "break-spaces" => true, _ => fail .UnsupportedCss,
+        }),
+        "tab-size" => {
+            let tabs = css_number(value)?
+            if tabs > 32 { fail .UnsupportedCss }
+            d.tab_size = .Some(tabs.to_u8())
+        },
         _ => fail .UnsupportedCss,
     }
 }

@@ -56,7 +56,7 @@ fn Tab.selected(tab: Tab) -> str {
     tab.page_text(true).value
 }
 
-// AT-SPI needs offsets in the same collapsed text that Ctrl+C produces.
+// AT-SPI needs offsets in the same text that Ctrl+C produces.
 // Keep UTF-8 byte offsets here. Native adapters convert to platform units.
 struct PageText {
     value: str,
@@ -87,21 +87,25 @@ fn Tab.page_text(tab: Tab, only_selection: bool) -> PageText {
             continue
         }
         let block = if anchor != 0 && node.parent == anchor { doc.nodes[anchor].parent } else { node.parent }
+        let preserve = tab.page.styles[index].preformatted
         for (offset, code) in node.text.char_indices() {
             let position = (index << 32) | offset
             if only_selection && !s.contains(position) { continue }
-            if code == 32 || code == 9 || code == 10 || code == 12 || code == 13 {
+            if !preserve && (code == 32 || code == 9 || code == 10 || code == 12 || code == 13) {
                 space = true
                 continue
             }
+            if code == 10 && offset > 0 && node.text.byte(offset - 1) == 13 { continue }
             if !result.is_empty() {
-                if newline || previous != block { result.push("\n") }
+                if newline || previous != block {
+                    if !result.ends_with("\n") { result.push("\n") }
+                }
                 else if space { result.push(" ") }
             }
             if !only_selection && position >= first && position < last && start == end {
                 start = result.len()
             }
-            result.push_scalar(code)
+            result.push_scalar(if code == 13 { 10u32 } else { code })
             if !only_selection {
                 if position < first { start = result.len() }
                 if position < last { end = result.len() }

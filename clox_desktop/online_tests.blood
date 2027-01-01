@@ -39,6 +39,55 @@ test "section links keep the live document and restore each visit's own scroll" 
     }
 }
 
+test "section targets set the starting point for Tab and Shift Tab" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(560, 240)
+        let url = "https://example.org/article"
+        let source = "<a href='#notes'>Jump</a><a href='/before'>Before</a>
+            <h2 id='notes'>Notes</h2><a id='read' href='/read'>Read</a><a href='/last'>Last</a>"
+        b.open(url, .NewTab)?
+        b.receive(b.request_id, reader_page(url.clone(), source))?
+        assert b.layout.links.len() == 4
+        let tab = Event.Key { key: 9, ctrl: false, shift: false, alt: false }
+        let reverse = Event.Key { key: 9, ctrl: false, shift: true, alt: false }
+        assert b.handle(tab)?
+        assert b.handle(.Key { key: 13, ctrl: false, shift: false, alt: false })?
+        assert b.handle(tab)? && b.tabs[0].focused_link == b.layout.links[2].node
+        assert b.handle(tab)? && b.tabs[0].focused_link == b.layout.links[3].node
+        b.open("$url#notes", .Navigate)?
+        assert b.handle(reverse)? && b.tabs[0].focused_link == b.layout.links[1].node
+        b.open("$url#read", .Navigate)?
+        assert b.handle(tab)? && b.tabs[0].focused_link == b.layout.links[2].node
+        assert b.next_request() is .None
+    }
+}
+
+test "history dispatches field changes and resumes tabbing at the fragment without losing saved scroll" {
+    provide { Sandbox, std.sys.Host, Sdl } {
+        let b = Browser.new(480, 260)
+        let source = "<body><a href='#end'>Skip</a>"
+        source.push("<p>Chapter</p>".repeat(20))
+        source.push(r#"<input id="end"><script>
+            document.title = "start";
+            document.querySelector('#end').addEventListener("change", () => {document.title = document.title + "C";});
+            document.querySelector('#end').addEventListener("blur", () => {document.title = document.title + "B";});
+        </script></body>"#)
+        let doc = clox_engine.parse_local(source)?
+        let page = make_page("https://example.org/article#end", move doc, mut b.fonts)?
+        b.commit(0, move page, .NewTab)?
+        b.move_focus(false)?
+        assert b.tabs[0].field() == b.layout.controls[0].node
+        assert b.scroll_by(-99999)?
+        b.open("https://example.org/article#top", .Navigate)?
+        b.move_focus(true)?
+        assert b.handle(.Text { value: "edit" })?
+        assert b.handle(.Key { key: 0x40000050, ctrl: false, shift: false, alt: true })?
+        assert b.scroll() == 0 && b.tabs[0].page.title == "startBCB"
+        b.move_focus(false)?
+        assert b.tabs[0].field() == b.layout.controls[0].node && b.scroll() > 0
+    }
+}
+
 test "deep links wait for first layout and respect a later manual scroll on reload" {
     provide { Sandbox, std.sys.Host } {
         let b = Browser.new(480, 260)

@@ -126,7 +126,7 @@ priv fn WebSource.element(mut page: WebSource, mut reader: Reader, tag: WebTag, 
     // wrappers as DOM nodes so that styles and getElementById can target them.
     if name != "body" && name != "form" && name != "label" && !control && !media && !supported_tag(name) {
         let block = match name {
-            "table" | "tr" | "td" | "th" | "pre" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
+            "table" | "tr" | "td" | "th" | "figure" | "figcaption" | "dt" | "dd" | "address" => true,
             _ => false,
         }
         if !block && !tag.closing && !tag.has("id") && !tag.has("class") && !tag.has("style") { return }

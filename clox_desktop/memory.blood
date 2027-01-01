@@ -118,6 +118,7 @@ fn Browser.sleep_tab(mut b: Browser, index: u64, automatic: bool) -> bool {
     let title = b.tabs[index].page.title.clone()
     b.tabs[index].page = unloaded_page(move path, move title)
     b.tabs[index].focused_link = 0
+    b.tabs[index].fragment_start = 0
     b.tabs[index].selection = clox_engine.Selection {}
     b.tabs[index].memory.sleeping = true
     b.tabs[index].memory.revision += 1

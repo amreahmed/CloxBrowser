@@ -94,13 +94,14 @@ fn Browser.chrome_key(mut b: Browser, key: u32, shift: bool)
 
 // The address field (ID zero) sits between the last and first page targets.
 // Layout emits links and controls in document order, including offscreen ones.
-priv fn adjacent_link(links: [clox_engine.LinkRange], current: u64, reverse: bool) -> u64 {
+priv fn adjacent_link(links: [clox_engine.LinkRange], tab: Tab, reverse: bool) -> u64 {
+    let current = if tab.fragment_start != 0 { tab.fragment_start } else { tab.focused_link }
     let previous = 0u64
     for link in links {
         if reverse {
-            if link.node == current { return previous }
+            if current != 0 && link.node >= current { return previous }
             previous = link.node
-        } else if link.node > current {
+        } else if link.node > current || link.node == tab.fragment_start {
             return link.node
         }
     }
@@ -109,7 +110,7 @@ priv fn adjacent_link(links: [clox_engine.LinkRange], current: u64, reverse: boo
 
 fn Browser.move_focus(mut b: Browser, reverse: bool) needs { Sandbox, std.sys.Fs } fails { clox_engine.RenderError } {
     b.leave_control()?
-    let next = adjacent_link(b.layout.links, b.tabs[b.active].focused_link, reverse)
+    let next = adjacent_link(b.layout.links, b.tabs[b.active], reverse)
     b.unfocus()
     b.blur_page()
     b.tabs[b.active].focused_link = next

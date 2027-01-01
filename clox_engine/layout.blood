@@ -42,12 +42,17 @@ pub struct Layout {
 
 /// Look up the first matching element in tree order, even when a later
 /// duplicate is visible and the first one has no layout box.
-pub fn Layout.fragment_top(layout: Layout, doc: Document, id: str) -> Option<u64> {
+pub fn Layout.fragment_target(layout: Layout, doc: Document, id: str) -> Option<(u64, u64)> {
     let .Some(node) = element_by_id(doc, id) else { return .None }
     for (index, top) in layout.fragments {
-        if index == node { return .Some(top) }
+        if index == node { return .Some((node, top)) }
     }
     .None
+}
+
+pub fn Layout.fragment_top(layout: Layout, doc: Document, id: str) -> Option<u64> {
+    let .Some((_, top)) = layout.fragment_target(doc, id) else { return .None }
+    .Some(top)
 }
 
 priv fn Layout.damage(mut page: Layout, top: u64, bottom: u64) {
@@ -378,6 +383,30 @@ fn Flow.text(mut flow: Flow, mut line: Line, fonts: Fonts, text: str, styles: [S
     let first = true
     let at: u64 = 0
     while at < text.len() {
+        if style.preformatted && collapsible(text.byte(at)) {
+            let byte = text.byte(at)
+            let offset = at
+            at += 1
+            if byte == '\n' || byte == '\r' {
+                if byte == '\r' && text.matches_at(at, "\n") { at += 1 }
+                line.advance(mut flow.items)
+                continue
+            }
+            // Each tab occupies one source byte and one selectable glyph.
+            let advance = advance_width(fonts, style, 32)
+            let stop = 0u64
+            if byte == '\t' {
+                stop = style.tab_size.to_u64() * advance
+                if stop == 0 { continue }
+                advance = stop - line.used % stop
+            }
+            if line.used > 0 && line.used + advance > line.width * 64 {
+                line.advance(mut flow.items)
+                if stop != 0 { advance = stop }
+            }
+            flow.letter(mut line, fonts, style, Cluster { code: 32 }, node, offset, advance, link)
+            continue
+        }
         if collapsible(text.byte(at)) {
             // The gap before a word can belong to another node and link.
             if line.used > 0 && line.space is .None {
@@ -399,6 +428,11 @@ fn Flow.text(mut flow: Flow, mut line: Line, fonts: Fonts, text: str, styles: [S
                             space.node, space.offset, gap, space.link)
             }
             line.space = .None
+        } else if style.preformatted && line.used > 0 && start > 0 {
+            let width = measure_word(fonts, style, word, line.width * 64)
+            if width <= line.width * 64 && line.used + width > line.width * 64 {
+                line.advance(mut flow.items)
+            }
         }
         let cursor = 0u64
         while cursor < word.len() {

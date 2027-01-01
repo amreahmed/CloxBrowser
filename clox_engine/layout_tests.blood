@@ -27,6 +27,7 @@ test "inline fragment positions follow the first wrapped word and retain empty t
     let doc = read_web(r#"<p>AA <a id="go" href="x"><span id="word">B C D</span></a><br id="line"><a id="empty"></a></p>"#)?
     let styles = compute_styles(doc)?
     let narrow = layout(doc, styles, 18, 8)?
+    assert narrow.fragment_target(doc, "go") == .Some((narrow.links[0].node, 8))
     assert narrow.fragment_top(doc, "go") == .Some(8)
     assert narrow.fragment_top(doc, "word") == .Some(narrow.links[0].top)
     assert narrow.fragment_top(doc, "line") == .Some(16)
@@ -58,6 +59,26 @@ test "scroll reuse matches full layout across links, clipped fields and overflow
             assert page.links == fresh.links && page.controls == fresh.controls
         }
     }
+}
+
+test "preformatted lines keep spaces, tab stops, blank lines and wrapped source positions" {
+    let source = "<pre>\r\n  A\tB\r\n\n C</pre>"
+    for doc in [parse(source)?, read_web(source)?, prepare_web(source)?.doc] {
+        let styles = compute_styles(doc)?
+        let page = layout(doc, styles, 80, 60)?
+        assert page.items.len() == 3 && page.content_height == 24
+        assert page.items[0] == Draw.Glyph { x: 12, y: 0, code: 'A', scale: 1, color: 255 }
+        assert page.items[1] == Draw.Glyph { x: 48, y: 0, code: 'B', scale: 1, color: 255 }
+        assert page.items[2] == Draw.Glyph { x: 6, y: 16, code: 'C', scale: 1, color: 255 }
+        assert layout(doc, styles, 48, 60)?.content_height == 32
+    }
+    let doc = parse("<div style='white-space:pre-wrap;tab-size:4'>A\tB<pre style='white-space:normal'>  C</pre></div>")?
+    let page = layout(doc, compute_styles(doc)?, 80, 60)?
+    assert page.items[1] == Draw.Glyph { x: 24, y: 0, code: 'B', scale: 1, color: 255 }
+    assert page.items[2] == Draw.Glyph { x: 0, y: 8, code: 'C', scale: 1, color: 255 }
+    let wrapped = parse("<pre>abc def</pre>")?
+    let narrow = layout(wrapped, compute_styles(wrapped)?, 36, 60)?
+    assert narrow.items[3] == Draw.Glyph { x: 0, y: 8, code: 'd', scale: 1, color: 255 }
 }
 
 test "layout wraps at word boundaries and reflows the same tree at two widths" {

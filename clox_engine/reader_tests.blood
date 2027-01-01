@@ -66,6 +66,24 @@ test "web reader skips hidden subtrees, raw data and nonvisual elements" {
     assert !text.contains("frame") && !text.contains("svg")
 }
 
+test "code listings keep indentation and addressable rows while omitting decorative counters" {
+    let source = r#"<div aria-hidden="true" role="presentation" data-tab-size="4"><div data-line-number="1">1</div><div id="row" data-line-number="1">  <span>A</span> &amp; B</div><div data-line-number="2" id="second">2</div></div>"#
+    let doc = read_web(source)?
+    assert doc.nodes.len() == 7 && doc.nodes[3].id == "row"
+    assert doc.nodes[4].text == "  A & B" && doc.nodes[6].text == "2"
+    let styles = compute_styles(doc)?
+    assert styles[4].preformatted && styles[4].face.family == .Mono && styles[4].tab_size == 4
+    let page = layout(doc, styles, 120, 40)?
+    assert page.items[0] == Draw.Glyph { x: 12, y: 0, code: 'A', scale: 1, color: 255 }
+    assert page.fragment_top(doc, "second") == .Some(8)
+    for hidden in ["hidden", "style='display:none'", "style='visibility:hidden'"] {
+        let filtered = read_web("<div data-tab-size=4 $hidden>hidden</div><pre $hidden>hidden</pre>")?
+        assert filtered.nodes.len() == 2
+    }
+    let active = prepare_web("<div aria-hidden=true>Visible</div><div hidden>Hidden</div>")?
+    assert active.doc.nodes.len() == 4 && active.doc.nodes[3].text == "Visible"
+}
+
 test "web reader exposes inert noscript body content while active pages skip it" {
     let source = r#"<head><noscript><title>Wrong</title><a href="/head">Head</a></noscript></head>
 <body><noscript hidden>Hidden</noscript><noscript><meta http-equiv="refresh" content="0;url=/auto">

@@ -211,7 +211,7 @@ test "lazy restore reopens a saved tab list with only the selected document resi
         let root = temp.path()
         defer temp.close_quiet()
         let paths = Vec.filled(50, "fixtures/first-light.html")
-        paths[0] = "https://example.org/news"
+        paths[0] = "https://example.org/news#latest"
         paths[23] = "fixtures/ferry.html"
         {
             let b = Browser.new(520, 360)
@@ -240,9 +240,32 @@ test "lazy restore reopens a saved tab list with only the selected document resi
         }
         restored.activate(0)?
         assert restored.next_request() is .Some(_)
+        let source = "<p>Earlier</p>".repeat(20)
+        source.push("<h2 id='latest'>Latest</h2>")
+        restored.receive(restored.request_id, reader_page(paths[0].clone(), source))?
+        assert restored.scroll() > 0 && restored.scroll() == restored.last_scroll()
         restored.saver_action(5)?
         assert restored.notice == "Saved tabs removed." && restored.tabs.len() == 50
         assert !std.sys.Fs.exists(restored.profile_file("tabs.json") ?? "")?
+    }
+}
+
+test "lazy restore keeps the saved scroll of a legacy session with a section URL" {
+    provide { Sandbox, std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("tabs")?
+        defer temp.close_quiet()
+        let b = Browser.new(520, 300)
+        let lock = b.attach_profile(temp.path())?
+        defer std.sys.Fs.close_quiet(move lock)
+        let legacy = r#"{"active":0,"tabs":[{"path":"https://example.org/news#latest","title":"News","scroll":37}]}"#
+        std.sys.write_text(b.profile_file("tabs.json") ?? "", legacy)?
+        b.restore_saved_tabs()?
+        let .Some(request) = b.next_request() else { assert false; return }
+        assert request.url == "https://example.org/news#latest"
+        let source = "<p>Earlier</p>".repeat(20)
+        source.push("<h2 id='latest'>Latest</h2>")
+        b.receive(request.id, reader_page(request.url.clone(), source))?
+        assert b.last_scroll() > 37 && b.scroll() == 37
     }
 }
 
